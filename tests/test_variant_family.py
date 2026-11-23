@@ -192,3 +192,30 @@ def test_one_or_two_equal_actions_are_not_enough():
     b = _screen("b", ["Close"], name="Activity", tabs=[], modal=True)
 
     assert not is_variant(a, b)
+
+
+def _home(screen_id, back=False):
+    names = ["Профиль", "Счета", "Курсы валют", "Настройки", "Панель", "Карусель", "Веб", "Поиск", "Вкладки"]
+    actions = [_el(n, y=240 + 52 * i) for i, n in enumerate(names)]
+    if back:
+        # The back button of the screen that is still sliding away: no label.
+        actions.insert(0, ElementSnapshot(
+            kind=ElementKind.BUTTON, element_type="GenericElement", label=None, test_id="BackButton",
+            frame={"x": 16, "y": 62, "width": 44, "height": 44},
+        ))
+    return ScreenNode(screen_id=screen_id, name="Testbed", elements=list(actions),
+                      interactive_elements=actions, app_label="Testbed")
+
+
+def test_root_with_a_leftover_back_button_is_the_same_root(tmp_path):
+    # Testbed traps-3: «home» was in the graph twice, the second one with
+    # the BackButton of the page that was sliding off, visited 0 times.
+    engine = _engine(tmp_path)
+    home = _home("home")
+    engine.graph.add_node(home)
+
+    merged = engine._merge_into_known_variant(_home("home-back", back=True))
+
+    assert merged.screen_id == "home"
+    assert not any(el.test_id == "BackButton" for el in home.interactive_elements)
+    assert is_variant(_home("a"), _home("b", back=True))
