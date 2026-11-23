@@ -1,6 +1,7 @@
 """Element classification: convert raw accessibility elements to typed snapshots."""
 
 from explorer.models import ElementKind, ElementSnapshot, ScreenNode
+from explorer.screen_defects import detect_defects
 from explorer.screen_id import KEYBOARD_TYPES, SKIP_TYPES, compute_screen_id, normalize_label
 
 # Mapping from iOS accessibility types to ElementKind
@@ -320,4 +321,5 @@ def analyze_screen(
         screenshot_b64=screenshot_b64,
         app_label=app_label,
         is_modal=any(el.get("obscured") for el in elements),
+        defects=detect_defects(all_snapshots, [bool(el.get("obscured")) for el in filtered]),
     )

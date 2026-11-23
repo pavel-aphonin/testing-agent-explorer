@@ -64,9 +64,18 @@ def generate_stats_report(graph: AppGraph) -> str:
         f"Written off untried: {graph.written_off_count}",
         f"Out of scroll reach: {graph.unreachable_count}",
         f"Stopped early: {graph.stop_reason or 'no'}",
+        f"Defects found: {len(graph.defects)}",
         "",
-        "--- Screens ---",
     ]
+
+    if graph.defects:
+        lines.append("--- Defects ---")
+        for defect in graph.defects:
+            screen = defect.screen_name or defect.screen_id[:8]
+            lines.append(f"  [{defect.severity}] {screen}: {defect.kind} «{defect.text}»")
+        lines.append("")
+
+    lines.append("--- Screens ---")
 
     for sid, node in graph.nodes.items():
         lines.append(
