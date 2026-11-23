@@ -106,6 +106,11 @@ SPARSE_SCREEN_RECHECK_DELAY_S = 2.5
 # OUTCOME_MAX_S: «Открыть настройки iOS» switches apps after ~2 s, and a
 # shorter window let the next tap land inside iOS Settings (testbed run 26).
 OUTCOME_POLL_S = 0.3
+# Where the old code waited a fixed SETTLE_DELAY (after typing, after
+# launching the app again, after a submit), the screen is polled every
+# STABLE_POLL_S until two reads in a row agree, SETTLE_DELAY at most
+# (see _await_stable).
+STABLE_POLL_S = 0.3
 OUTCOME_MAX_S = 3.5
 OUTCOME_POLL_GROWTH = 1.5
 OUTCOME_POLL_MAX_S = 1.0
@@ -1005,17 +1010,18 @@ class ExplorationEngine:
         # Dismiss keyboard
         try:
             await self.controller.press_enter()
-            await asyncio.sleep(0.5)
+            await self._await_stable(max_s=1.0)
         except Exception:
             pass
 
         # After filling, capture screen to find submit button
-        post_fill_node = await self._capture_screen()
+        post_fill_node = await self._capture_screen(reuse=True)
         submit_button = self._find_submit_button(post_fill_node)
         if submit_button:
             print(f"      Tapping submit button: {submit_button.label!r}", flush=True)
+            before_fp = native_fingerprint(await self._peek(fresh=False))
             await self._tap_element_directly(submit_button)
-            await asyncio.sleep(2)  # Wait for navigation
+            await self._await_stable(max_s=2.0, before_fp=before_fp)  # navigation
 
     async def _replay_form(self, action: ActionDetail) -> bool:
         """Navigator hook for ``input`` edges: refill the whole form on the
@@ -1174,12 +1180,11 @@ class ExplorationEngine:
         # Dismiss keyboard
         try:
             await self.controller.press_enter()
-            await asyncio.sleep(0.5)
         except Exception:
             pass
 
-        await asyncio.sleep(SETTLE_DELAY)
-        new_node = await self._capture_screen()
+        await self._await_stable()
+        new_node = await self._capture_screen(reuse=True)
         self.graph.add_node(new_node)
 
         # Redact stored input_text for sensitive fields — same policy
@@ -1395,8 +1400,8 @@ class ExplorationEngine:
             # Settings), so check before acting, not only after.
             print(f"    -> Another app in front ({root_label!r}); returning", flush=True)
             await self.controller.launch_app(self.app_bundle_id)
-            await asyncio.sleep(SETTLE_DELAY)
-            new_node = await self._capture_screen()
+            await self._await_stable()
+            new_node = await self._capture_screen(reuse=True)
             self.current_screen_id = new_node.screen_id
             self.graph.add_node(new_node)
             return
@@ -1464,6 +1469,32 @@ class ExplorationEngine:
         if getattr(self.controller, "scan_web_content", None) is not None:
             return await self.controller.get_ui_elements(reuse=not fresh, web=False)
         return await self.controller.get_ui_elements()
+
+    async def _await_stable(self, max_s: float | None = None, before_fp: str | None = None) -> None:
+        """Return once two reads of the screen in a row agree.
+
+        Stands in for a fixed wait: a screen that is already still costs
+        two short polls instead of SETTLE_DELAY. After ``max_s`` (default
+        SETTLE_DELAY) it returns whatever the screen shows. The last read
+        stays fresh for the capture that follows (``_capture_screen(reuse=True)``).
+
+        With ``before_fp`` (the native fingerprint before an action) a
+        screen that still equals it does not count as settled: the app has
+        not reacted yet, and is looked at until ``max_s``.
+        """
+        limit = SETTLE_DELAY if max_s is None else max_s
+        deadline = _clock() + limit
+        reads_left = max(2, round(limit / STABLE_POLL_S) + 1)  # and a bound on reads
+        previous: str | None = None
+        while True:
+            await asyncio.sleep(STABLE_POLL_S)
+            fp = native_fingerprint(await self._peek())
+            reads_left -= 1
+            if fp == previous and (before_fp is None or fp != before_fp):
+                return
+            if _clock() >= deadline or reads_left <= 0:
+                return
+            previous = fp
 
     async def _await_outcome(self, before: str | None, before_fp: str | None = None) -> ScreenNode:
         """The screen a tap led to, as soon as it is there.
@@ -1604,8 +1635,8 @@ class ExplorationEngine:
         )
         logger.warning("Action left the app for %r; returning", label)
         await self.controller.launch_app(self.app_bundle_id)
-        await asyncio.sleep(SETTLE_DELAY)
-        return await self._capture_screen(return_to_app=False)
+        await self._await_stable()
+        return await self._capture_screen(return_to_app=False, reuse=True)
 
     async def _capture_screen_once(self, reuse: bool = False) -> ScreenNode:
         """``reuse``: a read of this screen taken a moment ago serves, if it
