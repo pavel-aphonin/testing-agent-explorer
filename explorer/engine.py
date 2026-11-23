@@ -1131,8 +1131,8 @@ class ExplorationEngine:
 
         await self._fill_and_submit(all_fields)
 
-        # Now record the actual result state
-        new_node = await self._capture_screen()
+        # Now record the actual result state (the submit wait has just read it)
+        new_node = await self._capture_screen(reuse=True)
         self.graph.add_node(new_node)
 
         # Record edge for the trigger field with valid input.
@@ -1702,7 +1702,10 @@ class ExplorationEngine:
                     if not (el.element_type == "Button" and el.label in KEYPAD_DIGITS)
                 ]
             node = self._merge_into_known_variant(node)
-            if node.screen_id not in self.graph.nodes and not node.screenshot_b64:
+            if (
+                node.screen_id not in self.graph.nodes and not node.screenshot_b64
+                and self._screenshots_are_read()
+            ):
                 node.screenshot_b64 = await self.controller.take_screenshot()
             t2 = time.monotonic()
             print(f"      [capture] Analyzed: {node.name!r}, {len(node.interactive_elements)} interactive ({t2-t0:.1f}s total)", flush=True)
@@ -1713,6 +1716,18 @@ class ExplorationEngine:
             print(f"      [capture] Traceback: {traceback.format_exc()}", flush=True)
             logger.error(f"Failed to capture screen: {e}")
             return ScreenNode(screen_id="error_" + str(hash(str(e)))[:8])
+
+    def _screenshots_are_read(self) -> bool:
+        """Whether anything reads the screenshot of a new screen.
+
+        Only the LLM prior provider does, and only with vision on. Without
+        it the screenshot cost a simctl call (0.56 s) per new screen and
+        went nowhere: diagnostics take their own.
+        """
+        provider = self.prior_provider
+        if provider is None or not self.mode_config.use_llm_priors:
+            return False
+        return bool(getattr(provider, "vision_enabled", True))
 
     async def _capture_screen_id(self) -> tuple[str, list[dict]]:
         """Capture current screen and return (screen_id, raw_elements)."""

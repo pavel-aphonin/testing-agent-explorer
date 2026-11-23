@@ -20,7 +20,7 @@ LAUNCH_DELAY = 3.0
 # Wikipedia run 10. Now the app's first screen is polled for (_await_launch):
 # its own tree with something to tap, the same in two reads in a row.
 TERMINATE_DELAY = 0.5
-LAUNCH_MIN_S = 1.0
+LAUNCH_MIN_S = 0.5
 LAUNCH_POLL_S = 0.5
 LAUNCH_MAX_S = 6.0
 # What a first screen offers; a launch storyboard (splash) offers none.

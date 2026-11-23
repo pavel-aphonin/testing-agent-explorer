@@ -37,12 +37,22 @@ class Device:
     after_tap: list[dict] | None = None
     tapped_at_read: int | None = None
 
-    async def get_ui_elements(self) -> list[dict]:
+    # Like the AXe client: a read of this screen taken a moment ago serves
+    # ``reuse=True`` until an input or a relaunch.
+    scan_web_content = True
+    epoch: int = 0
+    last_read: tuple | None = None
+
+    async def get_ui_elements(self, reuse: bool = False, web: bool = True) -> list[dict]:
+        if reuse and self.last_read and self.last_read[0] == self.epoch:
+            return list(self.last_read[1])
         self.reads += 1
+        tree = self.script[min(self.reads - 1, len(self.script) - 1)]
         if self.after_tap is not None and self.tapped_at_read is not None:
             if self.reads - self.tapped_at_read >= 2:
-                return self.after_tap
-        return self.script[min(self.reads - 1, len(self.script) - 1)]
+                tree = self.after_tap
+        self.last_read = (self.epoch, tree)
+        return tree
 
     async def take_screenshot(self) -> str:
         return "<png>"
@@ -50,6 +60,7 @@ class Device:
     async def tap_at(self, x, y):
         self.taps.append(y)
         self.tapped_at_read = self.reads
+        self.epoch += 1
 
         class R:
             error = None
@@ -61,6 +72,7 @@ class Device:
 
     async def launch_app(self, bundle_id):
         self.launches += 1
+        self.epoch += 1
 
 
 @pytest.fixture
@@ -181,3 +193,101 @@ async def test_submit_waits_for_the_navigation_not_two_fixed_seconds(tmp_path, s
 
 async def _noop():
     return None
+
+
+# --- screenshots nobody reads (PER-904) -----------------------------------------------------
+
+
+@dataclass
+class _ShotDevice(Device):
+    shots: int = 0
+
+    async def take_screenshot(self, max_dim=None) -> str:
+        self.shots += 1
+        return "<png>"
+
+
+class _Prior:
+    def __init__(self, vision_enabled: bool):
+        self.vision_enabled = vision_enabled
+
+    async def __call__(self, node):
+        return {}
+
+
+async def test_a_new_screen_costs_no_screenshot_when_no_one_reads_it(tmp_path, slept):
+    # MC mode has no LLM priors: the screenshot of every new screen
+    # (0.56 s a simctl call, 142 in Wikipedia run 6) was never used.
+    device = _ShotDevice(script=[_app("A")])
+    await make_engine(tmp_path, device)._capture_screen()
+
+    assert device.shots == 0
+
+
+async def test_priors_without_vision_need_no_screenshot_either(tmp_path, slept):
+    device = _ShotDevice(script=[_app("A")])
+    eng = ExplorationEngine(
+        controller=device, app_bundle_id="com.markov.testbed", output_dir=str(tmp_path),
+        mode=ExplorationMode.AI, prior_provider=_Prior(vision_enabled=False),
+    )
+    eng._app_label = "Testbed"
+    await eng._capture_screen()
+
+    assert device.shots == 0
+
+
+async def test_priors_with_vision_still_get_the_screenshot(tmp_path, slept):
+    device = _ShotDevice(script=[_app("A")])
+    eng = ExplorationEngine(
+        controller=device, app_bundle_id="com.markov.testbed", output_dir=str(tmp_path),
+        mode=ExplorationMode.AI, prior_provider=_Prior(vision_enabled=True),
+    )
+    eng._app_label = "Testbed"
+    node = await eng._capture_screen()
+
+    assert device.shots == 1
+    assert node.screenshot_b64 == "<png>"
+
+
+# --- reads the decision does not need (PER-904) ---------------------------------------------
+
+
+async def test_the_form_result_is_the_screen_the_submit_wait_just_read(tmp_path, slept, monkeypatch):
+    form = _app("Войти")
+    device = Device(script=[form], after_tap=_app("Welcome"))
+    eng = make_engine(tmp_path, device)
+    eng.current_screen_id = "form"
+
+    async def no_typing(element, text):
+        return None
+
+    monkeypatch.setattr(eng, "_type_into_field", no_typing)
+    field_el = ElementSnapshot(
+        uid="f", element_type="TextField", kind=ElementKind.TEXT_FIELD, label="Email", test_id="email",
+    )
+
+    await eng._fill_form_happy_path([field_el], field_el)
+    reads_with_result = device.reads
+
+    other = Device(script=[form], after_tap=_app("Welcome"))
+    other_eng = make_engine(tmp_path / "b", other)
+    monkeypatch.setattr(other_eng, "_type_into_field", no_typing)
+    await other_eng._fill_and_submit([field_el])
+
+    assert reads_with_result == other.reads  # recording the result read nothing more
+    assert eng.current_screen_id != "form"  # the result is a screen of its own
+
+
+async def test_a_relaunched_app_that_is_up_is_not_waited_for_a_full_second(slept, monkeypatch):
+    from explorer import navigator
+
+    async def fake_sleep(seconds, result=None):
+        slept.append(seconds)
+
+    monkeypatch.setattr("explorer.navigator.asyncio.sleep", fake_sleep)
+    device = Device(script=[_app("Home")])
+
+    await navigator._await_launch(device)
+
+    assert device.reads == 2
+    assert sum(slept) < 1.5  # was LAUNCH_MIN_S 1.0 + one poll 0.5
