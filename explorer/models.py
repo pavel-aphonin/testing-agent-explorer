@@ -47,6 +47,16 @@ class ElementSnapshot(BaseModel):
         return f"{self.element_type}:{self.label or ''}:{self.test_id or ''}"
 
 
+class ScreenDefect(BaseModel):
+    """A sign of a defect seen on a captured screen (see screen_defects.py)."""
+
+    kind: str  # "error_banner" | "unavailable" | "empty_with_data" | "stuck_loading"
+    text: str  # the text (or element) that shows it
+    severity: str = "error"  # "error" | "warning"
+    screen_id: str = ""
+    screen_name: str = ""
+
+
 class ScreenNode(BaseModel):
     """A unique screen state in the app graph."""
 
@@ -59,6 +69,9 @@ class ScreenNode(BaseModel):
     visit_count: int = 0
     app_label: str | None = None  # Application element's label
     is_modal: bool = False  # a sheet or alert covers the rest of the screen
+    # Defect signs of this capture. The graph collects them into its own
+    # ``defects`` field, so they are not saved with the node.
+    defects: list[ScreenDefect] = Field(default_factory=list, exclude=True)
 
 
 class ActionType(StrEnum):
@@ -158,9 +171,28 @@ class AppGraph(BaseModel):
     # before it landed off the path), for the engine to mark stale and route
     # around. Per run, not saved.
     failed_edge: GraphEdge | None = Field(default=None, exclude=True)
+    # Defect signs seen on captured screens, one per (screen, kind, text),
+    # in the order they were first seen. A result of the run, like the
+    # screens: they do not steer the exploration.
+    defects: list[ScreenDefect] = Field(default_factory=list)
+
+    def record_defects(self, node: ScreenNode) -> None:
+        """Keep the defect signs of a capture, once per screen and text."""
+        if not node.defects:
+            return
+        known = self.nodes.get(node.screen_id)
+        name = known.name if known and known.name else node.name
+        seen = {(d.screen_id, d.kind, d.text) for d in self.defects}
+        for defect in node.defects:
+            key = (node.screen_id, defect.kind, defect.text)
+            if key in seen:
+                continue
+            seen.add(key)
+            self.defects.append(defect.model_copy(update={"screen_id": node.screen_id, "screen_name": name}))
 
     def add_node(self, node: ScreenNode) -> bool:
         """Add a node. Returns True if this is a NEW screen."""
+        self.record_defects(node)
         if node.screen_id in self.nodes:
             self.nodes[node.screen_id].visit_count += 1
             return False
