@@ -1,5 +1,7 @@
 """Element classification: convert raw accessibility elements to typed snapshots."""
 
+import re
+
 from explorer.models import ElementKind, ElementSnapshot, ScreenNode
 from explorer.screen_id import KEYBOARD_TYPES, SKIP_TYPES, compute_screen_id, normalize_label
 
@@ -146,6 +148,15 @@ def _has_input(node: ScreenNode) -> bool:
     return any(s.element_type in _INPUT_TYPES for s in node.interactive_elements)
 
 
+_COUNTED_NOUN_RE = re.compile(r"#\s+(\w+?)s\b")
+
+
+def _name_key(name: str) -> str:
+    """A name with its counts and their plural left out: «1 tab» and
+    «2 tabs» are one sheet (Wikipedia run 13: 5 refused replays)."""
+    return _COUNTED_NOUN_RE.sub(r"# \1", normalize_label(name))
+
+
 def is_same_family(a: ScreenNode, b: ScreenNode) -> bool:
     """Two states of one live screen (a feed, a map, a search page).
 
@@ -159,7 +170,7 @@ def is_same_family(a: ScreenNode, b: ScreenNode) -> bool:
     with one name are different screens), so half of the actions must
     agree as well.
     """
-    if not a.name or a.name == a.app_label or normalize_label(a.name) != normalize_label(b.name):
+    if not a.name or a.name == a.app_label or _name_key(a.name) != _name_key(b.name):
         return False
     if a.is_modal != b.is_modal or _has_back(a) != _has_back(b) or _has_input(a) != _has_input(b):
         return False

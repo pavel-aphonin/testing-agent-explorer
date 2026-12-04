@@ -318,3 +318,32 @@ async def test_a_failed_replay_after_back_goes_to_a_relaunch(monkeypatch):
 
     assert phone.taps == 1
     assert phone.launches == 1
+
+
+async def test_a_step_read_before_its_transition_shows_is_read_again(monkeypatch):
+    # Wikipedia run 13: 19 of 55 refusals read the previous step's source
+    # 0.4 s after a tab tap, before the switch showed.
+    class _Slow(_Phone):
+        pending = None
+
+        async def get_ui_elements(self, **_k):
+            return [{"type": "Button", "label": self.here}]
+
+        async def tap_at(self, x, y):
+            self.pending = self.lands[self.here]  # shows only once waited for
+            return _Result()
+
+    ab, bc = _tap("A", "B", "one"), _tap("B", "C", "two")
+    graph = _graph([ab, bc])
+    phone = _Slow({"A": "B", "B": "C"})
+    capture, record = _run(monkeypatch, graph, phone, [ab, bc])
+
+    async def catch_up(*_a, **_k):
+        if phone.pending:
+            phone.here, phone.pending = phone.pending, None
+
+    monkeypatch.setattr(navigator, "_await_change", catch_up)
+
+    reached = await replay_path(phone, [ab, bc], capture, graph=graph, on_transition=record)
+
+    assert reached == "C"

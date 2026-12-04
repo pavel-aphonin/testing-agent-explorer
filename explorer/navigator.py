@@ -310,6 +310,16 @@ async def replay_path(
         landed_id = None
         if on_transition is not None:
             landed_id, _ = await capture_fn()
+            if (
+                remaining and before is not None and landed_id != edge.target_screen_id
+                and (landed_id == edge.source_screen_id or _is_variant_of(graph, landed_id, edge.source_screen_id))
+            ):
+                # Still the step's source after the short animation pause:
+                # the transition has not shown yet. Wikipedia run 13: 19 of
+                # 55 «step expects X but the live screen is Y» had Y = the
+                # previous step's source, read before the tab switched.
+                await _await_change(controller, before, STEP_MAX_S, SETTLE_DELAY)
+                landed_id, _ = await capture_fn()
             if landed_id != edge.target_screen_id and not _is_variant_of(
                 graph, landed_id, edge.target_screen_id
             ):

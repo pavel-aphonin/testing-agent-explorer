@@ -192,3 +192,13 @@ def test_one_or_two_equal_actions_are_not_enough():
     b = _screen("b", ["Close"], name="Activity", tabs=[], modal=True)
 
     assert not is_variant(a, b)
+
+
+def test_a_count_in_the_name_with_its_plural_is_content():
+    # Wikipedia run 13: «1 tab» and «2 tabs», the same 4 actions; 5 replays
+    # refused to tap on one of them.
+    actions = ["Close", "Add tab", "Done", "Edit"]
+    a = _screen("a", actions, name="1 tab", tabs=[], modal=True)
+    b = _screen("b", actions, name="2 tabs", tabs=[], modal=True)
+
+    assert is_variant(a, b)
