@@ -82,6 +82,33 @@ def _contains_id(node: dict, ids: frozenset[str]) -> bool:
     )
 
 
+# PER-902: a field with predictions off (Wikipedia's Find in page) brings
+# up a keyboard window with neither id above; testbed run wikipedia-6
+# tapped «q»…«m», «shift», «return» lying below the screen as app
+# buttons. The key layout itself is marked wherever it sits: UIKit names
+# it, and lays zero-size «Padding-Left» / «Padding-Right» keys around
+# each row. Only the layout is taken, not its window, so an input
+# accessory bar (the Find field and its buttons) stays an action.
+_KEYBOARD_LAYOUT_IDS = frozenset({"UIKeyboardLayoutStar Preview"})
+_KEYBOARD_PADDING_LABELS = frozenset({"Padding-Left", "Padding-Right"})
+
+
+def _is_keyboard_padding(node: dict) -> bool:
+    if (node.get("AXLabel") or node.get("AXUniqueId")) not in _KEYBOARD_PADDING_LABELS:
+        return False
+    frame = node.get("frame") or {}
+    return not frame.get("width") and not frame.get("height")
+
+
+def _is_keyboard_layout(node: dict) -> bool:
+    if node.get("AXUniqueId") in _KEYBOARD_LAYOUT_IDS:
+        return True
+    return any(
+        isinstance(child, dict) and _is_keyboard_padding(child)
+        for child in node.get("children", [])
+    )
+
+
 # On iOS 27, AXe reports UITableView / SwiftUI List rows as plain
 # ``Group`` children of a ``ScrollArea`` — no ``Cell`` type — and the
 # analyzer skips every Group, so testbed run 2 saw no account rows to
@@ -1094,7 +1121,7 @@ class AXeExplorerClient:
             node_in_keyboard = in_keyboard or (
                 parent_type == "Application"
                 and _contains_id(node, _KEYBOARD_WINDOW_IDS)
-            )
+            ) or _is_keyboard_layout(node)
             row_label = None
             # An alert (``Sheet``) lays its title and message out in a
             # ScrollArea too; that text block is not a list row.
