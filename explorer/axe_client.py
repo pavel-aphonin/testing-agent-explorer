@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import hashlib
 import json
 import logging
@@ -1445,11 +1446,15 @@ class AXeExplorerClient:
         # Look in the native tree first; probe web pages only when the
         # element is not in it (Wikipedia run 15: looking up native toolbar
         # buttons on an article scanned its web view every time).
-        tree = await self.get_ui_elements(reuse=True, web=False)
+        accepts_web = "web" in inspect.signature(self.get_ui_elements).parameters
+        tree = await (
+            self.get_ui_elements(reuse=True, web=False)
+            if accepts_web else self.get_ui_elements(reuse=True)
+        )
         if explicit_id is not None and any(by_id(el) for el in tree):
             same = by_id  # noqa: F811 — every re-read below looks up by id too
         elements = [el for el in tree if same(el)]
-        if not elements and self.scan_web_content:
+        if not elements and accepts_web and self.scan_web_content:
             tree = await self.get_ui_elements(reuse=True, web=True)
             if explicit_id is not None and any(by_id(el) for el in tree):
                 same = by_id  # noqa: F811

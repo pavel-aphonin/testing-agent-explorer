@@ -118,6 +118,7 @@ class ActionDetail(BaseModel):
 # for "nothing left here", not taps.
 WRITTEN_OFF_NOTE = "Written off untried"
 UNREACHABLE_NOTE = "Below the end of scrolling"
+EQUIVALENT_NOTE = "Covered by equivalence"
 # Failed replays after which an edge is never used again (see GraphEdge.dead).
 MAX_EDGE_FAILURES = 2
 
@@ -215,9 +216,13 @@ class AppGraph(BaseModel):
         return sum(e.notes == UNREACHABLE_NOTE for e in self.edges)
 
     @property
+    def equivalent_count(self) -> int:
+        return sum(e.notes == EQUIVALENT_NOTE for e in self.edges)
+
+    @property
     def transition_count(self) -> int:
         """Edges that stand for an action actually performed."""
-        return len(self.edges) - self.written_off_count
+        return len(self.edges) - self.written_off_count - self.equivalent_count
 
     def get_explored_action_signatures(self, screen_id: str) -> set[str]:
         """Return set of action signatures already explored from this screen."""

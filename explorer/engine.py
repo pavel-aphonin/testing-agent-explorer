@@ -40,7 +40,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from explorer.analyzer import TAB_BAR_TYPES, action_key, analyze_screen, is_back_button, is_variant
+from explorer.analyzer import (
+    TAB_BAR_TYPES,
+    action_key,
+    analyze_screen,
+    collection_group,
+    is_back_button,
+    is_chrome_element,
+    is_nav_back,
+    is_same_family,
+    is_same_template,
+    is_variant,
+)
 from explorer.form_filler import FormFiller
 from explorer.go_explore import GoExploreArchive
 from explorer.mcts import PUCTSelector
@@ -51,6 +62,7 @@ from explorer.models import (
     ElementKind,
     ElementSnapshot,
     GraphEdge,
+    EQUIVALENT_NOTE,
     ScreenNode,
     UNREACHABLE_NOTE,
     WRITTEN_OFF_NOTE,
@@ -203,6 +215,15 @@ TAB_VISITED_WEIGHT = 0.1
 # article, the toolbar at the bottom last; each article was left before its
 # toolbar's turn and written off later as unreachable (9 of 9).
 BACK_PRIOR_WEIGHT = 0.1
+# Content hyperlinks come after the screen's own native/toolbar buttons (1.0),
+# but before Back (0.1): on an article or product page, the toolbar is tested
+# before sampling links.
+LINK_PRIOR_WEIGHT = 0.5
+# Homogeneous body collections (lists, cards, pins, article links) stop after
+# EQUIVALENCE_SAMPLE_K consecutive items land on the same already-known screen.
+EQUIVALENCE_SAMPLE_K = 3
+MIN_COLLECTION_ITEMS = 10
+MIN_LINK_COLLECTION = 4
 
 
 def structural_priors(
@@ -216,6 +237,8 @@ def structural_priors(
     def weight(el: ElementSnapshot) -> float:
         if is_back_button(el):
             return BACK_PRIOR_WEIGHT
+        if el.element_type == "Link":
+            return LINK_PRIOR_WEIGHT
         if el.element_type not in TAB_BAR_TYPES:
             return 1.0
         return TAB_VISITED_WEIGHT if el.label in visited_tabs else TAB_BAR_PRIOR_WEIGHT
@@ -347,6 +370,9 @@ class ExplorationEngine:
         self._tap_failures: dict[tuple, int] = {}
         # Failed «bring on screen» attempts per element; see MAX_UNREACHABLE_ATTEMPTS.
         self._unreachable_attempts: dict[tuple, int] = {}
+        # Consecutive redundant outcomes per (screen_id, collection_group);
+        # see _note_collection_sample.
+        self._collection_streaks: dict[tuple[str, tuple], tuple[str, int]] = {}
 
         # PUCT selector and Go-Explore archive are the brains of the loop.
         # Both are stateful and live for the duration of one engine run.
@@ -963,6 +989,7 @@ class ExplorationEngine:
             )
 
         self.current_screen_id = new_node.screen_id
+        self._note_collection_sample(element, before_screen, new_node.screen_id, is_new)
 
     async def _explore_text_field(self, element: ElementSnapshot) -> None:
         """Explore a text field: fill form + submit once, then mark all
@@ -1845,14 +1872,71 @@ class ExplorationEngine:
         if known is None:
             return node
         print(f"      [capture] Variant of {known.name!r} ({known.screen_id[:8]})", flush=True)
+        # When another data instance of a detail template (article #2, product
+        # card #2) collapses into the template node, keep only missing chrome
+        # controls instead of appending every body link/item of every instance.
+        template_only = is_same_template(node, known) and not is_same_family(node, known)
         keys = {action_key(el) for el in known.interactive_elements}
         for el in node.interactive_elements:
-            if action_key(el) not in keys and not is_back_button(el):
-                known.interactive_elements.append(el)
-                self.puct.add_action_if_missing(known.screen_id, action_id_for(el))
+            if action_key(el) in keys or is_back_button(el):
+                continue
+            if template_only and (not is_chrome_element(el) or is_nav_back(el)):
+                continue
+            known.interactive_elements.append(el)
+            self.puct.add_action_if_missing(known.screen_id, action_id_for(el))
+            keys.add(action_key(el))
         # Stored frames are from another layout; look elements up live.
         self._scrolled_screens.add(known.screen_id)
         return known
+
+    def _note_collection_sample(
+        self, element: ElementSnapshot, source_id: str | None, landed_id: str, is_new: bool
+    ) -> None:
+        """Close the rest of a homogeneous collection once EQUIVALENCE_SAMPLE_K
+        sampled items in a row land on the same already-known screen."""
+        if not source_id or source_id not in self.graph.nodes:
+            return
+        group = collection_group(element)
+        if group is None:
+            return
+        source = self.graph.nodes[source_id]
+        min_items = MIN_LINK_COLLECTION if group[0] == "Link" else MIN_COLLECTION_ITEMS
+        if sum(1 for el in source.interactive_elements if collection_group(el) == group) < min_items:
+            return
+        streak_key = (source_id, group)
+        if is_new:
+            self._collection_streaks.pop(streak_key, None)
+            return
+        # On buttons/cells, self-loops can be non-interactive banners above real
+        # menu actions (aweassist run 1: tiles above «Счета»); MAX_STUCK_COUNT
+        # handles self-loops without writing off the rest. Equivalence holds
+        # when items actually open the same known target screen (or for Links).
+        if landed_id == source_id and group[0] != "Link":
+            return
+        prev = self._collection_streaks.get(streak_key)
+        if prev is not None and (prev[0] == landed_id or self._same_screen(prev[0], landed_id)):
+            count = prev[1] + 1
+        else:
+            count = 1
+        self._collection_streaks[streak_key] = (landed_id, count)
+        if count < EQUIVALENCE_SAMPLE_K:
+            return
+        closed = 0
+        for rem in list(self.graph.get_unexplored_actions(source_id)):
+            if collection_group(rem) == group:
+                self._record_self_loop(rem, ActionType.TAP, screen_id=source_id, notes=EQUIVALENT_NOTE)
+                closed += 1
+        if closed:
+            # Progress on this screen: keep exploring its own controls (e.g.
+            # «Save» on «Your interests») instead of leaving after 3 self-loops.
+            if landed_id == source_id:
+                self._stuck_count = 0
+            self._update_archive_for(source_id)
+            print(
+                f"    -> {closed} similar items on {source.name!r} covered by equivalence "
+                f"(k={EQUIVALENCE_SAMPLE_K})",
+                flush=True,
+            )
 
     def _add_enabled_actions(self, known: ScreenNode, node: ScreenNode) -> None:
         """Buttons of a known screen that were disabled when it was recorded

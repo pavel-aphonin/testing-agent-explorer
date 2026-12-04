@@ -100,10 +100,66 @@ VARIANT_JACCARD = 0.85
 MIN_VARIANT_ACTIONS = 5
 # Fewer actions are one screen only when all of them agree (is_same_family).
 MIN_SAME_ACTIONS = 3
+# Top navigation bar and bottom toolbar bands (points) for template chrome.
+CHROME_TOP_Y = 120
+CHROME_BOTTOM_MIN_Y, CHROME_BOTTOM_MAX_Y = 780, 860
+MIN_TEMPLATE_CHROME = 5
+TEMPLATE_CHROME_JACCARD = 0.8
 
 
 def is_back_button(element: ElementSnapshot) -> bool:
     return element.test_id in _BACK_IDS or (element.label or "").strip() in _BACK_LABELS
+
+
+def is_nav_back(element: ElementSnapshot) -> bool:
+    """Back or top-left breadcrumb («Home», «Wikipedia, return to Saved»)
+    whose caption names the caller screen rather than this template."""
+    if is_back_button(element):
+        return True
+    f = element.frame or {}
+    if (
+        0 <= f.get("y", 999) < 110 and f.get("x", 999) < 90
+        and element.element_type in ("Button", "GenericElement")
+    ):
+        return True
+    return "return to " in (element.label or "").lower()
+
+
+def is_chrome_element(element: ElementSnapshot) -> bool:
+    """A button in the top navigation bar or bottom toolbar (tab bar aside)."""
+    if element.element_type in TAB_BAR_TYPES or element.element_type == "Link":
+        return False
+    f = element.frame or {}
+    y = f.get("y", -1)
+    return (0 <= y < CHROME_TOP_Y) or (CHROME_BOTTOM_MIN_Y <= y <= CHROME_BOTTOM_MAX_Y and f.get("height", 0) < 60)
+
+
+def _chrome_buttons(node: ScreenNode) -> set[str]:
+    """Fixed toolbar/navbar buttons of a pushed detail template."""
+    out: set[str] = set()
+    for s in node.interactive_elements:
+        if s.element_type != "Button" or not (s.label or "").strip() or is_nav_back(s):
+            continue
+        if is_chrome_element(s):
+            lbl = s.label.strip()
+            out.add("Save for later" if "unsave" in lbl.lower() else normalize_label(lbl))
+    return out
+
+
+def collection_group(element: ElementSnapshot) -> tuple[str, int] | None:
+    """Equivalence group for homogeneous body items (links, rows, cards, pins).
+    None for chrome controls, tabs, back buttons, switches and text fields."""
+    if element.element_type == "Link":
+        return ("Link", 0)
+    if (
+        element.element_type not in ("Button", "Cell")
+        or element.element_type in TAB_BAR_TYPES
+        or is_nav_back(element)
+        or is_chrome_element(element)
+    ):
+        return None
+    h = (element.frame or {}).get("height", 0)
+    return (element.element_type, round(h / 16))
 
 
 def _without_back(node: ScreenNode) -> set[tuple[str, str]]:
@@ -226,26 +282,56 @@ def is_same_family(a: ScreenNode, b: ScreenNode) -> bool:
     return len(ka & kb) / len(ka | kb) >= FAMILY_JACCARD
 
 
+def is_same_template(a: ScreenNode, b: ScreenNode) -> bool:
+    """Two instances of one pushed detail template (articles, talk pages,
+    product cards).
+
+    Wikipedia run 15 created 26 article nodes and 24 Talk nodes because each
+    instance carries its own heading and body hyperlinks. Pushed detail pages
+    without a tab bar are one template when they share rich top/bottom chrome
+    (>=5 buttons, >=0.8 overlap) or share a non-generic screen name and at
+    least 3 identical chrome buttons.
+    """
+    if a.is_modal != b.is_modal or _has_input(a) != _has_input(b):
+        return False
+    if _tab_bar(a) or _tab_bar(b):
+        return False
+    if not any(is_nav_back(s) for s in a.interactive_elements) or not any(
+        is_nav_back(s) for s in b.interactive_elements
+    ):
+        return False
+    ca, cb = _chrome_buttons(a), _chrome_buttons(b)
+    if min(len(ca), len(cb)) >= MIN_TEMPLATE_CHROME and len(ca & cb) / len(ca | cb) >= TEMPLATE_CHROME_JACCARD:
+        return True
+    if (
+        a.name and a.name != a.app_label and _name_key(a.name) == _name_key(b.name)
+        and len(ca) >= MIN_SAME_ACTIONS and ca == cb
+    ):
+        return True
+    return False
+
+
 def is_variant(a: ScreenNode, b: ScreenNode) -> bool:
     """Two fingerprints of one screen: a card more, a banner, a title that
-    collapsed on scroll, an error with a «reload» button.
+    collapsed on scroll, an error with a «reload» button, or another data
+    instance of the same detail template.
 
     Overlap alone is not enough. The expanded panel on aweassist's main
     screen shares 97 of 101 actions with it, because what it covers stays
     in the tree; its back button is what gives it away. Two sheets can
     offer the same buttons under different titles.
     """
-    if is_same_family(a, b):
+    if is_same_family(a, b) or is_same_template(a, b):
         return True
     ka, kb = _content_actions(a), _content_actions(b)
     if min(len(ka), len(kb)) < MIN_VARIANT_ACTIONS:
         return False
     # A root read while a pushed screen is still sliding off keeps that
-    # screen's back button for a moment (testbed traps-3: «home» twice, the
-    # second with a BackButton, 0 visits). Exactly the same actions plus a
-    # back button is that root; a panel that merely overlaps is not.
-    if _has_back(a) != _has_back(b) and _without_back(a) != _without_back(b):
-        return False
+    # screen's back button and nav-bar heading for a moment (testbed traps-6:
+    # «home» four times, three named after the sliding screen). Exactly the
+    # same non-back actions on two non-modal screens is that root.
+    if _has_back(a) != _has_back(b):
+        return a.is_modal == b.is_modal and _without_back(a) == _without_back(b)
     ta, tb = _title(a), _title(b)
     if ta and tb and ta != tb:
         return False
