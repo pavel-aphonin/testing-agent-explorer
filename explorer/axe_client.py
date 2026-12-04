@@ -498,6 +498,9 @@ async def _note_hid_connection(args: list[str], restart_serve: bool = True) -> N
 
 # PER-904: TA_AXE_SERVE=0 sends every command as its own process again.
 SERVE_ENABLED = os.environ.get("TA_AXE_SERVE", "1") != "0"
+# A healthy describe-ui takes ~0.3 s on axe serve (~0.8 s cold); waiting 15 s
+# on a hung WebView cost 35 × 15 s = 8.75 min on step 291 of Wikipedia run 15.
+DESCRIBE_UI_TIMEOUT_S = 3.0
 # udid -> the run's axe serve (registered by AXeExplorerClient.connect).
 _servers: dict[str, AxeServe] = {}
 
@@ -1108,7 +1111,7 @@ class AXeExplorerClient:
         epoch = _screen_epoch
         code, stdout, stderr = await _run([
             AXE, "describe-ui", "--udid", self._udid
-        ])
+        ], timeout=DESCRIBE_UI_TIMEOUT_S)
         if code != 0:
             if _is_simulator_down(stderr):
                 raise SimulatorDownError(
@@ -1150,7 +1153,10 @@ class AXeExplorerClient:
     async def _probe_point(self, x: int, y: int) -> dict | None:
         """The element at a point; reaches into web pages, which the full
         tree leaves out."""
-        code, stdout, _ = await _run([AXE, "describe-ui", "--point", f"{x},{y}", "--udid", self._udid])
+        code, stdout, _ = await _run(
+            [AXE, "describe-ui", "--point", f"{x},{y}", "--udid", self._udid],
+            timeout=DESCRIBE_UI_TIMEOUT_S,
+        )
         if code != 0:
             return None
         try:
@@ -1436,10 +1442,18 @@ class AXeExplorerClient:
                 and not el.get("obscured")
             )
 
-        tree = await self.get_ui_elements(reuse=True)
+        # Look in the native tree first; probe web pages only when the
+        # element is not in it (Wikipedia run 15: looking up native toolbar
+        # buttons on an article scanned its web view every time).
+        tree = await self.get_ui_elements(reuse=True, web=False)
         if explicit_id is not None and any(by_id(el) for el in tree):
             same = by_id  # noqa: F811 — every re-read below looks up by id too
         elements = [el for el in tree if same(el)]
+        if not elements and self.scan_web_content:
+            tree = await self.get_ui_elements(reuse=True, web=True)
+            if explicit_id is not None and any(by_id(el) for el in tree):
+                same = by_id  # noqa: F811
+            elements = [el for el in tree if same(el)]
         if not elements:
             return None
         elements.sort(key=_reading_order)

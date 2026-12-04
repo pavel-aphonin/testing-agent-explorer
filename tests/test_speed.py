@@ -584,3 +584,127 @@ async def test_a_new_screen_after_settled_polls_is_read_afresh(tmp_path, monkeyp
 
     assert node.screen_id not in engine.graph.nodes
     assert controller.reuses[-2:] == [True, False]
+
+
+
+async def test_describe_ui_uses_a_short_timeout(monkeypatch):
+    # Wikipedia run 15 step 291: 35 × 15 s timeouts on a hung WebView (8.75 min).
+    from explorer import axe_client
+    from explorer.axe_client import AXeExplorerClient, DESCRIBE_UI_TIMEOUT_S
+
+    seen = []
+
+    async def fake_run(args, timeout=15):
+        seen.append(timeout)
+        return 0, "[]", ""
+
+    monkeypatch.setattr(axe_client, "_run", fake_run)
+    client = AXeExplorerClient()
+    client._udid, client._width, client._height = "SIM", 402, 874
+    await client.get_ui_elements(web=False)
+
+    assert seen == [DESCRIBE_UI_TIMEOUT_S]
+    assert DESCRIBE_UI_TIMEOUT_S <= 5.0
+
+
+@dataclass
+class _HungThenAlive(_CountingShots):
+    hung: bool = True
+    terminations: int = 0
+    launches: int = 0
+
+    async def get_ui_elements(self):
+        return [] if self.hung else self.tree
+
+    async def terminate_app(self, bundle_id: str) -> None:
+        self.terminations += 1
+
+    async def launch_app(self, bundle_id: str) -> None:
+        self.launches += 1
+        self.hung = False
+
+
+async def test_a_hung_empty_tree_relaunches_once_and_records_no_fake_node(tmp_path, monkeypatch):
+    _clocked(monkeypatch)
+    controller = _HungThenAlive(tree=HOME, hung=False)
+    engine = _engine(tmp_path, controller)
+    home = await engine._capture_screen()
+    engine.graph.add_node(home)
+    engine.current_screen_id = home.screen_id
+
+    controller.hung = True
+    recovered = await engine._capture_screen()
+
+    assert controller.terminations == 1 and controller.launches == 1
+    assert recovered.screen_id == home.screen_id
+    assert "empty_tree" not in engine.graph.nodes
+    assert all(n.name != "Главный экран" for n in engine.graph.nodes.values())
+
+
+async def test_a_transit_hop_confirms_a_web_screen_without_scanning_its_page(tmp_path, monkeypatch):
+    _clocked(monkeypatch)
+    web_page = HOME + [{"type": "Link", "label": "Открыть деталь", "web": True,
+                        "frame": {"x": 16, "y": 227, "width": 146, "height": 26}}]
+    controller = _AxeLike(tree=HOME, screens=[web_page, HOME])
+    engine = _engine(tmp_path, controller)
+    page_node = await engine._capture_screen()
+    engine.graph.add_node(page_node)
+    controller.reads = []
+
+    # Unique native_id: transit check reads with web=False only.
+    landed, _ = await engine._capture_screen_id(transit_for=page_node.screen_id)
+    assert landed == page_node.screen_id
+    assert controller.reads == [False]
+
+    # Once a second distinct screen shares the same native_id (Testbed web vs
+    # web_detail), transit falls back to a full web=True capture.
+    detail_page = HOME + [{"type": "Link", "label": "К списку", "web": True,
+                           "frame": {"x": 16, "y": 227, "width": 146, "height": 26}}]
+    controller.screens = [detail_page]
+    controller.reads = []
+    detail_node = await engine._capture_screen()
+    engine.graph.add_node(detail_node)
+    controller.screens = [web_page, web_page]
+    controller.reads = []
+
+    landed, _ = await engine._capture_screen_id(transit_for=page_node.screen_id)
+    assert landed == page_node.screen_id
+    assert True in controller.reads
+
+
+async def test_scroll_into_view_looks_in_native_tree_before_probing_web_pages(monkeypatch):
+    import json as _json
+    from explorer import axe_client
+    from explorer.axe_client import AXeExplorerClient
+
+    calls = {"tree": 0, "point": 0}
+    tree = _json.dumps([{
+        "type": "Application", "AXLabel": "Wikipedia",
+        "frame": {"x": 0, "y": 0, "width": 402, "height": 874},
+        "children": [
+            {"type": "Button", "AXLabel": "More", "frame": {"x": 350, "y": 810, "width": 40, "height": 40}, "children": []},
+            {"type": "ScrollArea", "AXLabel": "", "frame": {"x": 0, "y": 154, "width": 402, "height": 620}, "children": []},
+        ],
+    }]).encode()
+
+    class _Proc:
+        def __init__(self, out):
+            self.returncode, self.out = 0, out
+
+        async def communicate(self):
+            return self.out, b""
+
+    async def fake_exec(*args, **kwargs):
+        if "--point" in args:
+            calls["point"] += 1
+            return _Proc(b"{}")
+        calls["tree"] += 1
+        return _Proc(tree)
+
+    monkeypatch.setattr(axe_client.asyncio, "create_subprocess_exec", fake_exec)
+    client = AXeExplorerClient()
+    client._udid, client._width, client._height = "SIM", 402, 874
+
+    found = await client.scroll_into_view("Button", "More", "More", {"x": 350, "y": 810, "width": 40, "height": 40})
+    assert found is not None
+    assert calls["point"] == 0

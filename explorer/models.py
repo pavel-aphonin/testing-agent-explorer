@@ -69,6 +69,9 @@ class ScreenNode(BaseModel):
     visit_count: int = 0
     app_label: str | None = None  # Application element's label
     is_modal: bool = False  # a sheet or alert covers the rest of the screen
+    # Native-only fingerprint (without point-queried web elements), so transit
+    # hops in replay_path can confirm a screen without scanning its web view.
+    native_id: str = ""
     # Defect signs of this capture. The graph collects them into its own
     # ``defects`` field, so they are not saved with the node.
     defects: list[ScreenDefect] = Field(default_factory=list, exclude=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from explorer.analyzer import is_variant
@@ -253,6 +254,13 @@ async def replay_path(
     reroutes = MAX_REROUTES
     remaining = list(path)
     previous: GraphEdge | None = None
+    accepts_transit = "transit_for" in inspect.signature(capture_fn).parameters
+
+    async def _capture(transit_for: str | None = None):
+        if transit_for and accepts_transit:
+            return await capture_fn(transit_for=transit_for)
+        return await capture_fn()
+
     if graph is not None:
         graph.failed_edge = None
     while remaining:
@@ -329,17 +337,27 @@ async def replay_path(
             await _await_change(controller, before, STEP_MAX_S, SETTLE_DELAY)
         landed_id = None
         if on_transition is not None:
-            landed_id, _ = await capture_fn()
+            transit_target = edge.target_screen_id if remaining else None
+            landed_id, _ = await _capture(transit_target)
             if (
-                before is not None and landed_id != edge.target_screen_id
+                remaining and before is not None and landed_id != edge.target_screen_id
                 and not _is_variant_of(graph, landed_id, edge.target_screen_id)
             ):
-                # Not the target: read once more after the screen settles.
-                # Wikipedia run 13: 19 of 55 stops read the step's source
-                # before a tab switched; run 14: 8 read an article still
-                # sliding in over the list it was opened from.
-                await _await_change(controller, before, STEP_MAX_S, SETTLE_DELAY)
-                landed_id, _ = await capture_fn()
+                if landed_id == edge.source_screen_id or _is_variant_of(graph, landed_id, edge.source_screen_id):
+                    # Still the step's source after the short animation pause:
+                    # the transition has not shown yet (Wikipedia run 13: 19 stops).
+                    await _await_change(controller, before, STEP_MAX_S, SETTLE_DELAY)
+                    landed_id, _ = await _capture(transit_target)
+                else:
+                    # Changed, possibly mid-slide (Wikipedia run 14: 8 stops read an
+                    # article sliding over its list). Re-capture only if it moves;
+                    # settled off-path landings (Cancel -> tab) pay one cheap poll.
+                    mid_fp = await _fingerprint(controller, fresh=False)
+                    if mid_fp is not None:
+                        await asyncio.sleep(CHANGE_POLL_S)
+                        if await _fingerprint(controller, fresh=True) != mid_fp:
+                            await _await_change(controller, mid_fp, STEP_MAX_S, SETTLE_DELAY)
+                            landed_id, _ = await _capture(transit_target)
             if landed_id != edge.target_screen_id and not _is_variant_of(
                 graph, landed_id, edge.target_screen_id
             ):

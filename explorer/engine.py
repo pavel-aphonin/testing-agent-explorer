@@ -86,7 +86,8 @@ MAX_NO_PROGRESS_STEPS = 25
 # remote automation session»). Testbed run baseline-1 recorded such a
 # read as a new screen and kept «navigating» back to it 21 times.
 # Retry with these delays (seconds) before giving up.
-EMPTY_CAPTURE_RETRY_DELAYS = (1.0, 2.0)
+EMPTY_CAPTURE_RETRY_DELAYS = (0.5,)
+EMPTY_SCREEN_ID = "empty_tree"
 
 # Budget for one controller.set_text_in_field call. The AXe client
 # verifies the typed value and retries up to 3 times (tap, wait for the
@@ -1615,11 +1616,28 @@ class ExplorationEngine:
         on a running app only foregrounds it, so the session survives.
         """
         node = await self._capture_screen_once(reuse=reuse)
-        if reuse and node.screen_id not in self.graph.nodes:
+        if reuse and node.screen_id != EMPTY_SCREEN_ID and node.screen_id not in self.graph.nodes:
             # A new screen is read afresh: a reused read can be mid-push
             # (Wikipedia run 14: «Settings › Community» recorded with 5 of
             # its 16 actions, the rows not in yet, and never corrected).
             node = await self._capture_screen_once()
+        if node.screen_id == EMPTY_SCREEN_ID:
+            # An empty tree is a hung AX server / WebView, not SpringBoard
+            # (Wikipedia run 15 step 291: 11 empty reads = 10.4 min, plus a
+            # fake 0-element «Главный экран» node). Relaunch once to recover.
+            if return_to_app and hasattr(self.controller, "terminate_app"):
+                logger.warning("Empty UI tree; terminating and relaunching %s", self.app_bundle_id)
+                try:
+                    await self.controller.terminate_app(self.app_bundle_id)
+                    await asyncio.sleep(0.5)
+                    await self.controller.launch_app(self.app_bundle_id)
+                    await self._await_stable()
+                except Exception as exc:
+                    logger.warning("Relaunch after empty UI tree failed: %s", exc)
+                node = await self._capture_screen(return_to_app=False, reuse=True)
+            if node.screen_id == EMPTY_SCREEN_ID and self.current_screen_id in self.graph.nodes:
+                return self.graph.nodes[self.current_screen_id]
+            return node
         label = (node.app_label or "").strip()
         if self._app_label is None:
             self._app_label = label or None
@@ -1670,6 +1688,7 @@ class ExplorationEngine:
                 elements = await self.controller.get_ui_elements()
             if not elements:
                 logger.error("UI tree still empty after %d retries", len(EMPTY_CAPTURE_RETRY_DELAYS))
+                return ScreenNode(screen_id=EMPTY_SCREEN_ID)
             t1 = time.monotonic()
             print(f"      [capture] Found {len(elements)} elements ({t1-t0:.1f}s)", flush=True)
 
@@ -1741,15 +1760,36 @@ class ExplorationEngine:
             return False
         return bool(getattr(provider, "vision_enabled", True))
 
-    async def _capture_screen_id(self) -> tuple[str, list[dict]]:
-        """Capture current screen and return (screen_id, raw_elements)."""
+    async def _capture_screen_id(self, transit_for: str | None = None) -> tuple[str, list[dict]]:
+        """Capture current screen and return (screen_id, raw_elements).
+
+        When ``transit_for`` names an intermediate hop's expected screen and
+        its native fingerprint uniquely identifies it in the graph, confirm
+        the hop with a native-only read instead of scanning its web view
+        (Wikipedia run 15: «Welcome to Wikipedia» scanned 42× in navigation).
+        """
         try:
-            node = await self._capture_screen()
-            self.graph.add_node(node)
-            self.current_screen_id = node.screen_id
-            if node.screen_id not in self._keypad_screens:
-                self._screens_seen_in_trip.add(node.screen_id)
-            return (node.screen_id, [])
+            if transit_for and getattr(self.controller, "scan_web_content", None) is not None:
+                expected = self.graph.nodes.get(transit_for)
+                if expected is not None and expected.native_id and all(
+                    n.screen_id == expected.screen_id or is_variant(n, expected)
+                    for n in self.graph.nodes.values()
+                    if n.native_id == expected.native_id
+                ):
+                    elements = await self.controller.get_ui_elements(web=False)
+                    if elements and native_fingerprint(elements) == expected.native_id:
+                        expected.visit_count += 1
+                        self.current_screen_id = expected.screen_id
+                        if expected.screen_id not in self._keypad_screens:
+                            self._screens_seen_in_trip.add(expected.screen_id)
+                        return (expected.screen_id, [])
+            node = await self._capture_screen(reuse=bool(transit_for))
+            if node.screen_id != EMPTY_SCREEN_ID:
+                self.graph.add_node(node)
+                self.current_screen_id = node.screen_id
+                if node.screen_id not in self._keypad_screens:
+                    self._screens_seen_in_trip.add(node.screen_id)
+            return (self.current_screen_id or node.screen_id, [])
         except Exception as e:
             logger.error(f"Capture failed: {e}")
             return (self.current_screen_id or "unknown", [])
