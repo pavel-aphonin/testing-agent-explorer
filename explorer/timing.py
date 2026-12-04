@@ -80,7 +80,13 @@ def snapshot() -> dict:
         ({"what": k, "count": int(n), "seconds": round(s, 1)} for k, (n, s) in _totals.items()),
         key=lambda r: -r["seconds"],
     )
-    return {"wall_seconds": round(wall, 1), "rows": rows}
+    data = {"wall_seconds": round(wall, 1), "rows": rows}
+    from explorer import resources  # imports timing; loaded late
+
+    used = resources.summary()
+    if used:
+        data["resources"] = used
+    return data
 
 
 def report() -> str:
@@ -91,6 +97,20 @@ def report() -> str:
         lines.append(
             f"{row['seconds'] / 60:6.1f} min {100 * row['seconds'] / wall:5.1f}%  "
             f"{row['count']:6d}×  {row['what']}"
+        )
+    used = data.get("resources")
+    if used:
+        lines.append(
+            f"--- Resources (peak / mean of {used['samples']} samples) ---\n"
+            f"  agent      {used['agent_mb_peak']:7.0f} / {used['agent_mb_mean']:7.0f} MB  "
+            f"CPU {used['agent_cpu_peak']:5.0f} / {used['agent_cpu_mean']:5.0f} %\n"
+            f"  children   {used['children_mb_peak']:7.0f} / {used['children_mb_mean']:7.0f} MB  "
+            f"CPU {used['children_cpu_peak']:5.0f} / {used['children_cpu_mean']:5.0f} %  "
+            f"processes ≤ {used['children_peak']}\n"
+            f"  simulator  {used['simulator_mb_peak']:7.0f} / {used['simulator_mb_mean']:7.0f} MB  "
+            f"CPU {used['simulator_cpu_peak']:5.0f} / {used['simulator_cpu_mean']:5.0f} %  "
+            f"processes ≤ {used['simulator_processes_peak']}\n"
+            f"  open files ≤ {used['open_files_peak']}"
         )
     return "\n".join(lines)
 

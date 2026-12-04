@@ -75,7 +75,7 @@ async def _explore_axe(bundle_id, device_id, output, resume, test_data, forbidde
     from explorer.engine import ExplorationEngine
     from explorer.visualizer import export_all
 
-    from explorer import timing
+    from explorer import resources, timing
 
     client = AXeExplorerClient()
     timing.install()
@@ -83,6 +83,7 @@ async def _explore_axe(bundle_id, device_id, output, resume, test_data, forbidde
         print(f">>> Connecting via AXe + idb...", flush=True)
         await client.connect(udid=device_id)
         print(f">>> Connected ({client._width}x{client._height} points)", flush=True)
+        resources.start(device_id)
 
         engine = ExplorationEngine(
             controller=client, app_bundle_id=bundle_id,
@@ -94,6 +95,7 @@ async def _explore_axe(bundle_id, device_id, output, resume, test_data, forbidde
         print(f"\n{'='*50}\nExploration complete!\n{'='*50}", flush=True)
         export_all(graph, output)
     finally:
+        resources.stop()
         print(timing.report(), flush=True)
         timing.save(f"{output}/timing.json")
         timing.uninstall()
