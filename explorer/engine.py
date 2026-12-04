@@ -40,7 +40,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from explorer.analyzer import TAB_BAR_TYPES, action_key, analyze_screen, is_variant
+from explorer.analyzer import TAB_BAR_TYPES, action_key, analyze_screen, is_back_button, is_variant
 from explorer.form_filler import FormFiller
 from explorer.go_explore import GoExploreArchive
 from explorer.mcts import PUCTSelector
@@ -1749,7 +1749,7 @@ class ExplorationEngine:
         print(f"      [capture] Variant of {known.name!r} ({known.screen_id[:8]})", flush=True)
         keys = {action_key(el) for el in known.interactive_elements}
         for el in node.interactive_elements:
-            if action_key(el) not in keys:
+            if action_key(el) not in keys and not is_back_button(el):
                 known.interactive_elements.append(el)
                 self.puct.add_action_if_missing(known.screen_id, action_id_for(el))
         # Stored frames are from another layout; look elements up live.

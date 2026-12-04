@@ -99,11 +99,19 @@ MIN_VARIANT_ACTIONS = 5
 MIN_SAME_ACTIONS = 3
 
 
+def is_back_button(element: ElementSnapshot) -> bool:
+    return element.test_id in _BACK_IDS or (element.label or "").strip() in _BACK_LABELS
+
+
+def _without_back(node: ScreenNode) -> set[tuple[str, str]]:
+    return {
+        action_key(s) for s in node.interactive_elements
+        if s.element_type not in TAB_BAR_TYPES and (s.label or "").strip() and not is_back_button(s)
+    }
+
+
 def _has_back(node: ScreenNode) -> bool:
-    return any(
-        s.test_id in _BACK_IDS or (s.label or "").strip() in _BACK_LABELS
-        for s in node.interactive_elements
-    )
+    return any(is_back_button(s) for s in node.interactive_elements)
 
 
 def _title(node: ScreenNode) -> str | None:
@@ -204,7 +212,13 @@ def is_variant(a: ScreenNode, b: ScreenNode) -> bool:
     if is_same_family(a, b):
         return True
     ka, kb = _content_actions(a), _content_actions(b)
-    if min(len(ka), len(kb)) < MIN_VARIANT_ACTIONS or _has_back(a) != _has_back(b):
+    if min(len(ka), len(kb)) < MIN_VARIANT_ACTIONS:
+        return False
+    # A root read while a pushed screen is still sliding off keeps that
+    # screen's back button for a moment (testbed traps-3: «home» twice, the
+    # second with a BackButton, 0 visits). Exactly the same actions plus a
+    # back button is that root; a panel that merely overlaps is not.
+    if _has_back(a) != _has_back(b) and _without_back(a) != _without_back(b):
         return False
     ta, tb = _title(a), _title(b)
     if ta and tb and ta != tb:
