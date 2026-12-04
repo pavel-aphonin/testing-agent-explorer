@@ -1,7 +1,8 @@
 """
 AXe CLI-based device client for the explorer.
 Uses AXe for EVERYTHING: accessibility tree, tap, type, swipe, screenshot.
-NO idb dependency. Each AXe call is a separate subprocess — no hanging gRPC.
+NO idb dependency. Commands go to one long-lived ``axe serve`` per simulator
+(see axe_serve); what does not fit it runs as a separate subprocess.
 
 AXe (cameroncooke/axe) works with React Native on iOS 26 where idb/Appium fail.
 """
@@ -22,6 +23,7 @@ import unicodedata
 from dataclasses import dataclass
 
 from explorer import timing, web_content
+from explorer.axe_serve import AxeServe
 
 logger = logging.getLogger("explorer.axe_client")
 
@@ -466,7 +468,7 @@ _DTUHIDD_LABEL = "system/com.apple.coredevice.dtuhidd"
 _hid_connections: dict[str, int] = {}
 
 
-async def _note_hid_connection(args: list[str]) -> None:
+async def _note_hid_connection(args: list[str], restart_serve: bool = True) -> None:
     try:
         udid = args[args.index("--udid") + 1]
     except (ValueError, IndexError):
@@ -475,6 +477,10 @@ async def _note_hid_connection(args: list[str]) -> None:
     _hid_connections[udid] = count
     if count % _DTUHIDD_RESTART_EVERY:
         return
+    server = _servers.get(udid)
+    if restart_serve and server is not None:
+        # Its HID connection does not survive the dtuhidd restart.
+        await server.restart()
     logger.info("Restarting dtuhidd on %s after %d input commands", udid, count)
     proc = await asyncio.create_subprocess_exec(
         "xcrun", "simctl", "spawn", udid, "launchctl", "kickstart", "-k", _DTUHIDD_LABEL,
@@ -490,6 +496,20 @@ async def _note_hid_connection(args: list[str]) -> None:
     await asyncio.sleep(2.0)
 
 
+# PER-904: TA_AXE_SERVE=0 sends every command as its own process again.
+SERVE_ENABLED = os.environ.get("TA_AXE_SERVE", "1") != "0"
+# udid -> the run's axe serve (registered by AXeExplorerClient.connect).
+_servers: dict[str, AxeServe] = {}
+
+
+def _server_for(args: list[str]) -> AxeServe | None:
+    if not _servers or not args or args[0] != AXE or "--udid" not in args:
+        return None
+    i = args.index("--udid")
+    server = _servers.get(args[i + 1]) if i + 1 < len(args) else None
+    return server if server is not None and server.eligible(args) else None
+
+
 async def _run(args: list[str], timeout: float = 15) -> tuple[int, str, str]:
     """Run a subprocess with timeout. Returns (returncode, stdout, stderr).
 
@@ -503,10 +523,10 @@ async def _run(args: list[str], timeout: float = 15) -> tuple[int, str, str]:
             "'axe' on PATH (brew install cameroncooke/axe/axe). "
             "Worker cannot drive iOS Simulator without it."
         )
+    server = _server_for(args)
     env = None
-    if args[0] == AXE:
-        env = dict(os.environ)
-        env.setdefault("AXE_HID_STABILIZATION_MS", _AXE_HID_STABILIZATION_MS)
+    if args[0] == AXE and server is None:
+        env = _axe_env()
         if len(args) > 1 and args[1] in _HID_SUBCOMMANDS:
             await _note_hid_connection(args)
     if _changes_screen(args):
@@ -514,6 +534,16 @@ async def _run(args: list[str], timeout: float = 15) -> tuple[int, str, str]:
         _screen_epoch += 1
         web_content.forget()  # input or a relaunch may change any page
     started = time.monotonic()
+    if server is not None:
+        result = await server.run(args, timeout)
+        if result is not None:
+            timing.record(timing.command_key(args) + " (serve)", time.monotonic() - started)
+            return result
+        # Not handed over: run it as its own process.
+        env = _axe_env()
+        if len(args) > 1 and args[1] in _HID_SUBCOMMANDS:
+            await _note_hid_connection(args)
+        started = time.monotonic()
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
@@ -528,6 +558,36 @@ async def _run(args: list[str], timeout: float = 15) -> tuple[int, str, str]:
         return -1, "", "TIMEOUT"
     finally:
         timing.record(timing.command_key(args), time.monotonic() - started)
+
+
+def _axe_env() -> dict:
+    env = dict(os.environ)
+    env.setdefault("AXE_HID_STABILIZATION_MS", _AXE_HID_STABILIZATION_MS)
+    return env
+
+
+async def start_serve(udid: str) -> AxeServe | None:
+    """Register the run's ``axe serve`` for ``udid``; it starts with the
+    first command. None when disabled or AXe is missing."""
+    if not SERVE_ENABLED or AXE is None or not udid:
+        return None
+    old = _servers.pop(udid, None)
+    if old is not None:
+        await old.close()
+
+    async def counted() -> None:
+        # One start is one HID connection for the whole process.
+        await _note_hid_connection(["serve", "--udid", udid], restart_serve=False)
+
+    server = AxeServe(AXE, udid, env=_axe_env(), on_spawn=counted)
+    _servers[udid] = server
+    return server
+
+
+async def stop_serve(udid: str) -> None:
+    server = _servers.pop(udid, None)
+    if server is not None:
+        await server.close()
 
 
 @dataclass
@@ -626,7 +686,10 @@ class AXeExplorerClient:
         except Exception as e:
             logger.debug(f"CDP setup skipped: {e}")
 
+        await start_serve(udid)
+
     async def disconnect(self) -> None:
+        await stop_serve(self._udid)
         if self._cdp:
             await self._cdp.disconnect()
             self._cdp = None

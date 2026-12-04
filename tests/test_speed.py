@@ -23,9 +23,24 @@ def _engine(tmp_path, controller):
                              output_dir=str(tmp_path), mode=ExplorationMode.MC)
 
 
+class _VisionPrior:
+    """The one reader of a new screen's screenshot (PER-904)."""
+
+    vision_enabled = True
+
+    async def __call__(self, node):
+        return {}
+
+
+def _vision_engine(tmp_path, controller):
+    return ExplorationEngine(controller=controller, app_bundle_id="com.markov.testbed",
+                             output_dir=str(tmp_path), mode=ExplorationMode.AI,
+                             prior_provider=_VisionPrior())
+
+
 async def test_a_known_screen_is_not_photographed_again(tmp_path):
     controller = _CountingShots(tree=_app("Testbed", _button("Профиль", 200), _button("Счета", 260)))
-    engine = _engine(tmp_path, controller)
+    engine = _vision_engine(tmp_path, controller)
 
     first = await engine._capture_screen()
     engine.graph.add_node(first)
@@ -36,9 +51,9 @@ async def test_a_known_screen_is_not_photographed_again(tmp_path):
     assert controller.shots == 1
 
 
-async def test_every_new_screen_gets_a_screenshot(tmp_path):
+async def test_every_new_screen_gets_a_screenshot_when_vision_reads_it(tmp_path):
     controller = _CountingShots(tree=_app("Testbed", _button("Профиль", 200)))
-    engine = _engine(tmp_path, controller)
+    engine = _vision_engine(tmp_path, controller)
     engine.graph.add_node(await engine._capture_screen())
     controller.tree = _app("Testbed", _button("Назад", 60), _button("Редактировать", 300))
 
