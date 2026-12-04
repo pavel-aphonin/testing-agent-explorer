@@ -274,7 +274,9 @@ async def test_the_form_result_is_the_screen_the_submit_wait_just_read(tmp_path,
     monkeypatch.setattr(other_eng, "_type_into_field", no_typing)
     await other_eng._fill_and_submit([field_el])
 
-    assert reads_with_result == other.reads  # recording the result read nothing more
+    # A new screen is read afresh once: a reused read can be mid-push
+    # (Wikipedia run 14: «Settings › Community» with 5 of its 16 actions).
+    assert reads_with_result == other.reads + 1
     assert eng.current_screen_id != "form"  # the result is a screen of its own
 
 

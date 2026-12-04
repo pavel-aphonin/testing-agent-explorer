@@ -220,7 +220,17 @@ async def test_visited_tab_drops_below_content_on_every_screen(tmp_path, monkeyp
 async def test_screen_without_tab_bar_keeps_uniform_priors(tmp_path):
     from explorer.engine import structural_priors
 
-    assert structural_priors(_node("profile", ["Назад", "Фото профиля", "Обо мне"])) is None
+    assert structural_priors(_node("profile", ["Фото профиля", "Обо мне"])) is None
+
+
+async def test_back_is_tried_after_the_screens_own_actions(tmp_path):
+    # Wikipedia run 14: Back first on every article, its toolbar last; each
+    # article was left before the toolbar's turn (written off 9 of 9).
+    from explorer.engine import BACK_PRIOR_WEIGHT, structural_priors
+
+    priors = structural_priors(_node("profile", ["Назад", "Фото профиля", "Обо мне"]))
+
+    assert sorted(priors.values()) == [BACK_PRIOR_WEIGHT, 1.0, 1.0]
 
 
 def _tree(*windows):

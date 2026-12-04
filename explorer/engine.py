@@ -197,6 +197,11 @@ _SYSTEM_UI_TRIGGER_RE = re.compile(
 # first (aweassist run 3, steps 63–69: nothing but tab hops).
 TAB_BAR_PRIOR_WEIGHT = 10.0
 TAB_VISITED_WEIGHT = 0.1
+# Back leaves the screen: tried last, after the screen's own actions.
+# Wikipedia run 14: with ties broken top-down, Back came first on every
+# article, the toolbar at the bottom last; each article was left before its
+# toolbar's turn and written off later as unreachable (9 of 9).
+BACK_PRIOR_WEIGHT = 0.1
 
 
 def structural_priors(
@@ -208,6 +213,8 @@ def structural_priors(
     PUCT's uniform default."""
 
     def weight(el: ElementSnapshot) -> float:
+        if is_back_button(el):
+            return BACK_PRIOR_WEIGHT
         if el.element_type not in TAB_BAR_TYPES:
             return 1.0
         return TAB_VISITED_WEIGHT if el.label in visited_tabs else TAB_BAR_PRIOR_WEIGHT
@@ -1608,6 +1615,11 @@ class ExplorationEngine:
         on a running app only foregrounds it, so the session survives.
         """
         node = await self._capture_screen_once(reuse=reuse)
+        if reuse and node.screen_id not in self.graph.nodes:
+            # A new screen is read afresh: a reused read can be mid-push
+            # (Wikipedia run 14: «Settings › Community» recorded with 5 of
+            # its 16 actions, the rows not in yet, and never corrected).
+            node = await self._capture_screen_once()
         label = (node.app_label or "").strip()
         if self._app_label is None:
             self._app_label = label or None

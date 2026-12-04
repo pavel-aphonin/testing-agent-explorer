@@ -567,3 +567,20 @@ async def test_the_capture_after_settled_polls_reuses_their_read(tmp_path, monke
 
     assert controller.reuses[-1] is True          # the final capture
     assert not any(controller.reuses[:-1])        # polls read afresh
+
+
+async def test_a_new_screen_after_settled_polls_is_read_afresh(tmp_path, monkeypatch):
+    # Wikipedia run 14: the reused read of a sheet still pushing in gave
+    # «Settings › Community» 5 of its 16 actions, never corrected.
+    from explorer.engine import native_fingerprint
+
+    _clocked(monkeypatch)
+    controller = _ReuseRecorder(tree=HOME, screens=[HOME, PROFILE])
+    engine = _engine(tmp_path, controller)
+    engine.graph.add_node(await engine._capture_screen())
+    controller.reuses = []
+
+    node = await engine._await_outcome("home-id", native_fingerprint(HOME))
+
+    assert node.screen_id not in engine.graph.nodes
+    assert controller.reuses[-2:] == [True, False]

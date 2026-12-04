@@ -166,6 +166,22 @@ def _name_key(name: str) -> str:
     return _COUNTED_NOUN_RE.sub(r"# \1", normalize_label(name))
 
 
+def _same_tab_root(a: ScreenNode, b: ScreenNode) -> bool:
+    """Two reads of one tab's root: the same tab bar with the same tab
+    selected, no back button, no sheet, an input on both or neither. Its
+    name may come from content (Wikipedia run 14: the Search tab read as
+    «Today» after a heading of its history list; 4 replays refused)."""
+    tabs = _tab_bar(a)
+    selected = _selected_tabs(a)
+    return (
+        len(tabs) >= MIN_FAMILY_TABS and tabs == _tab_bar(b)
+        and bool(selected) and selected == _selected_tabs(b)
+        and not a.is_modal and not b.is_modal
+        and not _has_back(a) and not _has_back(b)
+        and _has_input(a) == _has_input(b)
+    )
+
+
 def is_same_family(a: ScreenNode, b: ScreenNode) -> bool:
     """Two states of one live screen (a feed, a map, a search page).
 
@@ -179,6 +195,8 @@ def is_same_family(a: ScreenNode, b: ScreenNode) -> bool:
     with one name are different screens), so half of the actions must
     agree as well.
     """
+    if _same_tab_root(a, b):
+        return True
     if not a.name or a.name == a.app_label or _name_key(a.name) != _name_key(b.name):
         return False
     if a.is_modal != b.is_modal or _has_back(a) != _has_back(b) or _has_input(a) != _has_input(b):
@@ -189,6 +207,11 @@ def is_same_family(a: ScreenNode, b: ScreenNode) -> bool:
     # No tab bar (a sheet, a pushed page): the name alone is weak, so the
     # actions must still half agree. A list of topics gains and loses rows.
     ka, kb = _content_actions(a), _content_actions(b)
+    if a.name != b.name and len(ka & kb) >= MIN_SAME_ACTIONS and len(ka & kb) / len(ka | kb) >= FAMILY_JACCARD:
+        # Names that differ only by a count («0 tabs» / «1 tab»): the count
+        # is content, and so is the row it changes (Wikipedia run 14: the
+        # empty sheet's «Your tabs will show up here»; 3 replays refused).
+        return True
     if len(ka) >= MIN_SAME_ACTIONS and ka == kb:
         # A small sheet with the very same actions (Wikipedia run 11:
         # «Activity», 4 actions, two ids by its text): too few actions for

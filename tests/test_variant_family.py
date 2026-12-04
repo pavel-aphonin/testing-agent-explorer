@@ -229,3 +229,27 @@ def test_root_with_a_leftover_back_button_is_the_same_root(tmp_path):
     assert merged.screen_id == "home"
     assert not any(el.test_id == "BackButton" for el in home.interactive_elements)
     assert is_variant(_home("a"), _home("b", back=True))
+
+
+def test_a_tab_root_named_after_its_content_is_the_same_root():
+    # Wikipedia run 14: the Search tab read as «Today» after a heading of its
+    # history list; 4 replays refused to tap on it.
+    a = _screen("a", ["Clear"], name="Search", selected="Поиск", field=True)
+    b = _screen("b", ["Clear", "Today item"], name="Today", selected="Поиск", field=True)
+
+    assert is_variant(a, b)
+
+
+def test_another_selected_tab_is_still_another_root():
+    a = _screen("a", ["x"], name="Лента", selected="Лента")
+    b = _screen("b", ["x"], name="Лента", selected="Карта")
+
+    assert not is_variant(a, b)
+
+
+def test_names_differing_by_a_count_need_most_actions_in_common():
+    # «0 tabs» shows an empty-state row where «1 tab» has «Close».
+    a = _screen("a", ["Add tab", "Done", "Edit", "Your tabs will show up here"], name="0 tabs", tabs=[], modal=True)
+    b = _screen("b", ["Add tab", "Done", "Edit", "Close"], name="1 tab", tabs=[], modal=True)
+
+    assert is_variant(a, b)
