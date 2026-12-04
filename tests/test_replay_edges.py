@@ -347,3 +347,41 @@ async def test_a_step_read_before_its_transition_shows_is_read_again(monkeypatch
     reached = await replay_path(phone, [ab, bc], capture, graph=graph, on_transition=record)
 
     assert reached == "C"
+
+
+async def test_a_step_landing_off_the_path_re_plans_from_there(monkeypatch):
+    # Wikipedia run 14: a sheet's «Cancel» closed onto another tab than the
+    # recorded one; 13 of 38 replays stopped and went Back + relaunch,
+    # though the tab they were on had a path to the target.
+    cancel, tab_t = _tap("S", "A", "Cancel"), _tap("A", "T", "Target")
+    from_b = _tap("B", "T", "Other")
+    graph = _graph([cancel, tab_t, from_b])
+    phone = _Phone({"S": "B", "B": "T", "A": "T"}, here="S")
+    capture, record = _run(monkeypatch, graph, phone, [cancel, tab_t])
+
+    async def fast(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(navigator, "_await_change", fast)
+    reached = await replay_path(phone, [cancel, tab_t], capture, graph=graph, on_transition=record)
+
+    assert reached == "T"
+    assert cancel.stale and not cancel.dead
+
+
+async def test_a_step_whose_tap_went_nowhere_counts_towards_dead(monkeypatch):
+    # Wikipedia run 14: a map label recorded as the way to an article; on
+    # replay the tap stays on the map, 4 times.
+    pin, read = _tap("M", "K", "Kerguelen"), _tap("K", "X", "More")
+    graph = _graph([pin, read])
+    phone = _Phone({"M": "M"}, here="M")
+    capture, record = _run(monkeypatch, graph, phone, [pin, read])
+
+    async def fast(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(navigator, "_await_change", fast)
+    for _ in range(2):
+        await replay_path(phone, [pin, read], capture, graph=graph, on_transition=record)
+
+    assert pin.dead

@@ -275,7 +275,27 @@ async def replay_path(
                 # The step that brought us here led off the path; with no
                 # previous step the start itself was wrong: nothing to blame.
                 graph.failed_edge = previous
-            return live
+            if previous is None:
+                return live
+            if live == previous.source_screen_id or _is_variant_of(graph, live, previous.source_screen_id):
+                # Its tap went nowhere: an edge recorded on content that
+                # moves (Wikipedia run 14: a map label replayed 4 times).
+                # Twice and it is dead.
+                previous.replay_failed()
+            else:
+                previous.stale = True
+            # Re-plan from where we are instead of Back and a relaunch
+            # (Wikipedia run 14: a sheet's «Cancel» closes onto whichever tab
+            # was under it, 13 of 38 stops; those tabs have paths).
+            detour = graph.find_path(live, target) if graph is not None and target else None
+            if reroutes <= 0 or not detour or any(e.stale for e in detour):
+                return live
+            reroutes -= 1
+            logger.info(f"Re-planning from {live[:8]} to {target[:8]} ({len(detour)} steps)")
+            remaining = list(detour)
+            landed_id = live
+            previous = None
+            continue
         before = await _fingerprint(controller, fresh=False)
         if edge.action.action_type == "input" and replay_input is not None:
             success = await replay_input(edge.action)
@@ -311,13 +331,13 @@ async def replay_path(
         if on_transition is not None:
             landed_id, _ = await capture_fn()
             if (
-                remaining and before is not None and landed_id != edge.target_screen_id
-                and (landed_id == edge.source_screen_id or _is_variant_of(graph, landed_id, edge.source_screen_id))
+                before is not None and landed_id != edge.target_screen_id
+                and not _is_variant_of(graph, landed_id, edge.target_screen_id)
             ):
-                # Still the step's source after the short animation pause:
-                # the transition has not shown yet. Wikipedia run 13: 19 of
-                # 55 «step expects X but the live screen is Y» had Y = the
-                # previous step's source, read before the tab switched.
+                # Not the target: read once more after the screen settles.
+                # Wikipedia run 13: 19 of 55 stops read the step's source
+                # before a tab switched; run 14: 8 read an article still
+                # sliding in over the list it was opened from.
                 await _await_change(controller, before, STEP_MAX_S, SETTLE_DELAY)
                 landed_id, _ = await capture_fn()
             if landed_id != edge.target_screen_id and not _is_variant_of(
