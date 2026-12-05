@@ -1688,11 +1688,13 @@ class ExplorationEngine:
             # looked like a self-loop, then «Выйти» was tapped inside iOS
             # Settings), so check before acting, not only after.
             print(f"    -> Another app in front ({root_label!r}); returning", flush=True)
+            foreign_fp = native_fingerprint(elements)
             await self.controller.launch_app(self.app_bundle_id)
-            await self._await_stable()
+            await self._await_stable(max_s=3.0, before_fp=foreign_fp)
             new_node = await self._capture_screen(reuse=True)
-            self.current_screen_id = new_node.screen_id
-            self.graph.add_node(new_node)
+            if not self._app_label or (new_node.app_label or "").strip() == self._app_label:
+                self.current_screen_id = new_node.screen_id
+                self.graph.add_node(new_node)
             return
 
         # Collect all labels from the raw element dicts
@@ -1976,9 +1978,20 @@ class ExplorationEngine:
             flush=True,
         )
         logger.warning("Action left the app for %r; returning", label)
+        foreign_fp = native_fingerprint(await self._peek(fresh=False))
         await self.controller.launch_app(self.app_bundle_id)
-        await self._await_stable()
-        return await self._capture_screen(return_to_app=False, reuse=True)
+        await self._await_stable(max_s=3.0, before_fp=foreign_fp)
+        returned = await self._capture_screen(return_to_app=False, reuse=True)
+        ret_label = (returned.app_label or "").strip()
+        if self._app_label and ret_label and ret_label != self._app_label:
+            await self.controller.launch_app(self.app_bundle_id)
+            await asyncio.sleep(0.6)
+            await self._await_stable(max_s=3.0, before_fp=foreign_fp)
+            returned = await self._capture_screen(return_to_app=False)
+            ret_label = (returned.app_label or "").strip()
+            if ret_label and ret_label != self._app_label and self.current_screen_id in self.graph.nodes:
+                return self.graph.nodes[self.current_screen_id]
+        return returned
 
     async def _capture_screen_once(self, reuse: bool = False) -> ScreenNode:
         """``reuse``: a read of this screen taken a moment ago serves, if it

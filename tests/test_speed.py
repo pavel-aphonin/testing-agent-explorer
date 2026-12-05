@@ -708,3 +708,27 @@ async def test_scroll_into_view_looks_in_native_tree_before_probing_web_pages(mo
     found = await client.scroll_into_view("Button", "More", "More", {"x": 350, "y": 810, "width": 40, "height": 40})
     assert found is not None
     assert calls["point"] == 0
+
+
+async def test_return_from_foreign_app_waits_past_foreign_frames(tmp_path, monkeypatch):
+    # run-traps-8: with STABLE_POLL_S=0.16, two reads at 0.16s and 0.32s after
+    # launch_app still saw iOS 'Settings' animating out and returned the foreign
+    # node into the graph. Passing before_fp=foreign_fp waits until Testbed is back.
+    _clocked(monkeypatch)
+    foreign = _app("Settings", _button("General", 120), _button("Privacy", 180))
+    controller = _AxeLike(
+        tree=HOME,
+        screens=[HOME, foreign, foreign, foreign, HOME, HOME],
+    )
+    async def _launch(_bundle: str) -> bool:
+        return True
+    controller.launch_app = _launch
+    engine = _engine(tmp_path, controller)
+    home = await engine._capture_screen()
+    engine.graph.add_node(home)
+    engine.current_screen_id = home.screen_id
+
+    returned = await engine._capture_screen()
+    assert returned.app_label == "Testbed"
+    assert returned.screen_id == home.screen_id
+
