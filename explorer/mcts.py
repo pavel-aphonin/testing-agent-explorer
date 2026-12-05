@@ -199,5 +199,8 @@ class PUCTSelector:
     def stats_for(self, state_id: str) -> StateStats | None:
         return self._states.get(state_id)
 
+    def has_state(self, state_id: str) -> bool:
+        return state_id in self._states
+
     def known_states(self) -> list[str]:
         return list(self._states.keys())

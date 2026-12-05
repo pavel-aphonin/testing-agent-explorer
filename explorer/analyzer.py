@@ -1,6 +1,7 @@
 """Element classification: convert raw accessibility elements to typed snapshots."""
 
 import re
+from dataclasses import dataclass
 
 from explorer.models import ElementKind, ElementSnapshot, ScreenNode
 from explorer.screen_defects import detect_defects
@@ -224,58 +225,88 @@ def _name_key(name: str) -> str:
     return _COUNTED_NOUN_RE.sub(r"# \1", normalize_label(name))
 
 
-def _same_tab_root(a: ScreenNode, b: ScreenNode) -> bool:
+@dataclass(frozen=True, slots=True)
+class _NodeSig:
+    name_key: str
+    title: str | None
+    tabs: frozenset[tuple[str, str]]
+    selected_tabs: frozenset[str]
+    has_back: bool
+    has_nav_back: bool
+    has_input: bool
+    content: frozenset[tuple[str, str]]
+    without_back: frozenset[tuple[str, str]]
+    chrome: frozenset[str]
+
+
+_SIG_CACHE_LIMIT = 8192
+_sig_cache: dict[int, tuple] = {}
+
+
+def _sig(node: ScreenNode) -> _NodeSig:
+    """Cached structural sets of ``node`` (invalidated if elements/fields mutate)."""
+    key = id(node)
+    entry = _sig_cache.get(key)
+    ni, ne = len(node.interactive_elements), len(node.elements)
+    if (
+        entry is not None
+        and entry[0] is node
+        and entry[1] == ni
+        and entry[2] == ne
+        and entry[3] == node.name
+        and entry[4] == node.app_label
+        and entry[5] == node.is_modal
+    ):
+        return entry[6]
+    sig = _NodeSig(
+        name_key=_name_key(node.name) if node.name else "",
+        title=_title(node),
+        tabs=_tab_bar(node),
+        selected_tabs=_selected_tabs(node),
+        has_back=_has_back(node),
+        has_nav_back=any(is_nav_back(s) for s in node.interactive_elements),
+        has_input=_has_input(node),
+        content=frozenset(_content_actions(node)),
+        without_back=frozenset(_without_back(node)),
+        chrome=frozenset(_chrome_buttons(node)),
+    )
+    if len(_sig_cache) >= _SIG_CACHE_LIMIT:
+        _sig_cache.pop(next(iter(_sig_cache)))
+    _sig_cache[key] = (node, ni, ne, node.name, node.app_label, node.is_modal, sig)
+    return sig
+
+
+def _same_tab_root(a: ScreenNode, b: ScreenNode, sa: _NodeSig | None = None, sb: _NodeSig | None = None) -> bool:
     """Two reads of one tab's root: the same tab bar with the same tab
     selected, no back button, no sheet, an input on both or neither. Its
     name may come from content (Wikipedia run 14: the Search tab read as
     «Today» after a heading of its history list; 4 replays refused)."""
-    tabs = _tab_bar(a)
-    selected = _selected_tabs(a)
+    sa = sa or _sig(a)
+    sb = sb or _sig(b)
     return (
-        len(tabs) >= MIN_FAMILY_TABS and tabs == _tab_bar(b)
-        and bool(selected) and selected == _selected_tabs(b)
+        len(sa.tabs) >= MIN_FAMILY_TABS and sa.tabs == sb.tabs
+        and bool(sa.selected_tabs) and sa.selected_tabs == sb.selected_tabs
         and not a.is_modal and not b.is_modal
-        and not _has_back(a) and not _has_back(b)
-        and _has_input(a) == _has_input(b)
+        and not sa.has_back and not sb.has_back
+        and sa.has_input == sb.has_input
     )
 
 
 def is_same_family(a: ScreenNode, b: ScreenNode) -> bool:
-    """Two states of one live screen (a feed, a map, a search page).
-
-    Their content (cards, article lists) differs on every visit, so the
-    action overlap of is_variant says nothing. What stays is the frame:
-    the same name, the same tab bar with the same tab selected, the same
-    depth (back button or not), both or neither a sheet, and an input
-    field on both or neither. Wikipedia run 5 had «Community» as 21 nodes
-    and wrote off 22 of 25 unreachable screens that had a reachable
-    sibling. Without a tab bar the name is weak evidence (testbed screens
-    with one name are different screens), so half of the actions must
-    agree as well.
-    """
-    if _same_tab_root(a, b):
+    """Two states of one live screen (a feed, a map, a search page)."""
+    sa, sb = _sig(a), _sig(b)
+    if _same_tab_root(a, b, sa, sb):
         return True
-    if not a.name or a.name == a.app_label or _name_key(a.name) != _name_key(b.name):
+    if not a.name or a.name == a.app_label or sa.name_key != sb.name_key:
         return False
-    if a.is_modal != b.is_modal or _has_back(a) != _has_back(b) or _has_input(a) != _has_input(b):
+    if a.is_modal != b.is_modal or sa.has_back != sb.has_back or sa.has_input != sb.has_input:
         return False
-    tabs = _tab_bar(a)
-    if len(tabs) >= MIN_FAMILY_TABS:
-        return tabs == _tab_bar(b) and _selected_tabs(a) == _selected_tabs(b)
-    # No tab bar (a sheet, a pushed page): the name alone is weak, so the
-    # actions must still half agree. A list of topics gains and loses rows.
-    ka, kb = _content_actions(a), _content_actions(b)
+    if len(sa.tabs) >= MIN_FAMILY_TABS:
+        return sa.tabs == sb.tabs and sa.selected_tabs == sb.selected_tabs
+    ka, kb = sa.content, sb.content
     if a.name != b.name and len(ka & kb) >= MIN_SAME_ACTIONS and len(ka & kb) / len(ka | kb) >= FAMILY_JACCARD:
-        # Names that differ only by a count («0 tabs» / «1 tab»): the count
-        # is content, and so is the row it changes (Wikipedia run 14: the
-        # empty sheet's «Your tabs will show up here»; 3 replays refused).
         return True
     if len(ka) >= MIN_SAME_ACTIONS and ka == kb:
-        # A small sheet with the very same actions (Wikipedia run 11:
-        # «Activity», 4 actions, two ids by its text): too few actions for
-        # the overlap rule, so a replay refused to tap on it 7 times. Not
-        # one or two: a sheet's name often comes from the tab under it, and
-        # two alerts with one «Close» each are not one screen.
         return True
     if min(len(ka), len(kb)) < MIN_VARIANT_ACTIONS:
         return False
@@ -284,27 +315,17 @@ def is_same_family(a: ScreenNode, b: ScreenNode) -> bool:
 
 def is_same_template(a: ScreenNode, b: ScreenNode) -> bool:
     """Two instances of one pushed detail template (articles, talk pages,
-    product cards).
-
-    Wikipedia run 15 created 26 article nodes and 24 Talk nodes because each
-    instance carries its own heading and body hyperlinks. Pushed detail pages
-    without a tab bar are one template when they share rich top/bottom chrome
-    (>=5 buttons, >=0.8 overlap) or share a non-generic screen name and at
-    least 3 identical chrome buttons.
-    """
-    if a.is_modal != b.is_modal or _has_input(a) != _has_input(b):
+    product cards)."""
+    sa, sb = _sig(a), _sig(b)
+    if a.is_modal != b.is_modal or sa.has_input != sb.has_input:
         return False
-    if _tab_bar(a) or _tab_bar(b):
+    if sa.tabs or sb.tabs or not sa.has_nav_back or not sb.has_nav_back:
         return False
-    if not any(is_nav_back(s) for s in a.interactive_elements) or not any(
-        is_nav_back(s) for s in b.interactive_elements
-    ):
-        return False
-    ca, cb = _chrome_buttons(a), _chrome_buttons(b)
+    ca, cb = sa.chrome, sb.chrome
     if min(len(ca), len(cb)) >= MIN_TEMPLATE_CHROME and len(ca & cb) / len(ca | cb) >= TEMPLATE_CHROME_JACCARD:
         return True
     if (
-        a.name and a.name != a.app_label and _name_key(a.name) == _name_key(b.name)
+        a.name and a.name != a.app_label and sa.name_key == sb.name_key
         and len(ca) >= MIN_SAME_ACTIONS and ca == cb
     ):
         return True
@@ -314,26 +335,16 @@ def is_same_template(a: ScreenNode, b: ScreenNode) -> bool:
 def is_variant(a: ScreenNode, b: ScreenNode) -> bool:
     """Two fingerprints of one screen: a card more, a banner, a title that
     collapsed on scroll, an error with a «reload» button, or another data
-    instance of the same detail template.
-
-    Overlap alone is not enough. The expanded panel on aweassist's main
-    screen shares 97 of 101 actions with it, because what it covers stays
-    in the tree; its back button is what gives it away. Two sheets can
-    offer the same buttons under different titles.
-    """
+    instance of the same detail template."""
     if is_same_family(a, b) or is_same_template(a, b):
         return True
-    ka, kb = _content_actions(a), _content_actions(b)
+    sa, sb = _sig(a), _sig(b)
+    ka, kb = sa.content, sb.content
     if min(len(ka), len(kb)) < MIN_VARIANT_ACTIONS:
         return False
-    # A root read while a pushed screen is still sliding off keeps that
-    # screen's back button and nav-bar heading for a moment (testbed traps-6:
-    # «home» four times, three named after the sliding screen). Exactly the
-    # same non-back actions on two non-modal screens is that root.
-    if _has_back(a) != _has_back(b):
-        return a.is_modal == b.is_modal and _without_back(a) == _without_back(b)
-    ta, tb = _title(a), _title(b)
-    if ta and tb and ta != tb:
+    if sa.has_back != sb.has_back:
+        return a.is_modal == b.is_modal and sa.without_back == sb.without_back
+    if sa.title and sb.title and sa.title != sb.title:
         return False
     return len(ka & kb) / len(ka | kb) >= VARIANT_JACCARD
 

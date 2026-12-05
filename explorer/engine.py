@@ -418,7 +418,7 @@ class ExplorationEngine:
             self.graph.launch_screens.append(initial_node.screen_id)
         self.current_screen_id = initial_node.screen_id
         await self._on_screen_landed(initial_node, is_new=is_new, step=0)
-        self._save_checkpoint()
+        self._save_checkpoint(force=True)
 
         print(
             f">>> Initial screen: {initial_node.name!r} "
@@ -662,7 +662,7 @@ class ExplorationEngine:
         finally:
             # Finalize
             self.graph.exploration_end = datetime.now()
-            self._save_checkpoint()
+            self._save_checkpoint(force=True)
             await self._emit_stats(step=self.step_idx)
             logger.info(f"Exploration complete. {self.graph.stats()}")
 
@@ -695,7 +695,7 @@ class ExplorationEngine:
         Also rebuilds the action_id → element map and queries the optional
         prior_provider when the mode requests LLM priors.
         """
-        if node.screen_id in self.puct.known_states():
+        if self.puct.has_state(node.screen_id):
             # Already registered; just refresh the action map.
             self._rebuild_action_map(node)
             return
@@ -750,7 +750,7 @@ class ExplorationEngine:
             is_new
             and self.mode_config.use_llm_priors
             and self.prior_provider is not None
-            and node.screen_id not in self.puct.known_states()
+            and not self.puct.has_state(node.screen_id)
         ):
             try:
                 raw = self.prior_provider(node)
@@ -761,7 +761,7 @@ class ExplorationEngine:
             except Exception:
                 logger.exception("async prior_provider failed; uniform priors")
 
-        if node.screen_id not in self.puct.known_states():
+        if not self.puct.has_state(node.screen_id):
             action_ids = [action_id_for(el) for el in node.interactive_elements]
             self.puct.register_state(
                 node.screen_id, action_ids, priors=priors or structural_priors(node, self._visited_tabs)
@@ -2146,7 +2146,7 @@ class ExplorationEngine:
         here or a launch screen, while routes through dead edges do. Screens
         no recorded route reaches at all are left to the trip and its Back
         presses, as before."""
-        if not any(e.dead for e in self.graph.edges):
+        if not any(e.dead for e in self.graph.nav_edges()):
             return False
         starts = set(self.graph.launch_screens)
         if self.current_screen_id:
@@ -2266,7 +2266,7 @@ class ExplorationEngine:
             return self.graph.nodes[self.current_screen_id].name or self.current_screen_id[:8]
         return "unknown"
 
-    def _save_checkpoint(self) -> None:
-        """Save current graph state to checkpoint file."""
+    def _save_checkpoint(self, force: bool = False) -> None:
+        """Save current graph state to checkpoint file (incremental between snapshots)."""
         checkpoint_path = self.output_dir / "checkpoint.json"
-        self.graph.save(checkpoint_path)
+        self.graph.checkpoint(checkpoint_path, force_snapshot=force)

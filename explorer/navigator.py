@@ -390,8 +390,8 @@ def add_replay_edge(graph: AppGraph, source_id: str, action: ActionDetail, lande
     if _is_variant_of(graph, landed_id, source_id):
         return False
     signature = action.signature()
-    for e in graph.edges:
-        if e.source_screen_id == source_id and e.action.signature() == signature and (
+    for e in graph.outgoing_edges(source_id):
+        if e.action.signature() == signature and (
             e.target_screen_id == landed_id or _is_variant_of(graph, landed_id, e.target_screen_id)
         ):
             e.replay_worked()  # seen working again

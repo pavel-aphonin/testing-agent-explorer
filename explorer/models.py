@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from collections import deque
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class ElementKind(StrEnum):
@@ -179,6 +180,46 @@ class AppGraph(BaseModel):
     # in the order they were first seen. A result of the run, like the
     # screens: they do not steer the exploration.
     defects: list[ScreenDefect] = Field(default_factory=list)
+    _out_edges: dict[str, list[GraphEdge]] = PrivateAttr(default_factory=dict)
+    _nav_out: dict[str, list[GraphEdge]] = PrivateAttr(default_factory=dict)
+    _nav_edges: list[GraphEdge] = PrivateAttr(default_factory=list)
+    _opened_pairs: set[tuple[str, str]] = PrivateAttr(default_factory=set)
+    _indexed_len: int = PrivateAttr(default=-1)
+    _indexed_list_id: int = PrivateAttr(default=-1)
+    _journaled_edges: int = PrivateAttr(default=0)
+    _journaled_nodes: dict[str, tuple[int, int]] = PrivateAttr(default_factory=dict)
+    _journaled_launches: int = PrivateAttr(default=0)
+    _journaled_defects: int = PrivateAttr(default=0)
+    _steps_since_snapshot: int = PrivateAttr(default=0)
+
+    def _ensure_index(self) -> None:
+        """Keep per-source and non-self-loop edge indices in sync with ``self.edges``."""
+        if self._indexed_list_id == id(self.edges) and self._indexed_len == len(self.edges):
+            return
+        out: dict[str, list[GraphEdge]] = {}
+        nav_out: dict[str, list[GraphEdge]] = {}
+        nav_edges: list[GraphEdge] = []
+        opened: set[tuple[str, str]] = set()
+        for e in self.edges:
+            out.setdefault(e.source_screen_id, []).append(e)
+            opened.add((e.source_screen_id, e.target_screen_id))
+            if e.source_screen_id != e.target_screen_id:
+                nav_out.setdefault(e.source_screen_id, []).append(e)
+                nav_edges.append(e)
+        self._out_edges = out
+        self._nav_out = nav_out
+        self._nav_edges = nav_edges
+        self._opened_pairs = opened
+        self._indexed_list_id = id(self.edges)
+        self._indexed_len = len(self.edges)
+
+    def outgoing_edges(self, screen_id: str) -> list[GraphEdge]:
+        self._ensure_index()
+        return self._out_edges.get(screen_id, [])
+
+    def nav_edges(self) -> list[GraphEdge]:
+        self._ensure_index()
+        return self._nav_edges
 
     def record_defects(self, node: ScreenNode) -> None:
         """Keep the defect signs of a capture, once per screen and text."""
@@ -204,7 +245,16 @@ class AppGraph(BaseModel):
         return True
 
     def add_edge(self, edge: GraphEdge) -> None:
-        self.edges.append(edge)
+        if self._indexed_list_id == id(self.edges) and self._indexed_len == len(self.edges):
+            self.edges.append(edge)
+            self._out_edges.setdefault(edge.source_screen_id, []).append(edge)
+            self._opened_pairs.add((edge.source_screen_id, edge.target_screen_id))
+            if edge.source_screen_id != edge.target_screen_id:
+                self._nav_out.setdefault(edge.source_screen_id, []).append(edge)
+                self._nav_edges.append(edge)
+            self._indexed_len += 1
+        else:
+            self.edges.append(edge)
         self.total_actions += 1
 
     @property
@@ -226,11 +276,7 @@ class AppGraph(BaseModel):
 
     def get_explored_action_signatures(self, screen_id: str) -> set[str]:
         """Return set of action signatures already explored from this screen."""
-        sigs = set()
-        for e in self.edges:
-            if e.source_screen_id == screen_id:
-                sigs.add(e.action.signature())
-        return sigs
+        return {e.action.signature() for e in self.outgoing_edges(screen_id)}
 
     def get_unexplored_actions(
         self, screen_id: str
@@ -247,10 +293,9 @@ class AppGraph(BaseModel):
         # 20 steps in a row. Marker edges recorded without a frame match
         # on label + test id.
         explored: set[tuple[str, str, str]] = set()
-        for e in self.edges:
-            if e.source_screen_id == screen_id:
-                a = e.action
-                explored.add((a.target_label or "", a.target_test_id or "", _frame_key(a.target_frame)))
+        for e in self.outgoing_edges(screen_id):
+            a = e.action
+            explored.add((a.target_label or "", a.target_test_id or "", _frame_key(a.target_frame)))
         unexplored = []
         for el in node.interactive_elements:
             # Include frame position to disambiguate elements without labels
@@ -281,80 +326,172 @@ class AppGraph(BaseModel):
         Stale edges are avoided while any other way exists; with
         ``allow_stale=False`` they are never used (looking for an alternative
         to a route that just failed). Dead edges are never used."""
-        path = self._find_path(from_id, to_id, avoid_stale=True)
-        if path or not allow_stale:
+        path, skipped_stale = self._find_path(from_id, to_id, avoid_stale=True)
+        if path is not None or not allow_stale or not skipped_stale:
             return path
-        return self._find_path(from_id, to_id, avoid_stale=False)
+        path, _ = self._find_path(from_id, to_id, avoid_stale=False)
+        return path
 
     def reachable_from(self, starts: set[str], include_dead: bool = False) -> set[str]:
         """Screens some path of live (not dead, unless ``include_dead``)
         edges leads to from ``starts``, the starts included. Modal closing
         is not modelled: this is an upper bound, for telling apart screens
         no route can ever reach."""
-        adj: dict[str, list[str]] = {}
-        for e in self.edges:
-            if include_dead or not e.dead:
-                adj.setdefault(e.source_screen_id, []).append(e.target_screen_id)
+        self._ensure_index()
+        nav_out = self._nav_out
         seen = set(starts)
         queue = deque(starts)
         while queue:
-            for target in adj.get(queue.popleft(), []):
+            for e in nav_out.get(queue.popleft(), ()):
+                if not include_dead and e.dead:
+                    continue
+                target = e.target_screen_id
                 if target not in seen:
                     seen.add(target)
                     queue.append(target)
         return seen
 
-    def _find_path(self, from_id: str, to_id: str, avoid_stale: bool) -> list[GraphEdge] | None:
+    def _find_path(
+        self, from_id: str, to_id: str, avoid_stale: bool
+    ) -> tuple[list[GraphEdge] | None, bool]:
         if from_id == to_id:
-            return []
-
-        # Build adjacency: screen_id -> [(edge, target_screen_id)]
-        adj: dict[str, list[tuple[GraphEdge, str]]] = {}
-        for e in self.edges:
-            if e.dead or (avoid_stale and e.stale):
-                continue
-            if e.source_screen_id not in adj:
-                adj[e.source_screen_id] = []
-            adj[e.source_screen_id].append((e, e.target_screen_id))
+            return [], False
+        self._ensure_index()
+        nav_out = self._nav_out
+        opened = self._opened_pairs
+        nodes = self.nodes
+        skipped_stale = False
 
         # Closing a modal returns to whatever opened it, and one modal can
         # open from several screens: «sheet → history» is no way to get
         # from «benefits» to «history». Only a modal we are on can be left.
-        opened = {(e.source_screen_id, e.target_screen_id) for e in self.edges}
-
         def closes_modal(source: str, target: str) -> bool:
-            node = self.nodes.get(source)
+            node = nodes.get(source)
             return source != from_id and node is not None and node.is_modal and (target, source) in opened
 
         visited = {from_id}
-        queue: deque[tuple[str, list[GraphEdge]]] = deque()
-        queue.append((from_id, []))
+        queue: deque[tuple[str, list[GraphEdge]]] = deque([(from_id, [])])
 
         while queue:
             current, path = queue.popleft()
-            for edge, target in adj.get(current, []):
+            for edge in nav_out.get(current, ()):
+                if edge.dead:
+                    continue
+                if avoid_stale and edge.stale:
+                    skipped_stale = True
+                    continue
+                target = edge.target_screen_id
                 if target in visited or closes_modal(current, target):
                     continue
                 new_path = path + [edge]
                 if target == to_id:
-                    return new_path
+                    return new_path, skipped_stale
                 visited.add(target)
                 queue.append((target, new_path))
 
-        return None  # no path found
+        return None, skipped_stale  # no path found
 
-    def save(self, path: str | Path) -> None:
-        """Serialize graph to JSON file."""
-        Path(path).write_text(
-            self.model_dump_json(indent=2),
-            encoding="utf-8",
-        )
+    def save(self, path: str | Path, indent: int | None = 2) -> None:
+        """Atomically serialize graph to JSON file."""
+        target = Path(path)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(self.model_dump_json(indent=indent), encoding="utf-8")
+        os.replace(tmp, target)
+
+    def checkpoint(
+        self, path: str | Path, force_snapshot: bool = False, snapshot_every: int = 25
+    ) -> None:
+        """Persist step progress without rewriting 100+ MB on every step.
+
+        Writes a compact atomic snapshot every ``snapshot_every`` steps (and on
+        ``force_snapshot``), appending per-step node/edge deltas to a sibling
+        ``.jsonl`` journal in between. ``AppGraph.load`` replays any trailing
+        journal if the process died between snapshots.
+        """
+        target = Path(path)
+        journal = target.with_suffix(".jsonl")
+        edges_shrunk = len(self.edges) < self._journaled_edges
+        if (
+            force_snapshot
+            or not target.exists()
+            or edges_shrunk
+            or self._steps_since_snapshot + 1 >= snapshot_every
+        ):
+            self.save(target, indent=None)
+            try:
+                journal.unlink()
+            except FileNotFoundError:
+                pass
+            self._journaled_edges = len(self.edges)
+            self._journaled_nodes = {
+                sid: (n.visit_count, len(n.interactive_elements)) for sid, n in self.nodes.items()
+            }
+            self._journaled_launches = len(self.launch_screens)
+            self._journaled_defects = len(self.defects)
+            self._steps_since_snapshot = 0
+            return
+
+        lines: list[str] = []
+        for sid, node in self.nodes.items():
+            stamp = (node.visit_count, len(node.interactive_elements))
+            if self._journaled_nodes.get(sid) != stamp:
+                lines.append(f'{{"op":"node","node":{node.model_dump_json()}}}\n')
+                self._journaled_nodes[sid] = stamp
+        for edge in self.edges[self._journaled_edges :]:
+            lines.append(f'{{"op":"edge","edge":{edge.model_dump_json()}}}\n')
+        self._journaled_edges = len(self.edges)
+        if (
+            len(self.launch_screens) != self._journaled_launches
+            or len(self.defects) != self._journaled_defects
+            or self.stop_reason is not None
+        ):
+            meta = json.dumps(
+                {
+                    "op": "meta",
+                    "total_actions": self.total_actions,
+                    "stop_reason": self.stop_reason,
+                    "launch_screens": self.launch_screens,
+                    "defects": [d.model_dump(mode="json") for d in self.defects],
+                },
+                ensure_ascii=False,
+            )
+            lines.append(meta + "\n")
+            self._journaled_launches = len(self.launch_screens)
+            self._journaled_defects = len(self.defects)
+        if lines:
+            with journal.open("a", encoding="utf-8") as fh:
+                fh.writelines(lines)
+        self._steps_since_snapshot += 1
 
     @classmethod
     def load(cls, path: str | Path) -> AppGraph:
-        """Deserialize graph from JSON file."""
-        data = Path(path).read_text(encoding="utf-8")
-        return cls.model_validate_json(data)
+        """Deserialize graph from JSON file, replaying any crash-recovery journal."""
+        target = Path(path)
+        graph = cls.model_validate_json(target.read_text(encoding="utf-8"))
+        journal = target.with_suffix(".jsonl")
+        if journal.exists():
+            for raw in journal.read_text(encoding="utf-8").splitlines():
+                if not raw.strip():
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except json.JSONDecodeError:
+                    break  # ignore a truncated final line from SIGKILL
+                op = rec.get("op")
+                if op == "node":
+                    node = ScreenNode.model_validate(rec["node"])
+                    graph.nodes[node.screen_id] = node
+                elif op == "edge":
+                    graph.edges.append(GraphEdge.model_validate(rec["edge"]))
+                    graph.total_actions = max(graph.total_actions, len(graph.edges))
+                elif op == "meta":
+                    graph.total_actions = rec.get("total_actions", graph.total_actions)
+                    graph.stop_reason = rec.get("stop_reason", graph.stop_reason)
+                    graph.launch_screens = rec.get("launch_screens", graph.launch_screens)
+                    if "defects" in rec:
+                        graph.defects = [ScreenDefect.model_validate(d) for d in rec["defects"]]
+            graph._indexed_len = -1  # rebuild indices on first query
+        return graph
 
     def stats(self) -> str:
         """Return a short stats summary."""
