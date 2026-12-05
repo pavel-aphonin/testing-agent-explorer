@@ -427,6 +427,12 @@ async def test_android_scroll_into_view_reveals_lazy_item_and_detects_stuck(monk
     client._height = 915
 
     await client.get_ui_elements(reuse=False)
+    # Bottom-bar Material tab looked up with element_type=None (navigator replay_action)
+    # must return immediately without scrolling!
+    tab_frame = await client.scroll_into_view(None, "Home", None, {"x": 0, "y": 834, "width": 137, "height": 72})
+    assert tab_frame is not None
+    assert len(drv.swipes) == 0
+
     frame = await client.scroll_into_view("Cell", "Mortgage •• 9999", None, {"x": 0, "y": 890, "width": 412, "height": 76})
     assert frame is not None
     assert len(drv.swipes) == 1
@@ -542,3 +548,42 @@ async def test_real_executor_routes_android_and_exports_artifacts(monkeypatch, t
     assert (out_dir / "report.txt").exists()
     assert (out_dir / "timing.json").exists()
     assert any("Artifacts saved:" in (e.get("message") or "") for e in events)
+
+
+async def test_w3c_http_driver_zero_dependency_transport():
+    import httpx
+    from explorer.android_client import _W3CHttpDriver
+
+    seen_paths: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        seen_paths.append((request.method, path))
+        if request.method == "POST" and path == "/session":
+            return httpx.Response(200, json={"value": {"sessionId": "sid-1", "capabilities": {"pixelRatio": 2.625}}})
+        if path == "/session/sid-1/window/rect":
+            return httpx.Response(200, json={"value": {"width": 1080, "height": 2400}})
+        if path == "/session/sid-1/source":
+            return httpx.Response(200, json={"value": MATERIAL_XML_HOME})
+        if path == "/session/sid-1/screenshot":
+            return httpx.Response(200, json={"value": "b64png"})
+        if path == "/session/sid-1/appium/device/is_keyboard_shown":
+            return httpx.Response(200, json={"value": False})
+        if path == "/session/sid-1/element/active":
+            return httpx.Response(200, json={"value": {"element-6066-11e4-a52e-4f735466cecf": "el-9"}})
+        return httpx.Response(200, json={"value": None})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    drv = _W3CHttpDriver("http://127.0.0.1:4723", {"platformName": "Android"}, http_client=http)
+    assert drv.session_id == "sid-1"
+    assert drv.get_window_size() == {"width": 1080, "height": 2400}
+    assert "MaterialToolbar" in drv.page_source
+    drv.execute_script("mobile: clickGesture", {"x": 100, "y": 200})
+    drv.swipe(540, 1600, 540, 600, 280)
+    drv.switch_to.active_element.send_keys("hello")
+    drv.back()
+    assert drv.get_screenshot_as_base64() == "b64png"
+    drv.quit()
+    assert ("POST", "/session/sid-1/appium/settings") in seen_paths
+    assert ("DELETE", "/session/sid-1") in seen_paths
+

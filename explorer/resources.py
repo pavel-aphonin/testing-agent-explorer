@@ -56,9 +56,13 @@ def parse_ps(text: str) -> dict[int, tuple[int, int, float, str]]:
 def summarize_sample(table: dict[int, tuple[int, int, float, str]], me: int, device: str | None) -> dict:
     """One sample: memory (MB) and CPU (%) of the agent, its children and the simulator."""
     kids = _children(table, me)
+    emu_port = device.split("-", 1)[1] if device and device.startswith("emulator-") else None
     sim = {
         pid for pid, (_p, _r, _c, cmd) in table.items()
-        if device and device in cmd and pid != me and pid not in kids
+        if device
+        and (device in cmd or (emu_port and f"-port {emu_port}" in cmd))
+        and pid != me
+        and pid not in kids
     }
 
     def total(pids: set[int]) -> tuple[float, float]:

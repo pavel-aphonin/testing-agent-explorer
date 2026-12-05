@@ -393,7 +393,7 @@ def _as_typed(text: str) -> str:
 
 # Extra wait after the keyboard is up: when moving between fields the
 # keyboard is already visible, but focus has not moved yet.
-_FOCUS_SETTLE_S = 0.8
+_FOCUS_SETTLE_S = 0.35
 # Scrolling elements into view (see AXeExplorerClient.scroll_into_view).
 # Margins keep taps off the navigation bar and the tab bar; a slow swipe
 # avoids flinging the content past the target.
@@ -407,8 +407,8 @@ _CAROUSEL_EDGE_PT = 40
 # 100 pt swipe (testbed), and the card bounced past the screen both ways.
 # At 2 s the content moves as far as the finger.
 _CAROUSEL_SWIPE_DURATION_S = "2.0"
-_SCROLL_SWIPE_DURATION_S = "0.6"
-_SCROLL_SETTLE_S = 0.8
+_SCROLL_SWIPE_DURATION_S = "0.35"
+_SCROLL_SETTLE_S = 0.25
 _MIN_SCROLL_SWIPE_PT = 60
 # A swipe that moves the element less than this hit the end of the content.
 _SCROLL_NO_MOVE_PT = 4
@@ -423,7 +423,7 @@ _BACK_BUTTON_MAX_Y = 200
 # Verified switch taps (see AXeExplorerClient.tap_switch). A permission
 # prompt can take ~1 s to replace the app in the AX tree.
 _SWITCH_ATTEMPTS = 3
-_SWITCH_SETTLE_S = 1.2
+_SWITCH_SETTLE_S = 0.6
 # USB HID usage ids for ``axe key`` / ``axe key-combo``.
 _HID_LEFT_GUI = "227"
 _HID_KEY_A = "4"
@@ -1454,7 +1454,9 @@ class AXeExplorerClient:
         if explicit_id is not None and any(by_id(el) for el in tree):
             same = by_id  # noqa: F811 — every re-read below looks up by id too
         elements = [el for el in tree if same(el)]
+        need_web = False
         if not elements and accepts_web and self.scan_web_content:
+            need_web = True
             tree = await self.get_ui_elements(reuse=True, web=True)
             if explicit_id is not None and any(by_id(el) for el in tree):
                 same = by_id  # noqa: F811
@@ -1486,7 +1488,7 @@ class AXeExplorerClient:
                     row_scale /= 2  # overshot: come back in shorter steps
                 last_side = side
                 await self._swipe_row(current, row_scale)
-                tree = await self.get_ui_elements()
+                tree = await (self.get_ui_elements(web=need_web) if accepts_web else self.get_ui_elements())
                 elements = sorted((el for el in tree if same(el)), key=_reading_order)
                 moved = (elements[ordinal].get("frame") or {}) if ordinal < len(elements) else None
                 if moved is None:
@@ -1522,7 +1524,7 @@ class AXeExplorerClient:
                 "--duration", _SCROLL_SWIPE_DURATION_S, "--udid", self._udid,
             ])
             await asyncio.sleep(_SCROLL_SETTLE_S)
-            tree = await self.get_ui_elements()
+            tree = await (self.get_ui_elements(web=need_web) if accepts_web else self.get_ui_elements())
             elements = sorted((el for el in tree if same(el)), key=_reading_order)
             moved = (elements[ordinal].get("frame") or {}) if ordinal < len(elements) else None
             if moved is None:
@@ -1585,7 +1587,12 @@ class AXeExplorerClient:
         11 screens where five swipes did nothing and the app was relaunched),
         but nearly all show a back button in the navigation bar.
         """
-        for el in await self.get_ui_elements(reuse=True):
+        accepts_web = "web" in inspect.signature(self.get_ui_elements).parameters
+        els = await (
+            self.get_ui_elements(reuse=True, web=False)
+            if accepts_web else self.get_ui_elements(reuse=True)
+        )
+        for el in els:
             frame = el.get("frame") or {}
             if (
                 el.get("type") == "Button"
@@ -1602,6 +1609,7 @@ class AXeExplorerClient:
             AXE, "swipe",
             "--start-x", "0", "--start-y", str(self._height // 2),
             "--end-x", str(self._width // 2), "--end-y", str(self._height // 2),
+            "--duration", "0.25",
             "--udid", self._udid,
         ])
         return code == 0

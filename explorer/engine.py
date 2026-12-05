@@ -110,23 +110,20 @@ SET_TEXT_TIMEOUT_S = 60
 # A screen not yet in the graph is re-captured after this delay and
 # accepted once two captures agree (see _capture_settled_screen).
 NEW_SCREEN_RECHECKS = 3
-NEW_SCREEN_RECHECK_DELAY_S = 1.0
-SPARSE_SCREEN_RECHECK_DELAY_S = 2.5
+NEW_SCREEN_RECHECK_DELAY_S = 0.45
+SPARSE_SCREEN_RECHECK_DELAY_S = 1.5
 
 # After a tap the screen is polled instead of waited for: most taps land
-# within a second, but a fixed 1.5 s wait plus a re-check cost 7.8 + 23
-# minutes of aweassist run 9. A tap with no visible effect is given up to
-# OUTCOME_MAX_S: «Открыть настройки iOS» switches apps after ~2 s, and a
-# shorter window let the next tap land inside iOS Settings (testbed run 26).
-OUTCOME_POLL_S = 0.3
-# Where the old code waited a fixed SETTLE_DELAY (after typing, after
-# launching the app again, after a submit), the screen is polled every
-# STABLE_POLL_S until two reads in a row agree, SETTLE_DELAY at most
-# (see _await_stable).
-STABLE_POLL_S = 0.3
-OUTCOME_MAX_S = 3.5
-OUTCOME_POLL_GROWTH = 1.5
-OUTCOME_POLL_MAX_S = 1.0
+# within half a second, while external app switches («Открыть настройки iOS»)
+# land around ~1.8–2.0 s. Explicit in-app controls (tabs, switches, back)
+# use OUTCOME_FAST_IDLE_MAX_S when nothing moves so self-loops finish < 1 s.
+OUTCOME_POLL_S = 0.16
+STABLE_POLL_S = 0.16
+OUTCOME_MAX_S = 2.2
+OUTCOME_FAST_IDLE_MAX_S = 0.9
+OUTCOME_POLL_GROWTH = 1.35
+OUTCOME_POLL_MAX_S = 0.65
+ROLE_CALL_TIMEOUT_S = 3.5
 
 
 def _clock() -> float:
@@ -299,8 +296,20 @@ class ExplorationEngine:
         test_data: dict[str, str] | None = None,
         forbidden: list[str] | None = None,
         system_ui_guard: bool = True,
+        coordinator=None,
+        worker_id: str | None = None,
+        shared_max_steps: int | None = None,
+        agents: dict | None = None,
     ):
         self.controller = controller
+        self.coordinator = coordinator
+        self.worker_id = worker_id or f"w-{id(self):x}"
+        self.shared_max_steps = shared_max_steps
+        self.agents: dict = dict(agents or {})
+        self._safety_verdicts: dict[tuple[str, str], tuple[bool, list[str]]] = {}
+        self._critic_scores: dict[tuple[str, str], float] = {}
+        self._screen_contexts: dict[str, str] = {}
+        self._recent_history: list[str] = []
         # Skip actions that open system UI living outside the app's AX tree
         # (see opens_system_ui).
         self.system_ui_guard = system_ui_guard
@@ -412,7 +421,11 @@ class ExplorationEngine:
         await self._clear_system_ui_at_start()
 
         print(">>> Capturing initial screen...")
+        if self.coordinator is not None:
+            await self._sync_coordinator()
         initial_node = await self._capture_screen()
+        if self.coordinator is not None:
+            initial_node = await self.coordinator.publish_node(initial_node, self.worker_id)
         is_new = self.graph.add_node(initial_node)
         if initial_node.screen_id not in self.graph.launch_screens:
             self.graph.launch_screens.append(initial_node.screen_id)
@@ -433,6 +446,13 @@ class ExplorationEngine:
 
         try:
             while self.step_idx < self.max_steps:
+                if self.coordinator is not None:
+                    await self._sync_coordinator()
+                    if self.shared_max_steps is not None:
+                        global_step = await self.coordinator.claim_step(self.shared_max_steps)
+                        if global_step is None:
+                            logger.info("Shared max_steps (%d) reached; stopping worker %s", self.shared_max_steps, self.worker_id)
+                            break
                 self.step_idx += 1
                 step = self.step_idx
 
@@ -480,34 +500,57 @@ class ExplorationEngine:
                         continue
 
                 unexplored = self.graph.get_unexplored_actions(self.current_screen_id)
+                if self.coordinator is not None and unexplored:
+                    peer_acts = await self.coordinator.claimed_actions(self.current_screen_id, self.worker_id)
+                    if peer_acts:
+                        unexplored = [el for el in unexplored if action_id_for(el) not in peer_acts]
                 leaving = self._leave_screen == self.current_screen_id
                 self._leave_screen = None
 
                 frontier = None
                 if not unexplored or leaving:
                     # No local frontier (or this screen keeps going nowhere)
-                    # — ask Go-Explore for the global best elsewhere.
+                    # — ask Go-Explore for the global best elsewhere, weighted
+                    # by hop distance from here and skipping peer-leased branches.
+                    dists = self._distances_from(self.current_screen_id)
+                    peer_frontiers = (
+                        await self.coordinator.claimed_frontiers(self.worker_id)
+                        if self.coordinator is not None else None
+                    )
                     frontier = self.archive.best_frontier(
-                        exclude_current=self.current_screen_id
+                        exclude_current=self.current_screen_id,
+                        distances=dists,
+                        exclude_states=peer_frontiers,
                     )
                     cut_off: set[str] = set()
-                    while (
-                        frontier is not None
-                        and frontier.state_id not in cut_off
-                        and self._cut_off_by_dead_edges(frontier.state_id)
-                    ):
-                        # Only dead edges led there: a trip would fail on
-                        # them again. Settled without one, in this step.
-                        logger.info(
-                            "[Step %d] %s is cut off by dead edges; writing it off without a trip",
-                            step, frontier.state_id[:8],
-                        )
-                        cut_off.add(frontier.state_id)
-                        self._nav_failures[frontier.state_id] = MAX_NAV_FAILURES - 1
-                        self._note_unreachable(frontier.state_id, step)
+                    while frontier is not None and frontier.state_id not in cut_off:
+                        if self._cut_off_by_dead_edges(frontier.state_id):
+                            logger.info(
+                                "[Step %d] %s is cut off by dead edges; writing it off without a trip",
+                                step, frontier.state_id[:8],
+                            )
+                            cut_off.add(frontier.state_id)
+                            self._nav_failures[frontier.state_id] = MAX_NAV_FAILURES - 1
+                            self._note_unreachable(frontier.state_id, step)
+                        elif self.coordinator is not None and not await self.coordinator.claim_frontier(
+                            frontier.state_id, self.worker_id
+                        ):
+                            cut_off.add(frontier.state_id)
+                        else:
+                            break
+                        excl = set(peer_frontiers or ()) | cut_off
                         frontier = self.archive.best_frontier(
-                            exclude_current=self.current_screen_id
+                            exclude_current=self.current_screen_id,
+                            distances=dists,
+                            exclude_states=excl,
                         )
+                    if frontier is None and not unexplored:
+                        # Fall back to peer-leased frontiers before giving up completely
+                        if self.coordinator is not None and peer_frontiers:
+                            frontier = self.archive.best_frontier(
+                                exclude_current=self.current_screen_id,
+                                distances=dists,
+                            )
                     if frontier is None and not unexplored:
                         if self._pin_failures >= MAX_PIN_FAILURES:
                             # aweassist run 10: the PIN was «not accepted»
@@ -566,8 +609,24 @@ class ExplorationEngine:
                     continue
 
                 # Local frontier exists — pick an action via PUCT, restricted
-                # to the still-unexplored elements on this screen.
-                action_id = self._select_action(self.current_screen_id, unexplored)
+                # to the still-unexplored elements on this screen (and claim it
+                # atomically when sharing the graph across devices).
+                candidates = list(unexplored)
+                action_id = None
+                while candidates:
+                    cand_id = self._select_action(self.current_screen_id, candidates)
+                    if cand_id is None:
+                        break
+                    if self.coordinator is None or await self.coordinator.claim_action(
+                        self.current_screen_id, cand_id, self.worker_id
+                    ):
+                        action_id = cand_id
+                        break
+                    candidates = [el for el in candidates if action_id_for(el) != cand_id]
+                if action_id is None and self.coordinator is not None and not candidates:
+                    # Peers just claimed all remaining actions on this screen
+                    self._leave_screen = self.current_screen_id
+                    continue
                 if action_id is None:
                     # Defensive: PUCT doesn't know about this screen for some
                     # reason. Re-register and retry on the next iteration.
@@ -599,12 +658,23 @@ class ExplorationEngine:
                 before_screen = self.current_screen_id
                 known_before: set[str] = set(self.graph.nodes.keys())
 
+                # Safety Guard role check (cached per (screen_id, action_id))
+                if not await self._check_action_safety(element, before_screen, action_id, step):
+                    self.puct.backup(before_screen, action_id, -0.5)
+                    self._update_archive_for(before_screen)
+                    continue
+
                 if element.kind == ElementKind.TEXT_FIELD:
                     await self._explore_text_field(element)
                 else:
                     await self._explore_tap(element)
 
                 after_screen = self.current_screen_id
+                self._recent_history.append(
+                    f"{element.kind} {element.label!r} on {before_screen[:8]} -> {after_screen[:8]}"
+                )
+                if len(self._recent_history) > 20:
+                    self._recent_history = self._recent_history[-20:]
                 if after_screen != before_screen:
                     self._app_responds()
                 is_new_screen = (
@@ -614,14 +684,13 @@ class ExplorationEngine:
                 # PUCT backup:
                 #   +1.0  discovered a brand-new screen (excellent)
                 #   +0.2  reached a known but different screen (some value)
-                #   -0.5  self-loop: action brought us back to the same screen
-                #         (strong penalty to discourage re-trying)
+                #   -0.5  self-loop (or upgraded by RewardCritic when in-screen state advanced)
                 if is_new_screen:
                     reward = 1.0
                 elif after_screen != before_screen:
                     reward = 0.2
                 else:
-                    reward = -0.5
+                    reward = await self._evaluate_self_loop_reward(before_screen, action_id, element)
                 self.puct.backup(before_screen, action_id, reward)
 
                 # Re-register the new screen with PUCT and update the archive
@@ -654,12 +723,19 @@ class ExplorationEngine:
                         f"Stuck on screen {self.current_screen_id[:8]} "
                         f"for {MAX_STUCK_COUNT} steps; exploring elsewhere first."
                     )
+                    await self._consult_reflection(step)
                     self._leave_screen = self.current_screen_id
                     self._stuck_count = 0
 
                 self._save_checkpoint()
 
         finally:
+            if self.coordinator is not None:
+                try:
+                    await self._sync_coordinator()
+                    await self.coordinator.release_worker(self.worker_id)
+                except Exception:
+                    logger.debug("Coordinator release failed", exc_info=True)
             # Finalize
             self.graph.exploration_end = datetime.now()
             self._save_checkpoint(force=True)
@@ -740,26 +816,32 @@ class ExplorationEngine:
     ) -> None:
         """Hook called whenever the engine lands on a screen.
 
-        Handles PUCT registration, async LLM prior fetching, archive update,
-        and the screen_discovered event for live progress streaming.
+        Handles PUCT registration, parallel async LLM prior + perception role
+        fetching, canvas fallback via ScreenParser, archive update, and the
+        screen_discovered event for live progress streaming.
         """
-        # Async prior fetching path: only when prior_provider is set and the
-        # screen hasn't been registered yet. We do this *before* registration.
+        if is_new and not node.interactive_elements and "screen_parser" in self.agents:
+            await self._enrich_canvas_with_screen_parser(node)
+
         priors: dict[str, float] | None = None
-        if (
-            is_new
-            and self.mode_config.use_llm_priors
-            and self.prior_provider is not None
-            and not self.puct.has_state(node.screen_id)
-        ):
-            try:
-                raw = self.prior_provider(node)
-                if asyncio.iscoroutine(raw):
-                    raw = await raw
-                if isinstance(raw, dict):
-                    priors = raw
-            except Exception:
-                logger.exception("async prior_provider failed; uniform priors")
+        if is_new:
+            tasks = []
+            want_priors = (
+                self.mode_config.use_llm_priors
+                and self.prior_provider is not None
+                and not self.puct.has_state(node.screen_id)
+            )
+            if want_priors:
+                tasks.append(("priors", self._call_prior_provider(node)))
+            if "context" in self.agents and node.screen_id not in self._screen_contexts:
+                tasks.append(("context", self._classify_screen_context(node)))
+            if tasks:
+                results = await asyncio.gather(*(t[1] for t in tasks), return_exceptions=True)
+                for (tag, _), val in zip(tasks, results):
+                    if isinstance(val, Exception):
+                        logger.debug("%s role task failed: %s", tag, val)
+                    elif tag == "priors" and isinstance(val, dict):
+                        priors = val
 
         if not self.puct.has_state(node.screen_id):
             action_ids = [action_id_for(el) for el in node.interactive_elements]
@@ -772,6 +854,165 @@ class ExplorationEngine:
 
         if is_new:
             await self._emit_screen(node, step=step)
+
+    async def _call_prior_provider(self, node: ScreenNode) -> dict[str, float] | None:
+        raw = self.prior_provider(node)
+        if asyncio.iscoroutine(raw):
+            raw = await asyncio.wait_for(raw, timeout=ROLE_CALL_TIMEOUT_S)
+        return raw if isinstance(raw, dict) else None
+
+    async def _classify_screen_context(self, node: ScreenNode) -> None:
+        ctx_agent = self.agents.get("context")
+        if ctx_agent is None:
+            return
+        texts = [el.label for el in node.elements if el.label][:30]
+        summary = f"{node.name or ''} | " + ", ".join(texts)
+        try:
+            res = await asyncio.wait_for(
+                ctx_agent.classify(summary, timeout=ROLE_CALL_TIMEOUT_S),
+                timeout=ROLE_CALL_TIMEOUT_S,
+            )
+        except Exception as exc:
+            logger.debug("ContextIdentifier skipped: %s", exc)
+            return
+        if res is not None:
+            self._screen_contexts[node.screen_id] = res.label
+            logger.info("ContextIdentifier[%s]: %s (%.2f)", node.screen_id[:8], res.label, res.confidence)
+
+    async def _enrich_canvas_with_screen_parser(self, node: ScreenNode) -> None:
+        parser = self.agents.get("screen_parser")
+        if parser is None:
+            return
+        shot = node.screenshot_b64
+        if not shot:
+            try:
+                shot = await self.controller.take_screenshot()
+                node.screenshot_b64 = shot or None
+            except Exception:
+                shot = None
+        if not shot:
+            return
+        try:
+            parsed = await asyncio.wait_for(
+                parser.parse(base64.b64decode(shot), timeout=ROLE_CALL_TIMEOUT_S),
+                timeout=ROLE_CALL_TIMEOUT_S,
+            )
+        except Exception as exc:
+            logger.debug("ScreenParser skipped: %s", exc)
+            return
+        if not parsed or not parsed.elements:
+            return
+        w_pt = getattr(self.controller, "_width", 0) or 400
+        h_pt = getattr(self.controller, "_height", 0) or 850
+        for idx, box in enumerate(parsed.elements[:12]):
+            bbox = box.get("bbox") or []
+            if len(bbox) != 4:
+                continue
+            x1, y1, x2, y2 = (float(v) for v in bbox)
+            frame = {
+                "x": int(round(x1 * w_pt)),
+                "y": int(round(y1 * h_pt)),
+                "width": max(8, int(round((x2 - x1) * w_pt))),
+                "height": max(8, int(round((y2 - y1) * h_pt))),
+            }
+            lbl = f"canvas_region_{idx + 1}"
+            snap = ElementSnapshot(
+                kind=ElementKind.BUTTON,
+                element_type="Button",
+                label=lbl,
+                test_id=lbl,
+                enabled=True,
+                frame=frame,
+            )
+            node.elements.append(snap)
+            node.interactive_elements.append(snap)
+
+    async def _check_action_safety(
+        self, element: ElementSnapshot, screen_id: str, action_id: str, step: int
+    ) -> bool:
+        safety_agent = self.agents.get("safety")
+        if safety_agent is None:
+            return True
+        cache_key = (screen_id, action_id)
+        cached = self._safety_verdicts.get(cache_key)
+        if cached is not None:
+            ok, cats = cached
+        else:
+            node = self.graph.nodes.get(screen_id)
+            ctx = f"{node.name or screen_id[:8]} ({self._screen_contexts.get(screen_id, '')})" if node else screen_id[:8]
+            desc = f"{element.kind} on label={element.label!r} id={element.test_id!r}"
+            try:
+                verdict = await asyncio.wait_for(
+                    safety_agent.check(action_description=desc, screen_context=ctx),
+                    timeout=ROLE_CALL_TIMEOUT_S,
+                )
+            except Exception as exc:
+                logger.debug("SafetyAgent check skipped: %s", exc)
+                return True
+            if verdict is None:
+                return True
+            ok, cats = verdict.safe, verdict.categories
+            self._safety_verdicts[cache_key] = (ok, cats)
+        if ok:
+            return True
+        note = f"blocked_by_safety:{','.join(cats) or 'unsafe'}"
+        logger.warning("[Step %d] SafetyAgent blocked %r on %s (%s)", step, element.label, screen_id[:8], note)
+        self._record_self_loop(element, ActionType.TAP, screen_id=screen_id, notes=note)
+        await self._emit({
+            "type": "log",
+            "step_idx": step,
+            "message": f"[SafetyGuard] Заблокировано опасное действие {element.label!r} ({','.join(cats) or 'unsafe'})",
+        })
+        return False
+
+    async def _evaluate_self_loop_reward(
+        self, screen_id: str, action_id: str, element: ElementSnapshot
+    ) -> float:
+        critic = self.agents.get("reward_critic")
+        if critic is None or element.kind == ElementKind.SWITCH:
+            return -0.5
+        key = (screen_id, action_id)
+        if key in self._critic_scores:
+            return self._critic_scores[key]
+        node = self.graph.nodes.get(screen_id)
+        screen_summary = f"{node.name if node else screen_id[:8]}"
+        try:
+            score = await asyncio.wait_for(
+                critic.score(
+                    goal_text="Explore all screens and functional states",
+                    action_description=f"{element.kind} {element.label!r}",
+                    before_screen=screen_summary,
+                    after_screen=screen_summary,
+                ),
+                timeout=ROLE_CALL_TIMEOUT_S,
+            )
+        except Exception:
+            return -0.5
+        if score is not None and score.advanced and score.progress >= 0.5:
+            val = 0.15
+        else:
+            val = -0.5
+        self._critic_scores[key] = val
+        return val
+
+    async def _consult_reflection(self, step: int) -> None:
+        refl = self.agents.get("reflection")
+        if refl is None or not self._recent_history:
+            return
+        try:
+            note = await asyncio.wait_for(
+                refl.review("Broad systematic app exploration", self._recent_history),
+                timeout=ROLE_CALL_TIMEOUT_S,
+            )
+        except Exception:
+            return
+        if note is not None and note.recommendation:
+            logger.info("[Step %d] Reflection: %s -> %s", step, note.diagnosis, note.recommendation)
+            await self._emit({
+                "type": "log",
+                "step_idx": step,
+                "message": f"[Reflection] {note.recommendation}",
+            })
 
     def _update_archive_for(self, screen_id: str) -> None:
         """Refresh the Go-Explore record for a screen with current PUCT counts."""
@@ -957,7 +1198,15 @@ class ExplorationEngine:
             )
 
         print(f"    Watching for the outcome...")
-        new_node = await self._await_outcome(before_screen, before_fp)
+        fast_in_app = (
+            element.element_type in TAB_BAR_TYPES
+            or is_back_button(element)
+            or element.kind == ElementKind.SWITCH
+        )
+        idle_cap = OUTCOME_FAST_IDLE_MAX_S if fast_in_app else None
+        new_node = await self._await_outcome(before_screen, before_fp, idle_max_s=idle_cap)
+        if self.coordinator is not None:
+            new_node = await self.coordinator.publish_node(new_node, self.worker_id)
         is_new = self.graph.add_node(new_node)
 
         # Record edge
@@ -967,11 +1216,14 @@ class ExplorationEngine:
             target_test_id=element.test_id,
             target_frame=element.frame,
         )
-        self.graph.add_edge(GraphEdge(
+        edge = GraphEdge(
             source_screen_id=before_screen,
             target_screen_id=new_node.screen_id,
             action=action,
-        ))
+        )
+        self.graph.add_edge(edge)
+        if self.coordinator is not None:
+            await self.coordinator.publish_edge(edge, self.worker_id)
 
         if new_node.screen_id == before_screen:
             # A switch flipping in place is its normal behaviour, not a
@@ -1536,23 +1788,48 @@ class ExplorationEngine:
                 return
             previous = fp
 
-    async def _await_outcome(self, before: str | None, before_fp: str | None = None) -> ScreenNode:
-        """The screen a tap led to, as soon as it is there.
+    async def _sync_coordinator(self) -> None:
+        if self.coordinator is None:
+            return
+        await self.coordinator.sync_into(
+            self.graph,
+            puct=self.puct,
+            archive=self.archive,
+            register_node=self._register_screen_with_puct,
+        )
 
-        Polls every OUTCOME_POLL_S. A changed screen is accepted once two
-        reads in a row agree (a screen still loading changes between them);
-        a screen that does not change for OUTCOME_MAX_S is a self-loop. A
-        new screen offering only one action is given longer to load, as in
-        _capture_settled_screen.
+    def _distances_from(self, start_id: str | None) -> dict[str, int]:
+        """BFS shortest hop counts from ``start_id`` over live graph edges."""
+        if not start_id or start_id not in self.graph.nodes:
+            return {}
+        from collections import deque
 
-        With ``before_fp`` (the native fingerprint before the tap) the polls
-        are cheap native reads and the screen is captured in full once, at
-        the end; otherwise every poll is a full capture.
-        """
+        dist: dict[str, int] = {start_id: 0}
+        q: deque[str] = deque([start_id])
+        while q:
+            cur = q.popleft()
+            nxt_d = dist[cur] + 1
+            for edge in self.graph.outgoing_edges(cur):
+                if edge.dead or edge.stale:
+                    continue
+                tgt = edge.target_screen_id
+                if tgt not in dist and tgt in self.graph.nodes:
+                    dist[tgt] = nxt_d
+                    q.append(tgt)
+        return dist
+
+    async def _await_outcome(
+        self,
+        before: str | None,
+        before_fp: str | None = None,
+        idle_max_s: float | None = None,
+    ) -> ScreenNode:
+        """The screen a tap led to, as soon as it is there."""
         if before_fp is not None:
-            return await self._await_outcome_native(before, before_fp)
-        deadline = _clock() + OUTCOME_MAX_S
-        reads_left = round(OUTCOME_MAX_S / OUTCOME_POLL_S)  # and a bound on reads
+            return await self._await_outcome_native(before, before_fp, idle_max_s=idle_max_s)
+        window = OUTCOME_MAX_S if idle_max_s is None else idle_max_s
+        deadline = _clock() + window
+        reads_left = max(2, round(window / OUTCOME_POLL_S))
 
         def over() -> bool:
             return _clock() >= deadline or reads_left <= 0
@@ -1562,6 +1839,7 @@ class ExplorationEngine:
         while True:
             reads_left -= 1
             if self._differs(node, before):
+                deadline = max(deadline, _clock() + OUTCOME_MAX_S)
                 if node.screen_id not in self.graph.nodes and len(node.interactive_elements) <= 1:
                     await asyncio.sleep(SPARSE_SCREEN_RECHECK_DELAY_S)
                 else:
@@ -1576,12 +1854,16 @@ class ExplorationEngine:
             await asyncio.sleep(OUTCOME_POLL_S)
             node = await self._capture_screen()
 
-    async def _await_outcome_native(self, before: str | None, before_fp: str) -> ScreenNode:
-        deadline = _clock() + OUTCOME_MAX_S
-        reads_left = round(OUTCOME_MAX_S / OUTCOME_POLL_S)
-
-        def over() -> bool:
-            return _clock() >= deadline or reads_left <= 0
+    async def _await_outcome_native(
+        self,
+        before: str | None,
+        before_fp: str,
+        idle_max_s: float | None = None,
+    ) -> ScreenNode:
+        idle_window = OUTCOME_MAX_S if idle_max_s is None else idle_max_s
+        idle_deadline = _clock() + idle_window
+        change_deadline = _clock() + OUTCOME_MAX_S
+        reads_left = max(3, round(OUTCOME_MAX_S / OUTCOME_POLL_S) + 1)
 
         idle_delay = OUTCOME_POLL_S
         await asyncio.sleep(OUTCOME_POLL_S)
@@ -1592,14 +1874,12 @@ class ExplorationEngine:
                 await asyncio.sleep(OUTCOME_POLL_S)
                 again = native_fingerprint(await self._peek())
                 reads_left -= 1
-                if again == fp or over():
+                if again == fp or _clock() >= change_deadline or reads_left <= 0:
                     break
                 fp = again
                 continue
-            if over():
+            if _clock() >= idle_deadline or reads_left <= 0:
                 break
-            # Nothing yet: look again less and less often (a self-loop was
-            # read 11 times in 3.5 s).
             idle_delay = min(idle_delay * OUTCOME_POLL_GROWTH, OUTCOME_POLL_MAX_S)
             await asyncio.sleep(idle_delay)
             fp = native_fingerprint(await self._peek())

@@ -78,6 +78,37 @@ def _tree(data):
     return None
 
 
+def _point_hit(data) -> tuple[bool, dict | None]:
+    """Unwrap a ``describe-ui --point`` envelope's ``data`` into ``(understood, hit)``."""
+    if data is None or data == "" or data == [] or data == {}:
+        return True, None
+    if isinstance(data, list):
+        if not data:
+            return True, None
+        first = data[0]
+        if isinstance(first, dict) and ("frame" in first or "type" in first or "role" in first):
+            return True, first
+        return False, None
+    if not isinstance(data, dict):
+        return False, None
+    if "frame" in data and ("type" in data or "role" in data):
+        return True, data
+    for key in ("result", "element", "hit", "node", "elements", "tree", "roots", "ui"):
+        if key not in data:
+            continue
+        val = data.get(key)
+        if val in (None, "", [], {}):
+            return True, None
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+            except json.JSONDecodeError:
+                return False, None
+            return _point_hit(parsed)
+        return _point_hit(val)
+    return False, None
+
+
 class AxeServe:
     """A long-lived ``axe serve`` for one simulator."""
 
@@ -105,6 +136,7 @@ class AxeServe:
         # describe-ui answers we could not read: tree reads go back to
         # separate processes for the rest of the run.
         self.reads_ok = True
+        self.point_reads_ok = True
 
     @property
     def disabled(self) -> bool:
@@ -116,8 +148,12 @@ class AxeServe:
         sub = args[1]
         if sub not in SERVE_COMMANDS:
             return False
-        if sub == "describe-ui" and (not self.reads_ok or "--point" in args):
-            return False
+        if sub == "describe-ui":
+            if "--point" in args:
+                if not self.point_reads_ok:
+                    return False
+            elif not self.reads_ok:
+                return False
         if "--output" in args or "--udid" not in args:
             return False
         i = args.index("--udid")
@@ -183,6 +219,13 @@ class AxeServe:
             return 1, "", f"Error: {message or 'axe serve command failed'}"
         if args[1] != "describe-ui":
             return 0, "", ""
+        if "--point" in args:
+            ok_point, hit = _point_hit(envelope.get("data"))
+            if not ok_point:
+                logger.warning("axe serve: describe-ui --point answer not understood; falling back")
+                self.point_reads_ok = False
+                return None
+            return 0, json.dumps(hit), ""
         tree = _tree(envelope.get("data"))
         if tree is None:
             # A read has no side effects: let the caller read it again the

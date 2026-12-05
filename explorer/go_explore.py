@@ -81,12 +81,18 @@ class GoExploreArchive:
 
     # --- Queries -------------------------------------------------------------
 
-    def best_frontier(self, exclude_current: str | None = None) -> FrontierRecord | None:
+    def best_frontier(
+        self,
+        exclude_current: str | None = None,
+        distances: dict[str, int] | None = None,
+        exclude_states: set[str] | None = None,
+    ) -> FrontierRecord | None:
         """Return the highest-scoring frontier state (excluding `exclude_current`).
 
-        Returns None if there are no remaining frontier states. The engine
-        should treat that as "exploration complete" — there is nothing left
-        worth visiting.
+        When ``distances`` (graph hops from ``exclude_current``) is supplied,
+        nearby screens are preferred over distant cross-app jumps that require
+        terminating and relaunching the app. ``exclude_states`` skips frontiers
+        currently leased by peer devices in multi-worker runs.
         """
         best: FrontierRecord | None = None
         best_score = -1.0
@@ -94,9 +100,14 @@ class GoExploreArchive:
         for record in self._records.values():
             if record.state_id == exclude_current:
                 continue
+            if exclude_states and record.state_id in exclude_states:
+                continue
             if record.unexplored_count == 0:
                 continue
             score = record.unexplored_count * (1.0 / (record.visit_count**self.alpha))
+            if distances is not None:
+                hops = distances.get(record.state_id, 8)
+                score /= 1.0 + 0.35 * max(0, hops)
             if score > best_score:
                 best_score = score
                 best = record

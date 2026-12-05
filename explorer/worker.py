@@ -531,6 +531,26 @@ class RealExecutor:
             # env-var-compatible when no PER-175 assignment exists.
             llm_url, llm_model_name = await _resolve_planner_endpoint(config)
 
+            # Optional shared-graph coordinator for multi-device parallel runs
+            shared_coord = config.get("_coordinator")
+            if shared_coord is None and config.get("shared_group_id"):
+                redis_url = config.get("redis_url") or os.environ.get("TA_REDIS_URL")
+                if redis_url:
+                    from explorer.coordinator import RedisSharedCoordinator
+
+                    shared_coord = RedisSharedCoordinator(
+                        group_id=str(config["shared_group_id"]),
+                        redis_url=redis_url,
+                        app_bundle_id=bundle_id,
+                    )
+                else:
+                    from explorer.coordinator import LocalSharedCoordinator
+
+                    shared_coord = LocalSharedCoordinator(
+                        app_bundle_id=bundle_id,
+                        journal_path=self._output_root / f"shared_{config['shared_group_id']}.jsonl",
+                    )
+
             if mode is ExplorationMode.AI:
                 # AI: LLM picks every action. Routes through
                 # LLMExplorationLoop, which sees the full element list
@@ -592,6 +612,10 @@ class RealExecutor:
                     event_callback=event_sink,
                     test_data=config.get("test_data") or {},
                     forbidden=config.get("forbidden") or [],
+                    coordinator=shared_coord,
+                    worker_id=f"worker-{run_id[:8]}",
+                    shared_max_steps=config.get("shared_max_steps"),
+                    agents=config.get("_agents"),
                 )
 
             else:
@@ -615,6 +639,9 @@ class RealExecutor:
                     event_callback=event_sink,
                     test_data=config.get("test_data") or {},
                     forbidden=config.get("forbidden") or [],
+                    coordinator=shared_coord,
+                    worker_id=f"worker-{run_id[:8]}",
+                    shared_max_steps=config.get("shared_max_steps"),
                 )
 
             # PER-18: explicit scenario runner walks the configured

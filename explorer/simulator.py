@@ -298,10 +298,10 @@ class AndroidEmulatorManager:
         import sys as _sys
 
         before_serials = await self._list_adb_serials()
-        gpu_mode = os.environ.get(
-            "TA_ANDROID_GPU",
-            "host" if _sys.platform == "darwin" else "swiftshader_indirect",
-        )
+        # API 35–37 require GLES 3.1, while macOS -gpu host exposes only GLES 3.0
+        # and deadlocks SurfaceFlinger; swiftshader_indirect provides GLES 3.1
+        # reliably on both macOS and headless Linux servers.
+        gpu_mode = os.environ.get("TA_ANDROID_GPU", "swiftshader_indirect")
         emulator = self._sdk_tool("emulator")
         self._emulator_proc = await asyncio.create_subprocess_exec(
             emulator,

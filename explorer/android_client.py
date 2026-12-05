@@ -326,6 +326,316 @@ def parse_uiautomator_xml(
     return elements, width_dp, height_dp, eff_scale
 
 
+class _W3CActiveElement:
+    def __init__(self, drv: "_W3CHttpDriver", element_id: str) -> None:
+        self._drv = drv
+        self._eid = element_id
+
+    def send_keys(self, text: str) -> None:
+        self._drv._post(f"/element/{self._eid}/value", {"text": text, "value": list(text)})
+
+    def clear(self) -> None:
+        self._drv._post(f"/element/{self._eid}/clear", {})
+
+
+class _W3CSwitchTo:
+    def __init__(self, drv: "_W3CHttpDriver") -> None:
+        self._drv = drv
+
+    @property
+    def active_element(self) -> _W3CActiveElement | None:
+        val = self._drv._post("/element/active", {})
+        if isinstance(val, dict):
+            eid = val.get("element-6066-11e4-a52e-4f735466cecf") or val.get("ELEMENT")
+            if eid:
+                return _W3CActiveElement(self._drv, str(eid))
+        return None
+
+
+class _W3CHttpDriver:
+    """Zero-dependency W3C WebDriver + Appium 2/4 client over ``httpx`` (trust_env=False).
+
+    Avoids requiring ``Appium-Python-Client`` / ``selenium`` in air-gapped on-prem
+    environments and bypasses macOS system proxies on localhost.
+    """
+
+    def __init__(self, appium_url: str, caps: dict[str, Any], http_client: Any = None) -> None:
+        import httpx
+
+        self._base = appium_url.rstrip("/")
+        self._client = http_client or httpx.Client(timeout=60.0, trust_env=False)
+        payload = {"capabilities": {"alwaysMatch": caps}}
+        resp = self._client.post(f"{self._base}/session", json=payload)
+        if resp.status_code == 404 and not self._base.endswith("/wd/hub"):
+            self._base = f"{self._base}/wd/hub"
+            resp = self._client.post(f"{self._base}/session", json=payload)
+        resp.raise_for_status()
+        body = resp.json().get("value") or {}
+        self.session_id: str = body["sessionId"]
+        self.capabilities: dict[str, Any] = body.get("capabilities") or {}
+        self.switch_to = _W3CSwitchTo(self)
+        try:
+            self._post("/appium/settings", {"settings": {"waitForIdleTimeout": 50}})
+        except Exception:
+            pass
+
+    def _check(self, resp) -> Any:
+        if resp.status_code >= 400:
+            try:
+                err = resp.json().get("value", {})
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+            except Exception:
+                msg = resp.text[:200]
+            raise RuntimeError(f"Appium HTTP {resp.status_code}: {msg}")
+        return resp.json().get("value")
+
+    def _get(self, path: str) -> Any:
+        return self._check(self._client.get(f"{self._base}/session/{self.session_id}{path}"))
+
+    def _post(self, path: str, json_body: dict[str, Any]) -> Any:
+        return self._check(
+            self._client.post(f"{self._base}/session/{self.session_id}{path}", json=json_body)
+        )
+
+    @property
+    def page_source(self) -> str:
+        return str(self._get("/source") or "")
+
+    def get_window_size(self) -> dict[str, int]:
+        rect = self._get("/window/rect") or {}
+        return {"width": int(rect.get("width", 0)), "height": int(rect.get("height", 0))}
+
+    def execute_script(self, script: str, args: dict[str, Any]) -> Any:
+        return self._post("/execute/sync", {"script": script, "args": [args]})
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 280) -> None:
+        self._post(
+            "/actions",
+            {
+                "actions": [
+                    {
+                        "type": "pointer",
+                        "id": "finger1",
+                        "parameters": {"pointerType": "touch"},
+                        "actions": [
+                            {"type": "pointerMove", "duration": 0, "x": int(x1), "y": int(y1)},
+                            {"type": "pointerDown", "button": 0},
+                            {"type": "pointerMove", "duration": int(duration_ms), "x": int(x2), "y": int(y2)},
+                            {"type": "pointerUp", "button": 0},
+                        ],
+                    }
+                ]
+            },
+        )
+
+    def back(self) -> None:
+        self._post("/back", {})
+
+    def is_keyboard_shown(self) -> bool:
+        return bool(self._get("/appium/device/is_keyboard_shown"))
+
+    def hide_keyboard(self) -> None:
+        self._post("/appium/device/hide_keyboard", {})
+
+    def get_screenshot_as_base64(self) -> str:
+        return str(self._get("/screenshot") or "")
+
+    def quit(self) -> None:
+        try:
+            self._client.delete(f"{self._base}/session/{self.session_id}")
+        finally:
+            self._client.close()
+
+
+class _AdbActiveElement:
+    def __init__(self, drv: "_AdbDirectDriver") -> None:
+        self._drv = drv
+
+    def send_keys(self, text: str) -> None:
+        if not text:
+            return
+        # Escape shell & Android 'input text' metacharacters (space -> %s)
+        escaped = (
+            text.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("'", "\\'")
+            .replace(" ", "%s")
+            .replace("&", "\\&")
+            .replace("|", "\\|")
+            .replace(";", "\\;")
+            .replace("(", "\\(")
+            .replace(")", "\\)")
+        )
+        self._drv._shell(f'input text "{escaped}"')
+
+    def clear(self) -> None:
+        # Select-all (Ctrl+A: 113 + 29) then Delete (67) on Android 11+
+        self._drv._shell("input keycombination 113 29 >/dev/null 2>&1; input keyevent 67")
+
+
+class _AdbSwitchTo:
+    def __init__(self, drv: "_AdbDirectDriver") -> None:
+        self._drv = drv
+
+    @property
+    def active_element(self) -> _AdbActiveElement:
+        return _AdbActiveElement(self._drv)
+
+
+class _AdbDirectDriver:
+    """Zero-Appium direct ADB driver for Android Emulators & physical devices.
+
+    Uses built-in ``uiautomator dump``, ``input``, ``am``, ``cmd package`` and
+    ``screencap`` over ``adb -s <serial>``, eliminating Node.js/Appium server
+    processes and driver version mismatches across multi-emulator farms.
+    """
+
+    def __init__(self, udid: str = "", adb_bin: str | None = None) -> None:
+        import base64 as _b64
+        import os as _os
+        import shutil as _shutil
+        import subprocess as _sp
+        from pathlib import Path as _Path
+
+        self._b64 = _b64
+        self._sp = _sp
+        sdk = _os.environ.get("ANDROID_HOME") or _os.environ.get("ANDROID_SDK_ROOT") or str(
+            _Path.home() / "Library" / "Android" / "sdk"
+        )
+        cand = _Path(sdk) / "platform-tools" / "adb"
+        self._adb = adb_bin or (str(cand) if cand.exists() else (_shutil.which("adb") or "adb"))
+        self.udid = udid if (udid and udid != "BOOTED") else self._discover_serial()
+        self._width_px, self._height_px = 1080, 2400
+        self.capabilities: dict[str, Any] = {}
+        self.switch_to = _AdbSwitchTo(self)
+        self._probe_display()
+
+    def _cmd(self, *args: str) -> list[str]:
+        return [self._adb, "-s", self.udid, *args] if self.udid else [self._adb, *args]
+
+    def _discover_serial(self) -> str:
+        out = self._sp.run([self._adb, "devices"], capture_output=True, text=True, timeout=10).stdout
+        for line in out.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "device":
+                return parts[0]
+        return ""
+
+    def _shell(self, cmd: str, timeout: float = 15.0) -> str:
+        res = self._sp.run(
+            self._cmd("shell", cmd),
+            stdin=self._sp.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return res.stdout or ""
+
+    def _probe_display(self) -> None:
+        # Unlock keyguard and disable system/window animations so uiautomator
+        # dump never blocks waiting for transition ripples or lockscreen overlays.
+        self._shell(
+            "wm dismiss-keyguard >/dev/null 2>&1 || true; "
+            "settings put global window_animation_scale 0; "
+            "settings put global transition_animation_scale 0; "
+            "settings put global animator_duration_scale 0",
+            timeout=10.0,
+        )
+        size_out = self._shell("wm size")
+        m_sz = re.search(r"(\d+)x(\d+)", size_out)
+        if m_sz:
+            self._width_px, self._height_px = int(m_sz.group(1)), int(m_sz.group(2))
+        dens_out = self._shell("wm density")
+        dens_vals = re.findall(r"(\d+)", dens_out)
+        if dens_vals:
+            dpi = int(dens_vals[-1])
+            self.capabilities["displayDensity"] = dpi
+            self.capabilities["pixelRatio"] = dpi / 160.0
+
+    def get_window_size(self) -> dict[str, int]:
+        return {"width": self._width_px, "height": self._height_px}
+
+    @property
+    def page_source(self) -> str:
+        # Note: AOSP /system/bin/uiautomator dump calls waitForIdle(10000).
+        # Static screens return in ~0.4s; continuously animating views (live
+        # clocks, video tickers) return right after the 10s idle cap, so a <10s
+        # timeout kills the dump just before it completes.
+        try:
+            res = self._sp.run(
+                self._cmd(
+                    "shell",
+                    "uiautomator dump --compressed /data/local/tmp/ta_uidump.xml "
+                    "&& cat /data/local/tmp/ta_uidump.xml",
+                ),
+                stdin=self._sp.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=11.5,
+            )
+            raw = res.stdout or ""
+            idx = raw.find("<hierarchy")
+            end = raw.rfind("</hierarchy>")
+            if idx != -1 and end != -1:
+                return raw[idx : end + len("</hierarchy>")]
+            logger.debug("uiautomator dump returned no hierarchy: stdout=%r stderr=%r", raw[:200], (res.stderr or "")[:200])
+        except self._sp.TimeoutExpired:
+            try:
+                self._sp.run(
+                    self._cmd("shell", "pkill -f uiautomator"),
+                    capture_output=True,
+                    timeout=2.0,
+                )
+            except Exception:
+                pass
+        return ""
+
+    def execute_script(self, script: str, args: dict[str, Any]) -> Any:
+        if script == "mobile: clickGesture":
+            self._shell(f"input tap {int(args['x'])} {int(args['y'])}")
+        elif script == "mobile: activateApp":
+            pkg = str(args.get("appId") or "")
+            if pkg:
+                act_out = self._shell(f"cmd package resolve-activity --brief {pkg}").strip()
+                lines = [ln.strip() for ln in act_out.splitlines() if "/" in ln]
+                if lines:
+                    self._shell(f"am start -n {lines[-1]}")
+                else:
+                    self._shell(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+        elif script == "mobile: terminateApp":
+            pkg = str(args.get("appId") or "")
+            if pkg:
+                self._shell(f"am force-stop {pkg}")
+        elif script == "mobile: pressKey":
+            self._shell(f"input keyevent {int(args['keycode'])}")
+        elif script == "mobile: type":
+            _AdbActiveElement(self).send_keys(str(args.get("text") or ""))
+        return None
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 280) -> None:
+        self._shell(f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(duration_ms)}")
+
+    def back(self) -> None:
+        self._shell("input keyevent 4")
+
+    def is_keyboard_shown(self) -> bool:
+        out = self._shell("dumpsys input_method | grep mInputShown")
+        return "mInputShown=true" in out
+
+    def hide_keyboard(self) -> None:
+        if self.is_keyboard_shown():
+            self._shell("input keyevent 111")
+
+    def get_screenshot_as_base64(self) -> str:
+        res = self._sp.run(self._cmd("exec-out", "screencap", "-p"), capture_output=True, timeout=10.0)
+        if res.returncode == 0 and res.stdout:
+            return self._b64.b64encode(res.stdout).decode("ascii")
+        return ""
+
+    def quit(self) -> None:
+        return None
+
+
 class AndroidAppiumClient:
     """Async Appium UiAutomator2 controller satisfying ``explorer.controller.Controller``."""
 
@@ -360,35 +670,53 @@ class AndroidAppiumClient:
         platform_version: str | None = None,
     ) -> None:
         """Open an Appium UiAutomator2 session against ``udid`` (e.g. ``emulator-5554``)."""
-        from appium import webdriver
-        from appium.options.android import UiAutomator2Options
+        import os as _os
 
         if bundle_id:
             self._app_package = bundle_id
         self._udid = udid
 
-        options = UiAutomator2Options()
-        options.platform_name = "Android"
-        options.automation_name = "UiAutomator2"
+        caps: dict[str, Any] = {
+            "platformName": "Android",
+            "appium:automationName": "UiAutomator2",
+            "appium:deviceName": udid if (udid and udid != "BOOTED") else "Android Emulator",
+            "appium:noReset": True,
+            "appium:newCommandTimeout": 300,
+            "appium:uiautomator2ServerInstallTimeout": 60000,
+            "appium:uiautomator2ServerLaunchTimeout": 60000,
+            "appium:waitForIdleTimeout": 100,
+        }
         if udid and udid != "BOOTED":
-            options.udid = udid
-            options.device_name = udid
-        else:
-            options.device_name = "Android Emulator"
+            caps["appium:udid"] = udid
         if platform_version:
-            options.platform_version = platform_version
+            caps["appium:platformVersion"] = platform_version
         if self._app_package:
-            options.app_package = self._app_package
-        options.no_reset = True
-        options.set_capability("appium:newCommandTimeout", 300)
-        options.set_capability("appium:uiautomator2ServerInstallTimeout", 60000)
-        options.set_capability("appium:uiautomator2ServerLaunchTimeout", 60000)
-        options.set_capability("appium:waitForIdleTimeout", 200)
+            caps["appium:appPackage"] = self._app_package
 
         t0 = time.monotonic()
-        self._driver = await self._run_sync(
-            lambda: webdriver.Remote(self.appium_url, options=options)
-        )
+        transport = _os.environ.get("TA_ANDROID_TRANSPORT", "auto").lower()
+        if transport == "adb":
+            self._driver = await self._run_sync(lambda: _AdbDirectDriver(udid))
+        elif transport == "selenium":
+            from appium import webdriver
+            from appium.options.android import UiAutomator2Options
+
+            options = UiAutomator2Options().load_capabilities(caps)
+            self._driver = await self._run_sync(
+                lambda: webdriver.Remote(self.appium_url, options=options)
+            )
+        else:
+            try:
+                self._driver = await self._run_sync(
+                    lambda: _W3CHttpDriver(self.appium_url, caps)
+                )
+            except Exception as exc:
+                logger.info(
+                    "Appium session unavailable (%s) — falling back to direct ADB driver on %s",
+                    exc,
+                    udid or "default",
+                )
+                self._driver = await self._run_sync(lambda: _AdbDirectDriver(udid))
         timing.record("appium start_session", time.monotonic() - t0)
 
         try:
@@ -404,6 +732,9 @@ class AndroidAppiumClient:
                 self._height = max(1, round(size["height"] / self._scale))
         except Exception as exc:
             logger.debug("Could not read Android display density/window size: %s", exc)
+
+        if self._app_package:
+            await self.launch_app(self._app_package)
 
     async def start_session(
         self, bundle_id: str, udid: str, platform_version: str | None = None
@@ -431,7 +762,7 @@ class AndroidAppiumClient:
         t0 = time.monotonic()
         try:
             xml_str = await asyncio.wait_for(
-                self._run_sync(lambda: self._driver.page_source), timeout=5.0
+                self._run_sync(lambda: self._driver.page_source), timeout=13.5
             )
         except Exception as exc:
             logger.warning("Android page_source failed: %s", exc)
@@ -616,12 +947,22 @@ class AndroidAppiumClient:
             return False
         cx = frame.get("x", 0) + frame.get("width", 0) / 2
         cy = frame.get("y", 0) + frame.get("height", 0) / 2
+        return 0 <= cx <= self._width and 24 <= cy <= self._height
+
+    def _in_scroll_band(self, frame: dict | None) -> bool:
+        if not frame:
+            return False
+        cx = frame.get("x", 0) + frame.get("width", 0) / 2
+        cy = frame.get("y", 0) + frame.get("height", 0) / 2
         return 0 <= cx <= self._width and _SCROLL_TOP_MARGIN <= cy <= self._height - _SCROLL_BOTTOM_MARGIN
 
     def needs_scroll(self, element_type: str | None, frame: dict | None) -> bool:
         if not frame or element_type in ("RadioButton", "Tab", "NavigationBar"):
             return False
-        return not self.is_on_screen(frame)
+        cy = frame.get("y", 0) + frame.get("height", 0) / 2
+        if cy < _SCROLL_TOP_MARGIN and self.is_on_screen(frame):
+            return False
+        return not self._in_scroll_band(frame)
 
     async def _swipe_vertical(self, upward: bool = True) -> None:
         self._bump_epoch()
@@ -657,11 +998,20 @@ class AndroidAppiumClient:
                 and (el.get("label") or None) == (label or None)
             )
 
+        def ready_to_tap(el: dict) -> bool:
+            f = el["frame"]
+            cy = f.get("y", 0) + f.get("height", 0) / 2
+            if el.get("type") in ("RadioButton", "Tab", "NavigationBar"):
+                return self.is_on_screen(f)
+            if cy < _SCROLL_TOP_MARGIN and self.is_on_screen(f):
+                return True
+            return self._in_scroll_band(f)
+
         tree = await self.get_ui_elements(reuse=True)
         found = [el for el in tree if matches(el) and el.get("frame")]
         if found:
             best = min(found, key=lambda e: abs(e["frame"].get("y", 0) - frame.get("y", 0)))
-            if self.is_on_screen(best["frame"]):
+            if ready_to_tap(best):
                 return best["frame"]
 
         # On Android, RecyclerView/LazyColumn only materializes visible items,
@@ -676,12 +1026,14 @@ class AndroidAppiumClient:
             found = [el for el in tree if matches(el) and el.get("frame")]
             if found:
                 best = min(found, key=lambda e: abs(e["frame"].get("y", 0) - frame.get("y", 0)))
-                if self.is_on_screen(best["frame"]):
+                if ready_to_tap(best):
                     return best["frame"]
                 upward = best["frame"].get("y", 0) > self._height - _SCROLL_BOTTOM_MARGIN
             cur_sig = [(e.get("label"), (e.get("frame") or {}).get("y")) for e in tree[:15]]
             if cur_sig == prev_sig:
                 no_move += 1
+                if found and self.is_on_screen(best["frame"]):
+                    return best["frame"]
                 if no_move >= 2:
                     self.scroll_stuck = True
                     return None
