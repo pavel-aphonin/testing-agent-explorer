@@ -189,7 +189,7 @@ class IOSSimulatorManager:
 
     @staticmethod
     async def list_runtimes() -> list[dict[str, str]]:
-        raw = await _exec("xcrun", "simctl", "list", "runtimes", "-j", timeout=10.0)
+        raw = await _exec("xcrun", "simctl", "list", "runtimes", "-j", timeout=30.0)
         data = json.loads(raw)
         return [
             {
@@ -203,7 +203,7 @@ class IOSSimulatorManager:
 
     @staticmethod
     async def list_device_types() -> list[dict[str, str]]:
-        raw = await _exec("xcrun", "simctl", "list", "devicetypes", "-j", timeout=10.0)
+        raw = await _exec("xcrun", "simctl", "list", "devicetypes", "-j", timeout=30.0)
         data = json.loads(raw)
         return [
             {
@@ -218,7 +218,7 @@ class IOSSimulatorManager:
     @staticmethod
     async def cleanup_orphans() -> int:
         """Delete any TA-* simulators left from crashed runs."""
-        raw = await _exec("xcrun", "simctl", "list", "devices", "-j", timeout=10.0)
+        raw = await _exec("xcrun", "simctl", "list", "devices", "-j", timeout=30.0)
         data = json.loads(raw)
         count = 0
         for runtime, devices in data.get("devices", {}).items():

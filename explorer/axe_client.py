@@ -407,6 +407,7 @@ _CAROUSEL_EDGE_PT = 40
 # 100 pt swipe (testbed), and the card bounced past the screen both ways.
 # At 2 s the content moves as far as the finger.
 _CAROUSEL_SWIPE_DURATION_S = "2.0"
+_CAROUSEL_SETTLE_S = 0.8
 _SCROLL_SWIPE_DURATION_S = "0.35"
 _SCROLL_SETTLE_S = 0.25
 _MIN_SCROLL_SWIPE_PT = 60
@@ -1567,7 +1568,7 @@ class AXeExplorerClient:
             "--end-x", str(int(end)), "--end-y", y,
             "--duration", _CAROUSEL_SWIPE_DURATION_S, "--udid", self._udid,
         ])
-        await asyncio.sleep(_SCROLL_SETTLE_S)
+        await asyncio.sleep(_CAROUSEL_SETTLE_S)
 
     def _visible_text(self, tree: list[dict], label: str | None) -> dict | None:
         """Frame of an uncovered on-screen text reading ``label``."""

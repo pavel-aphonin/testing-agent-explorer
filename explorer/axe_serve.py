@@ -148,12 +148,10 @@ class AxeServe:
         sub = args[1]
         if sub not in SERVE_COMMANDS:
             return False
-        if sub == "describe-ui":
-            if "--point" in args:
-                if not self.point_reads_ok:
-                    return False
-            elif not self.reads_ok:
-                return False
+        # describe-ui --point runs 16-wide in web_content.scan; queueing 38
+        # point queries behind one stdin lock took 9.6s vs 2.8s in parallel.
+        if sub == "describe-ui" and (not self.reads_ok or "--point" in args):
+            return False
         if "--output" in args or "--udid" not in args:
             return False
         i = args.index("--udid")

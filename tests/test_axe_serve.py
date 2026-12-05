@@ -207,24 +207,17 @@ async def test_refused_start_is_not_delivered():
 async def test_what_does_not_fit_the_line_protocol_is_not_served():
     s = server(Spawner())
     assert not s.eligible(["/bin/axe", "type", "\n", "--udid", UDID])
-    assert s.eligible(["/bin/axe", "describe-ui", "--point", "1,2", "--udid", UDID])
+    assert not s.eligible(["/bin/axe", "describe-ui", "--point", "1,2", "--udid", UDID])
     assert not s.eligible(["/bin/axe", "tap", "-x", "1", "--udid", "OTHER"])
     assert not s.eligible(["xcrun", "simctl", "io", UDID, "screenshot", "x.png"])
     assert s.eligible(["/bin/axe", "type", "John O'Hara", "--udid", UDID])
 
 
-async def test_describe_ui_point_served_over_pipe_and_handles_empty_hit():
+def test_point_hit_unwraps_hit_and_empty_envelopes():
     hit = {"type": "Link", "AXLabel": "Session 1", "frame": {"x": 10, "y": 80, "width": 200, "height": 30}}
-    proc = FakeServe({"describe-ui": ok({"result": hit}, "describe-ui")})
-    s = server(Spawner(proc))
-    code, out, _ = await s.run(["/bin/axe", "describe-ui", "--point", "100,90", "--udid", UDID])
-    assert code == 0 and json.loads(out) == hit
-
-    miss = FakeServe({"describe-ui": ok({"result": None}, "describe-ui")})
-    s2 = server(Spawner(miss))
-    code2, out2, _ = await s2.run(["/bin/axe", "describe-ui", "--point", "10,10", "--udid", UDID])
-    assert code2 == 0 and json.loads(out2) is None
-    assert s2.reads_ok and s2.point_reads_ok
+    assert axe_serve._point_hit({"result": hit}) == (True, hit)
+    assert axe_serve._point_hit({"result": None}) == (True, None)
+    assert axe_serve._point_hit({}) == (True, None)
 
 
 async def test_text_with_spaces_and_quotes_is_quoted_as_one_word():
