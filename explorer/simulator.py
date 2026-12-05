@@ -245,7 +245,25 @@ class AndroidEmulatorManager:
         self.device_name = device_name      # e.g. "pixel_9_pro_xl"
         self.system_image = system_image    # e.g. "system-images;android-36;google_apis_playstore;arm64-v8a"
         self.avd_name: str | None = None
+        self.serial: str | None = None      # e.g. "emulator-5554"
         self._emulator_proc: asyncio.subprocess.Process | None = None
+
+    def _adb_cmd(self, *args: str) -> list[str]:
+        adb = self._sdk_tool("adb")
+        return [adb, "-s", self.serial, *args] if self.serial else [adb, *args]
+
+    async def _list_adb_serials(self) -> set[str]:
+        adb = self._sdk_tool("adb")
+        try:
+            out = await _exec(adb, "devices", timeout=10.0)
+        except Exception:
+            return set()
+        serials: set[str] = set()
+        for line in out.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] in ("device", "offline", "bootloader"):
+                serials.add(parts[0])
+        return serials
 
     def _sdk_tool(self, name: str) -> str:
         """Resolve path to an Android SDK tool."""
@@ -275,8 +293,15 @@ class AndroidEmulatorManager:
         logger.info("Created AVD %s (device=%s, image=%s)", self.avd_name, self.device_name, self.system_image)
         return self.avd_name
 
-    async def boot(self) -> None:
+    async def boot(self) -> str:
         assert self.avd_name
+        import sys as _sys
+
+        before_serials = await self._list_adb_serials()
+        gpu_mode = os.environ.get(
+            "TA_ANDROID_GPU",
+            "host" if _sys.platform == "darwin" else "swiftshader_indirect",
+        )
         emulator = self._sdk_tool("emulator")
         self._emulator_proc = await asyncio.create_subprocess_exec(
             emulator,
@@ -284,27 +309,38 @@ class AndroidEmulatorManager:
             "-no-window",
             "-no-audio",
             "-no-boot-anim",
-            "-gpu", "swiftshader_indirect",
+            "-gpu", gpu_mode,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
             env={**os.environ, "ANDROID_HOME": ANDROID_SDK, "ANDROID_SDK_ROOT": ANDROID_SDK},
         )
-        logger.info("Emulator process started (pid=%s)", self._emulator_proc.pid)
+        logger.info("Emulator process started (pid=%s, gpu=%s)", self._emulator_proc.pid, gpu_mode)
 
-        # Wait for the device to be fully booted
-        adb = self._sdk_tool("adb")
-        await _exec(adb, "wait-for-device", timeout=120.0)
+        # Discover the newly spawned emulator-55xx serial so parallel emulators never collide.
+        for _ in range(30):
+            now_serials = await self._list_adb_serials()
+            diff = sorted(s for s in (now_serials - before_serials) if s.startswith("emulator-"))
+            if diff:
+                self.serial = diff[0]
+                break
+            await asyncio.sleep(1.0)
+        if not self.serial:
+            now_serials = sorted(s for s in await self._list_adb_serials() if s.startswith("emulator-"))
+            if len(now_serials) == 1:
+                self.serial = now_serials[0]
+
+        await _exec(*self._adb_cmd("wait-for-device"), timeout=120.0)
 
         # Poll sys.boot_completed
         for _ in range(60):
             try:
                 result = await _exec(
-                    adb, "shell", "getprop", "sys.boot_completed",
+                    *self._adb_cmd("shell", "getprop", "sys.boot_completed"),
                     timeout=5.0,
                 )
                 if result.strip() == "1":
-                    logger.info("AVD %s fully booted", self.avd_name)
-                    return
+                    logger.info("AVD %s fully booted on %s", self.avd_name, self.serial or "default")
+                    return self.serial or self.avd_name
             except Exception:
                 pass
             await asyncio.sleep(2)
@@ -313,17 +349,14 @@ class AndroidEmulatorManager:
     async def install(self, apk_path: str) -> None:
         if not Path(apk_path).exists():
             raise FileNotFoundError(f"APK not found: {apk_path}")
-        adb = self._sdk_tool("adb")
-        await _exec(adb, "install", "-r", apk_path, timeout=60.0)
-        logger.info("Installed %s", Path(apk_path).name)
+        await _exec(*self._adb_cmd("install", "-r", apk_path), timeout=60.0)
+        logger.info("Installed %s on %s", Path(apk_path).name, self.serial or self.avd_name)
 
     async def launch(self, package: str) -> None:
-        adb = self._sdk_tool("adb")
         # Find the launcher activity
         try:
             dump = await _exec(
-                adb, "shell", "cmd", "package", "resolve-activity",
-                "--brief", package,
+                *self._adb_cmd("shell", "cmd", "package", "resolve-activity", "--brief", package),
                 timeout=10.0,
             )
             # Output format: "priority=0 preferredOrder=0 ...\ncom.example/.MainActivity"
@@ -331,14 +364,13 @@ class AndroidEmulatorManager:
         except Exception:
             # Fallback: launch via monkey
             await _exec(
-                adb, "shell", "monkey", "-p", package,
-                "-c", "android.intent.category.LAUNCHER", "1",
+                *self._adb_cmd("shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"),
                 timeout=10.0,
             )
             logger.info("Launched %s via monkey", package)
             return
         await _exec(
-            adb, "shell", "am", "start", "-n", activity,
+            *self._adb_cmd("shell", "am", "start", "-n", activity),
             timeout=10.0,
         )
         logger.info("Launched %s (%s)", package, activity)
@@ -346,8 +378,7 @@ class AndroidEmulatorManager:
     async def shutdown(self) -> None:
         if self._emulator_proc and self._emulator_proc.returncode is None:
             try:
-                adb = self._sdk_tool("adb")
-                await _exec(adb, "emu", "kill", timeout=10.0)
+                await _exec(*self._adb_cmd("emu", "kill"), timeout=10.0)
             except Exception:
                 try:
                     self._emulator_proc.kill()

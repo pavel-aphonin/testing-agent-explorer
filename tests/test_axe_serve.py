@@ -124,6 +124,23 @@ async def test_describe_ui_tree_wrapped_in_an_object_is_unwrapped():
     assert code == 0 and json.loads(out) == TREE
 
 
+async def test_describe_ui_json_string_result_with_messages_keeps_reads_ok():
+    # Observed in wikipedia-16 at 17s: axe serve returned {"messages": [...], "result": "<json>"}
+    # (or null on an empty frame). Neither may disable reads_ok for the rest of the run.
+    payload = {"messages": ["info"], "result": json.dumps(TREE)}
+    proc = FakeServe({"describe-ui": ok(payload, "describe-ui")})
+    s = server(Spawner(proc))
+    code, out, _ = await s.run(["/bin/axe", "describe-ui", "--udid", UDID])
+    assert code == 0 and json.loads(out) == TREE
+    assert s.reads_ok
+
+    empty_proc = FakeServe({"describe-ui": ok({"messages": ["empty"], "result": None}, "describe-ui")})
+    s2 = server(Spawner(empty_proc))
+    code2, out2, _ = await s2.run(["/bin/axe", "describe-ui", "--udid", UDID])
+    assert code2 == 0 and json.loads(out2) == []
+    assert s2.reads_ok
+
+
 async def test_unreadable_tree_falls_back_and_stops_serving_reads():
     proc = FakeServe({"describe-ui": ok({"a": 1, "b": 2}, "describe-ui")})
     s = server(Spawner(proc))

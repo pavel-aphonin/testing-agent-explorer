@@ -29,10 +29,11 @@ def _setup_logging(verbose: bool = False):
 @app.command()
 def explore(
     bundle_id: str = typer.Argument(help="App bundle ID"),
-    device_id: str = typer.Option(..., "--device-id", "-d", help="iOS simulator UDID"),
+    device_id: str = typer.Option(..., "--device-id", "-d", help="iOS simulator UDID or Android emulator serial"),
     output: str = typer.Option("explorer_output", "--output", "-o", help="Output directory"),
     resume: str | None = typer.Option(None, "--resume", "-r", help="Resume from checkpoint"),
-    mode: str = typer.Option("axe", "--mode", help="Client mode: axe (default, best for RN), native (Appium, native apps only), vision (LLM, universal)"),
+    platform: str = typer.Option("ios", "--platform", "-p", help="Target platform: ios (default) or android"),
+    mode: str = typer.Option("axe", "--mode", help="Client mode: axe (default iOS), android (UiAutomator2), native (iOS Appium), vision (LLM)"),
     model: str = typer.Option("qwen3-vl-32b-instruct-mlx", "--model", "-m", help="Vision model (for --mode vision)"),
     test_data: str | None = typer.Option(None, "--test-data", help="JSON file of form values, e.g. {\"email\": ..., \"password\": ...}"),
     max_steps: int = typer.Option(200, "--max-steps", help="Step budget for the exploration"),
@@ -44,14 +45,16 @@ def explore(
     _setup_logging(verbose)
     data = _load_test_data(test_data)
 
-    if mode == "axe":
+    if platform.lower() == "android" or mode == "android":
+        asyncio.run(_explore_android(bundle_id, device_id, output, resume, data, forbid, max_steps, not allow_system_ui))
+    elif mode == "axe":
         asyncio.run(_explore_axe(bundle_id, device_id, output, resume, data, forbid, max_steps, not allow_system_ui))
     elif mode == "native":
         asyncio.run(_explore_native(bundle_id, device_id, output, resume, data, forbid, max_steps, not allow_system_ui))
     elif mode == "vision":
         asyncio.run(_explore_vision(bundle_id, device_id, output, resume, model, data, forbid, max_steps, not allow_system_ui))
     else:
-        print(f"Unknown mode: {mode}. Use: axe, native, vision")
+        print(f"Unknown mode: {mode}. Use: axe, android, native, vision")
         raise typer.Exit(1)
 
 
@@ -83,6 +86,40 @@ async def _explore_axe(bundle_id, device_id, output, resume, test_data, forbidde
         print(f">>> Connecting via AXe + idb...", flush=True)
         await client.connect(udid=device_id)
         print(f">>> Connected ({client._width}x{client._height} points)", flush=True)
+        resources.start(device_id)
+
+        engine = ExplorationEngine(
+            controller=client, app_bundle_id=bundle_id,
+            output_dir=output, resume_from=resume, test_data=test_data,
+            forbidden=forbidden, max_steps=max_steps, system_ui_guard=system_ui_guard,
+        )
+        graph = await engine.run()
+
+        print(f"\n{'='*50}\nExploration complete!\n{'='*50}", flush=True)
+        export_all(graph, output)
+    finally:
+        resources.stop()
+        print(timing.report(), flush=True)
+        timing.save(f"{output}/timing.json")
+        timing.uninstall()
+        await client.disconnect()
+
+
+async def _explore_android(bundle_id, device_id, output, resume, test_data, forbidden, max_steps, system_ui_guard):
+    """Explore an Android app via Appium UiAutomator2."""
+    import os
+    from explorer import resources, timing
+    from explorer.android_client import AndroidAppiumClient
+    from explorer.engine import ExplorationEngine
+    from explorer.visualizer import export_all
+
+    appium_url = os.environ.get("TA_APPIUM_URL", "http://127.0.0.1:4723")
+    client = AndroidAppiumClient(appium_url=appium_url, app_package=bundle_id)
+    timing.install()
+    try:
+        print(f">>> Connecting to Android ({device_id}) via Appium ({appium_url})...", flush=True)
+        await client.connect(udid=device_id, bundle_id=bundle_id)
+        print(f">>> Connected ({client._width}x{client._height} dp @ {client._scale:.2f}x)", flush=True)
         resources.start(device_id)
 
         engine = ExplorationEngine(

@@ -362,7 +362,9 @@ class RealExecutor:
 
                 device_id = await sim_manager.create(run_id)
                 await event_sink({"type": "log", "step_idx": 0, "message": f"Booting {device_id}…"})
-                await sim_manager.boot()
+                booted_id = await sim_manager.boot()
+                if booted_id:
+                    device_id = booted_id
 
                 if app_file_path:
                     full_app_path = str(Path(uploads_base) / app_file_path)
@@ -394,13 +396,21 @@ class RealExecutor:
                         )
                 raise RuntimeError(f"Simulator setup failed: {exc}") from exc
 
-        # ── AXe client ──
+        # ── Platform controller ──
         if self._client_factory is not None:
             client = self._client_factory()
             connect_fn = getattr(client, "connect", None)
             disconnect_fn = getattr(client, "disconnect", None)
+        elif platform == "android":
+            from explorer.android_client import AndroidAppiumClient
+
+            appium_url = os.environ.get("TA_APPIUM_URL", "http://127.0.0.1:4723")
+            client = AndroidAppiumClient(appium_url=appium_url, app_package=bundle_id)
+            connect_fn = client.connect
+            disconnect_fn = client.disconnect
         else:
             from explorer.axe_client import AXeExplorerClient
+
             client = AXeExplorerClient()
             connect_fn = client.connect
             disconnect_fn = client.disconnect
@@ -408,13 +418,26 @@ class RealExecutor:
         output_dir = self._output_root / run_id
         output_dir.mkdir(parents=True, exist_ok=True)
 
+        from explorer import resources, timing
+        from explorer.models import AppGraph
+        from explorer.visualizer import export_all
+
+        timing.install()
         mirror_proc = None
+        result = None
         try:
             if connect_fn is not None:
                 await connect_fn(udid=device_id)
+            resources.start(device_id if device_id != "BOOTED" else None)
 
-            # V1 legacy: launch app via simctl if not using V2 auto-provisioning
-            if sim_manager is None and self._client_factory is None and device_id and bundle_id:
+            # V1 legacy: launch app via simctl on iOS if not using V2 auto-provisioning
+            if (
+                sim_manager is None
+                and self._client_factory is None
+                and platform == "ios"
+                and device_id
+                and bundle_id
+            ):
                 try:
                     proc = await asyncio.create_subprocess_exec(
                         "xcrun", "simctl", "launch", device_id, bundle_id,
@@ -562,11 +585,13 @@ class RealExecutor:
                     controller=client,
                     app_bundle_id=bundle_id,
                     output_dir=str(output_dir),
+                    resume_from=config.get("resume_from"),
                     mode=mode,
                     max_steps=max_steps,
                     prior_provider=prior_provider,
                     event_callback=event_sink,
                     test_data=config.get("test_data") or {},
+                    forbidden=config.get("forbidden") or [],
                 )
 
             else:
@@ -583,11 +608,13 @@ class RealExecutor:
                     controller=client,
                     app_bundle_id=bundle_id,
                     output_dir=str(output_dir),
+                    resume_from=config.get("resume_from"),
                     mode=mode,
                     max_steps=max_steps,
                     prior_provider=None,
                     event_callback=event_sink,
                     test_data=config.get("test_data") or {},
+                    forbidden=config.get("forbidden") or [],
                 )
 
             # PER-18: explicit scenario runner walks the configured
@@ -796,11 +823,32 @@ class RealExecutor:
             try:
                 result = await loop.run()
                 logger.info("Loop result: %s", result)
+                if isinstance(result, AppGraph):
+                    export_all(result, str(output_dir))
+                    snap = timing.snapshot()
+                    res = snap.get("resources") or {}
+                    await event_sink({
+                        "type": "log",
+                        "step_idx": getattr(loop, "step_idx", 0),
+                        "message": (
+                            f"Artifacts saved: screens={len(result.nodes)}, "
+                            f"transitions={result.transition_count}, "
+                            f"equivalent={result.equivalent_count}, "
+                            f"defects={len(result.defects)}, "
+                            f"agent_peak_mb={res.get('agent_mb_peak', 0)}"
+                        ),
+                    })
             except RunCancelled as exc:
                 # User deleted or cancelled the run — stop cleanly, don't mark failed.
                 logger.info("Run %s cancelled by user, stopping loop", exc.run_id)
         finally:
-            # AXe disconnect
+            resources.stop()
+            try:
+                timing.save(output_dir / "timing.json")
+            except Exception:
+                logger.debug("timing.save failed", exc_info=True)
+            timing.uninstall()
+            # Controller disconnect
             if disconnect_fn is not None:
                 try:
                     await disconnect_fn()

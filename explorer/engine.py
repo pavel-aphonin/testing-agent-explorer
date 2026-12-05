@@ -1336,12 +1336,14 @@ class ExplorationEngine:
     # These bypass the normal exploration loop — the agent taps them
     # immediately to clear the dialog and continue with the real app.
     _DISMISS_LABELS = frozenset({
-        # English
-        "Not Now", "Don't Allow", "Don’t Allow", "Cancel", "Dismiss", "Close",
-        "OK", "Later", "Skip", "No Thanks", "Deny",
-        # Russian
+        # English (iOS + Android PermissionController)
+        "Not Now", "Don't Allow", "Don’t Allow", "Don't allow", "Don’t allow",
+        "Cancel", "Dismiss", "Close", "OK", "Later", "Skip", "No Thanks", "Deny",
+        "While using the app", "Only this time", "Allow",
+        # Russian (iOS + Android)
         "Не сейчас", "Не разрешать", "Отмена", "Закрыть",
         "Позже", "Пропустить", "Отклонить",
+        "При использовании приложения", "Только в этот раз", "Разрешить",
     })
     # Alert titles that mark system popups (the agent should not explore these)
     _SYSTEM_ALERT_TITLES = frozenset({
@@ -1468,7 +1470,10 @@ class ExplorationEngine:
         target = dismiss_candidates[0]
         for c in dismiss_candidates:
             lbl = (c.get("label") or c.get("title") or "").strip()
-            if lbl in ("Not Now", "Не сейчас", "Cancel", "Отмена", "Don't Allow", "Don’t Allow", "Не разрешать"):
+            if lbl in (
+                "Not Now", "Не сейчас", "Cancel", "Отмена",
+                "Don't Allow", "Don’t Allow", "Don't allow", "Don’t allow", "Не разрешать",
+            ):
                 target = c
                 break
 

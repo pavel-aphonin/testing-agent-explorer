@@ -55,11 +55,24 @@ def _tree(data):
     if "frame" in data and ("type" in data or "role" in data):
         return [data]
     for key in ("elements", "tree", "roots", "root", "nodes", "children", "result", "ui"):
+        if key not in data:
+            continue
         value = data.get(key)
         if isinstance(value, list):
             return value
         if isinstance(value, dict) and value:
             return _tree(value)
+        if isinstance(value, str) and value.strip():
+            try:
+                parsed = json.loads(value)
+            except json.JSONDecodeError:
+                parsed = None
+            if parsed is not None:
+                return _tree(parsed)
+    # An explicit {"messages": [...], "result": null/""} envelope is an empty
+    # read on one frame, not an unknown protocol that should kill serve forever.
+    if "result" in data and data.get("result") in (None, ""):
+        return []
     if len(data) == 1:
         return _tree(next(iter(data.values())))
     return None
