@@ -118,12 +118,13 @@ SPARSE_SCREEN_RECHECK_DELAY_S = 0.35
 # at 0.16 s avoids reading the same mid-transition frame twice (0 duplicates).
 # Non-Back idle self-loops cut off after 1 poll (~0.31 s after tap), while
 # _late_effect_seen settles via _await_stable if a late transition starts after.
-OUTCOME_POLL_S = 0.16
-STABLE_POLL_S = 0.16
+OUTCOME_FIRST_POLL_S = 0.22
+OUTCOME_POLL_S = 0.15
+STABLE_POLL_S = 0.15
 OUTCOME_MAX_S = 2.2
-OUTCOME_IDLE_S = 0.16
+OUTCOME_IDLE_S = 0.22
 OUTCOME_BACK_IDLE_S = 0.45
-OUTCOME_FAST_IDLE_MAX_S = 0.16
+OUTCOME_FAST_IDLE_MAX_S = 0.22
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.50
 ROLE_CALL_TIMEOUT_S = 3.5
@@ -2640,7 +2641,7 @@ class ExplorationEngine:
         reads_left = max(3, round(OUTCOME_MAX_S / OUTCOME_POLL_S) + 1)
 
         idle_delay = OUTCOME_POLL_S
-        await asyncio.sleep(OUTCOME_POLL_S)
+        await asyncio.sleep(OUTCOME_FIRST_POLL_S)
         tree = await self._peek()
         fp = native_fingerprint(tree)
         while True:

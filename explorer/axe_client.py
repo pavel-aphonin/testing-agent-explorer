@@ -408,7 +408,7 @@ _CAROUSEL_SWIPE_DURATION_S = "0.26"
 # After a drag/swipe the target is read until two reads agree (see _read_until_still).
 _SWIPE_STILL_POLL_S = 0.08
 _SWIPE_STILL_MAX_S = 1.2
-_SCROLL_SWIPE_DURATION_S = "0.25"
+_SCROLL_SWIPE_DURATION_S = "0.20"
 _SCROLL_SETTLE_S = 0.15
 _MIN_SCROLL_SWIPE_PT = 60
 # A swipe that moves the element less than this hit the end of the content.
@@ -955,6 +955,7 @@ class AXeExplorerClient:
         # field («test@test.compassword123»). So read the field back and
         # retry until it holds exactly ``text``.
         for attempt in range(1, _TYPE_ATTEMPTS + 1):
+            was_empty = attempt == 1 and await self._field_is_empty(test_id)
             await self.tap_by_id(test_id)
             # With a hardware/HID keyboard connected, iOS hides the on-screen
             # software keyboard so wait_for_keyboard(5000) used to burn 5 s
@@ -966,7 +967,7 @@ class AXeExplorerClient:
             # 3.4 s field). Most fields are empty when first filled, so the
             # first attempt types straight away; the read-back below catches
             # a field that already held something, and the retry clears it.
-            if attempt > 1 or not await self._field_is_empty(test_id):
+            if attempt > 1 or not was_empty:
                 await self._clear_focused_field()
             await self.type_text_via_hid(text)
             if await self._field_holds_soon(test_id, text):
@@ -1575,7 +1576,7 @@ class AXeExplorerClient:
             start = bottom - 40 if needed > 0 else top + 40
             end = start - dist if needed > 0 else start + dist
             await _run([
-                AXE, "swipe", "--start-x", str(x), "--start-y", str(int(start)),
+                AXE, "drag", "--start-x", str(x), "--start-y", str(int(start)),
                 "--end-x", str(x), "--end-y", str(int(end)),
                 "--duration", _SCROLL_SWIPE_DURATION_S, "--udid", self._udid,
             ])
@@ -1711,9 +1712,9 @@ class AXeExplorerClient:
         return code == 0
 
     async def press_enter(self) -> bool:
-        # AXe type can send Return
-        code, _, _ = await _run([AXE, "type", "\n", "--udid", self._udid])
-        return code == 0
+        # Send HID Return over ``axe serve`` (~40ms) instead of spawning a cold
+        # ``axe type "\n"`` subprocess (which line-based serve rejects).
+        return await self.press_return()
 
     async def erase_text(self, count: int = 1) -> bool:
         return True  # Not used — we relaunch app for clean fields

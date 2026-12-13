@@ -30,7 +30,7 @@ async def test_two_swipes_without_movement_mean_the_end_of_content(monkeypatch):
 
     assert frame is None
     assert client.scroll_stuck
-    assert sum("swipe" in c for c in calls) == 2
+    assert sum(("swipe" in c or "drag" in c) for c in calls) == 2
 
 
 async def test_a_dropped_swipe_is_not_the_end_of_content(monkeypatch):

@@ -42,7 +42,7 @@ POLL_MAX_S = 0.65
 # Between replayed steps the next step's element is waited for (it is
 # looked up anyway) instead of the whole screen settling; only a short
 # pause lets the transition animation finish first.
-STEP_ANIMATION_S = 0.14
+STEP_ANIMATION_S = 0.22
 ELEMENT_WAIT_S = 3.5
 ELEMENT_TRIES = 6
 MAX_BACK_ATTEMPTS = 5

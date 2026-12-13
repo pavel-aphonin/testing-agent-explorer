@@ -110,7 +110,7 @@ async def test_scroll_into_view_scrolls_until_the_element_is_reachable(monkeypat
                                           "Курсы валют и металлов", {"x": 0, "y": 2821, "width": 402, "height": 64})
 
     assert frame["y"] == 500
-    assert sum("swipe" in c for c in calls) == 4
+    assert sum(("swipe" in c or "drag" in c) for c in calls) == 4
 
 
 def _swipe_length(call: list[str]) -> float:
@@ -128,7 +128,7 @@ async def test_short_offset_gets_a_short_swipe(monkeypatch):
                                           {"x": 0, "y": 790, "width": 402, "height": 56})
 
     assert frame["y"] == 560
-    (swipe,) = [c for c in calls if "swipe" in c]
+    (swipe,) = [c for c in calls if "swipe" in c or "drag" in c]
     assert _swipe_length(swipe) < 400
 
 
@@ -144,7 +144,7 @@ async def test_end_of_content_taps_visible_element_in_place(monkeypatch):
                                           {"x": 0, "y": 790, "width": 402, "height": 56})
 
     assert frame["y"] == 790
-    assert sum("swipe" in c for c in calls) == 1
+    assert sum(("swipe" in c or "drag" in c) for c in calls) == 1
 
 
 @pytest.mark.asyncio
@@ -156,7 +156,7 @@ async def test_end_of_content_gives_up_on_off_screen_element(monkeypatch):
                                           {"x": 0, "y": 1500, "width": 402, "height": 60})
 
     assert frame is None
-    assert sum("swipe" in c for c in calls) == 2  # one more, for a dropped swipe
+    assert sum(("swipe" in c or "drag" in c) for c in calls) == 2  # one more, for a dropped swipe
 
 
 @pytest.mark.asyncio
