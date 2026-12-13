@@ -954,15 +954,36 @@ class AXeExplorerClient:
             await self.tap_by_id(test_id)
             await self.wait_for_keyboard(5000)
             await asyncio.sleep(_FOCUS_SETTLE_S)
-            await self._clear_focused_field()
+            # Clearing costs two HID commands, 1.5 s (testbed: half of a
+            # 3.4 s field). Most fields are empty when first filled, so the
+            # first attempt types straight away; the read-back below catches
+            # a field that already held something, and the retry clears it.
+            if attempt > 1 or not await self._field_is_empty(test_id):
+                await self._clear_focused_field()
             await self.type_text_via_hid(text)
-            await asyncio.sleep(0.3)
-            if await self._field_holds(test_id, text):
+            if await self._field_holds_soon(test_id, text):
                 return True
             logger.warning(
                 "set_text_in_field: %r does not hold the typed text "
                 "(attempt %d/%d)", test_id, attempt, _TYPE_ATTEMPTS,
             )
+        return False
+
+    async def _field_is_empty(self, test_id: str) -> bool:
+        """True when the field shows no value of its own. An empty field may
+        report its placeholder as the value; that is not known here, so any
+        non-empty value counts as content and gets cleared."""
+        for el in await self.get_ui_elements(reuse=True, web=False):
+            if el.get("test_id") == test_id:
+                return not (el.get("value") or "").strip()
+        return False
+
+    async def _field_holds_soon(self, test_id: str, text: str) -> bool:
+        """Read the field back until it holds ``text``, up to ~0.45 s."""
+        for delay in (0.1, 0.15, 0.2):
+            await asyncio.sleep(delay)
+            if await self._field_holds(test_id, text):
+                return True
         return False
 
     async def _clear_focused_field(self) -> None:

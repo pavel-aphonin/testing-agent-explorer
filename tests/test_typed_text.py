@@ -47,3 +47,49 @@ async def test_wrong_text_still_fails_the_entry(monkeypatch, typed, shown):
 async def test_secure_fields_are_checked_by_length(monkeypatch):
     assert await _client(monkeypatch, "•••")._field_holds("Search Field", "abc")
     assert not await _client(monkeypatch, "••")._field_holds("Search Field", "abc")
+
+
+def _typing_client(monkeypatch, values):
+    """A field showing ``values`` in turn (the last repeats); records AXe calls."""
+    from explorer import axe_client
+
+    calls = []
+    state = {"i": 0}
+
+    async def fake_run(args, timeout=15):
+        calls.append(args[1])
+        if args[1] == "type":
+            state["i"] = min(state["i"] + 1, len(values) - 1)
+        return 0, "", ""
+
+    async def no_sleep(_s):
+        return None
+
+    client = AXeExplorerClient()
+    client._udid = "SIM"
+
+    async def tree(reuse=False, web=True):
+        return [{"test_id": "login.email", "value": values[state["i"]], "type": "TextField"}]
+
+    monkeypatch.setattr(axe_client, "_run", fake_run)
+    monkeypatch.setattr(axe_client.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(client, "get_ui_elements", tree)
+
+    async def keyboard(_ms=0):
+        return True
+
+    monkeypatch.setattr(client, "wait_for_keyboard", keyboard)
+    return client, calls
+
+
+async def test_an_empty_field_is_typed_into_without_clearing(monkeypatch):
+    # Clearing is two HID commands, 1.5 s of a 3.4 s field (testbed).
+    client, calls = _typing_client(monkeypatch, ["", "a@b.c"])
+    assert await client.set_text_in_field("login.email", None, "a@b.c")
+    assert "key-combo" not in calls and calls.count("type") == 1
+
+
+async def test_a_field_with_text_is_cleared_first(monkeypatch):
+    client, calls = _typing_client(monkeypatch, ["old@x.y", "a@b.c"])
+    assert await client.set_text_in_field("login.email", None, "a@b.c")
+    assert "key-combo" in calls
