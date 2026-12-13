@@ -1952,7 +1952,13 @@ class ExplorationEngine:
             or bool(_LOGOUT_LABEL_RE.match(lbl_clean))
             or bool(_DESTRUCTIVE_CONFIRM_RE.match(lbl_clean))
         )
-        if nav_back or is_modal_or_session_exit:
+        if _EXTERNAL_APP_LABEL_RE.search(lbl_clean):
+            # Cold-launching an external app (e.g. iOS Settings on a freshly
+            # cloned simulator) can take 1.5-4.5 s; waiting here lets
+            # _capture_screen catch the switch immediately and return to the
+            # app under test without swallowing subsequent taps on this screen.
+            idle_cap = 4.5
+        elif nav_back or is_modal_or_session_exit:
             idle_cap = OUTCOME_BACK_IDLE_S
         elif element.element_type in TAB_BAR_TYPES or element.kind == ElementKind.SWITCH:
             idle_cap = OUTCOME_FAST_IDLE_MAX_S
@@ -2206,7 +2212,7 @@ class ExplorationEngine:
         tapped_submit = await self._fill_and_submit(all_fields)
 
         # Now record the actual result state (the submit wait has just read it)
-        new_node = await self._capture_screen(reuse=True, already_settled=True)
+        new_node = await self._capture_screen(reuse=True)
         self.graph.add_node(new_node)
 
         # When tapping the form's submit button transitioned to another screen,
@@ -2823,8 +2829,8 @@ class ExplorationEngine:
     ) -> ScreenNode:
         idle_window = OUTCOME_IDLE_S if idle_max_s is None else idle_max_s
         idle_deadline = _clock() + idle_window
-        change_deadline = _clock() + OUTCOME_MAX_S
-        reads_left = max(3, round(OUTCOME_MAX_S / OUTCOME_POLL_S) + 1)
+        change_deadline = _clock() + max(OUTCOME_MAX_S, idle_window)
+        reads_left = max(3, round(max(OUTCOME_MAX_S, idle_window) / OUTCOME_POLL_S) + 1)
         fp_counts: dict[str, int] = {}
         for n in self.graph.nodes.values():
             if n.native_id:

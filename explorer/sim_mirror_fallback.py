@@ -16,15 +16,28 @@ from pathlib import Path
 
 logger = logging.getLogger("explorer.sim_mirror_fallback")
 
+_ACTIVE_MIRRORS: dict[str, "HeadlessSimMirror"] = {}
+
+
+def push_mirror_frame(udid: str, jpg_bytes: bytes) -> None:
+    """Feed a freshly captured JPEG frame into an active mirror without an extra XPC call."""
+    import time
+
+    mirror = _ACTIVE_MIRRORS.get(udid)
+    if mirror is not None and jpg_bytes:
+        mirror._latest_jpg = jpg_bytes
+        mirror._last_pushed_at = time.monotonic()
+
 
 class HeadlessSimMirror:
-    def __init__(self, udid: str, host: str = "0.0.0.0", port: int = 9999, interval_s: float = 1.2) -> None:
+    def __init__(self, udid: str, host: str = "0.0.0.0", port: int = 9999, interval_s: float = 1.6) -> None:
         self.udid = udid
         self.host = host
         self.port = int(port)
         self.interval_s = interval_s
         self._latest_jpg: bytes | None = None
         self._last_viewer_at: float = 0.0
+        self._last_pushed_at: float = 0.0
         self._server: asyncio.AbstractServer | None = None
         self._capture_task: asyncio.Task | None = None
         self._running = False
@@ -36,12 +49,14 @@ class HeadlessSimMirror:
             logger.warning("HeadlessSimMirror could not bind %s:%d (%s)", self.host, self.port, exc)
             return False
         self._running = True
+        _ACTIVE_MIRRORS[self.udid] = self
         self._capture_task = asyncio.create_task(self._capture_loop())
         logger.info("HeadlessSimMirror serving live frames for %s on %s:%d", self.udid, self.host, self.port)
         return True
 
     async def stop(self) -> None:
         self._running = False
+        _ACTIVE_MIRRORS.pop(self.udid, None)
         if self._capture_task is not None:
             self._capture_task.cancel()
             try:
@@ -58,19 +73,41 @@ class HeadlessSimMirror:
             self._server = None
 
     async def _capture_once(self) -> bytes | None:
-        with tempfile.NamedTemporaryFile(prefix="ta_mirror_", suffix=".jpg", delete=False) as tf:
+        from io import BytesIO
+
+        with tempfile.NamedTemporaryFile(prefix="ta_mirror_", suffix=".png", delete=False) as tf:
             tmp_path = Path(tf.name)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "xcrun", "simctl", "io", self.udid, "screenshot", "--type=jpeg", str(tmp_path),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(proc.wait(), timeout=3.0)
-            if proc.returncode == 0 and tmp_path.exists():
-                data = tmp_path.read_bytes()
-                if data:
-                    return data
+            # Route through persistent AxeServe (~65 ms, serialized over _lock
+            # with zero XPC contention) whenever available, falling back to simctl.
+            used_axe = False
+            try:
+                from explorer import axe_client
+                if axe_client.AXE and self.udid in axe_client._servers:
+                    code, _, _ = await axe_client._run([
+                        axe_client.AXE, "screenshot", "--output", str(tmp_path), "--udid", self.udid,
+                    ], timeout=3.0)
+                    if code == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+                        from PIL import Image
+                        img = Image.open(tmp_path)
+                        if img.mode != "RGB":
+                            img = img.convert("RGB")
+                        jbuf = BytesIO()
+                        img.save(jbuf, format="JPEG", quality=70)
+                        return jbuf.getvalue()
+            except Exception:
+                used_axe = False
+            if not used_axe:
+                proc = await asyncio.create_subprocess_exec(
+                    "xcrun", "simctl", "io", self.udid, "screenshot", "--type=jpeg", str(tmp_path),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+                if proc.returncode == 0 and tmp_path.exists():
+                    data = tmp_path.read_bytes()
+                    if data:
+                        return data
         except Exception:
             pass
         finally:
@@ -84,18 +121,21 @@ class HeadlessSimMirror:
         import time
 
         # Capture one initial frame so the first viewer probe gets HTTP 200 immediately,
-        # then only poll simctl io while an active viewer has requested frames recently.
+        # then only poll while an active viewer has requested frames recently and no
+        # fresh frame was just pushed by take_screenshot().
         first = await self._capture_once()
         if first:
             self._latest_jpg = first
         while self._running:
-            if time.monotonic() - self._last_viewer_at <= 4.0:
-                frame = await self._capture_once()
-                if frame:
-                    self._latest_jpg = frame
+            now = time.monotonic()
+            if now - self._last_viewer_at <= 4.0:
+                if now - self._last_pushed_at >= self.interval_s * 0.8:
+                    frame = await self._capture_once()
+                    if frame:
+                        self._latest_jpg = frame
                 await asyncio.sleep(self.interval_s)
             else:
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.6)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         import time

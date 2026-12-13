@@ -31,7 +31,7 @@ logger = logging.getLogger("explorer.axe_serve")
 
 # What serve accepts and the explorer sends (``axe help serve``).
 SERVE_COMMANDS = frozenset({
-    "describe-ui", "tap", "swipe", "drag", "type", "button", "key",
+    "describe-ui", "screenshot", "tap", "swipe", "drag", "type", "button", "key",
     "key-sequence", "key-combo", "touch", "gesture", "slider",
 })
 READY_TIMEOUT_S = 20.0
@@ -154,7 +154,7 @@ class AxeServe:
         # over serve vs ~2.2-3.7s cold subprocesses.
         if sub == "describe-ui" and (not self.reads_ok or "--point" in args):
             return False
-        if "--output" in args or "--udid" not in args:
+        if (sub != "screenshot" and "--output" in args) or "--udid" not in args:
             return False
         i = args.index("--udid")
         if i + 1 >= len(args) or args[i + 1] != self.udid:

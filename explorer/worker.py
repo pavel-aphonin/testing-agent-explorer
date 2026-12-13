@@ -322,7 +322,7 @@ class RealExecutor:
             try:
                 await event_sink({
                     "type": "log", "step_idx": 0,
-                    "message": f"Cloning baseline simulator {baseline_udid[:8]}…",
+                    "message": f"Клонирование базового симулятора {baseline_udid[:8]}…",
                 })
                 # The constructor wants device/runtime identifiers, but
                 # clone_from doesn't actually use them — it copies the
@@ -331,7 +331,7 @@ class RealExecutor:
                 device_id = await sim_manager.clone_from(baseline_udid, run_id)
                 await event_sink({
                     "type": "log", "step_idx": 0,
-                    "message": f"Booting clone {device_id}…",
+                    "message": f"Запуск клона симулятора {device_id[:8]}…",
                 })
                 await sim_manager.boot()
                 # Skip install (app is already in the clone) and skip
@@ -341,7 +341,7 @@ class RealExecutor:
                 # downstream events so the UI timeline looks normal.
                 await event_sink({
                     "type": "log", "step_idx": 0,
-                    "message": "Clone ready in authorised state",
+                    "message": "Клон симулятора готов в авторизованном состоянии",
                 })
             except Exception as exc:
                 logger.exception(
@@ -362,7 +362,7 @@ class RealExecutor:
             )
 
             try:
-                await event_sink({"type": "log", "step_idx": 0, "message": "Creating simulator…"})
+                await event_sink({"type": "log", "step_idx": 0, "message": "Подготовка симулятора…"})
 
                 if platform == "android":
                     sim_manager = AndroidEmulatorManager(device_type, os_version)
@@ -370,19 +370,19 @@ class RealExecutor:
                     sim_manager = IOSSimulatorManager(device_type, os_version)
 
                 device_id = await sim_manager.create(run_id)
-                await event_sink({"type": "log", "step_idx": 0, "message": f"Booting {device_id}…"})
+                await event_sink({"type": "log", "step_idx": 0, "message": f"Запуск симулятора {device_id[:8]}…"})
                 booted_id = await sim_manager.boot()
                 if booted_id:
                     device_id = booted_id
 
                 if app_file_path:
                     full_app_path = str(Path(uploads_base) / app_file_path)
-                    await event_sink({"type": "log", "step_idx": 0, "message": "Installing app…"})
+                    await event_sink({"type": "log", "step_idx": 0, "message": "Установка приложения…"})
                     await sim_manager.install(full_app_path)
 
-                await event_sink({"type": "log", "step_idx": 0, "message": "Launching app…"})
+                await event_sink({"type": "log", "step_idx": 0, "message": "Запуск приложения…"})
                 await sim_manager.launch(bundle_id)
-                await event_sink({"type": "log", "step_idx": 0, "message": "App launched, starting exploration…"})
+                await event_sink({"type": "log", "step_idx": 0, "message": "Приложение запущено, начинаем исследование…"})
             except Exception as exc:
                 # Setup failed. Clean up the simulator (best effort)
                 # and propagate so execute_one_run's exception handler
@@ -900,10 +900,10 @@ class RealExecutor:
                         "type": "log",
                         "step_idx": i,
                         "message": (
-                            f"replay {i + 1}/{len(replay_actions)}: "
+                            f"Воспроизведение {i + 1}/{len(replay_actions)}: "
                             f"{atype.value if hasattr(atype, 'value') else atype} "
-                            f"'{action.target_label or '—'}' "
-                            f"→ {'ok' if ok else 'FAIL'}"
+                            f"«{action.target_label or '—'}» "
+                            f"→ {'успешно' if ok else 'ошибка'}"
                         ),
                     })
                     # Settle between actions so each gets its own
@@ -933,11 +933,11 @@ class RealExecutor:
                         "type": "log",
                         "step_idx": getattr(loop, "step_idx", 0),
                         "message": (
-                            f"Artifacts saved: screens={len(result.nodes)}, "
-                            f"transitions={result.transition_count}, "
-                            f"equivalent={result.equivalent_count}, "
-                            f"defects={len(result.defects)}, "
-                            f"agent_peak_mb={res.get('agent_mb_peak', 0)}"
+                            f"Артефакты сохранены: экранов={len(result.nodes)}, "
+                            f"переходов={result.transition_count}, "
+                            f"эквивалентных={result.equivalent_count}, "
+                            f"дефектов={len(result.defects)}, "
+                            f"пик ОЗУ={res.get('agent_mb_peak', 0)} МБ"
                         ),
                     })
             except RunCancelled as exc:
@@ -980,7 +980,7 @@ class RealExecutor:
                         pass
             # V2: tear down the auto-provisioned simulator/emulator
             if sim_manager is not None:
-                await event_sink({"type": "log", "step_idx": 0, "message": "Cleaning up simulator…"})
+                await event_sink({"type": "log", "step_idx": 0, "message": "Завершение работы временного симулятора…"})
                 await sim_manager.cleanup()
 
 

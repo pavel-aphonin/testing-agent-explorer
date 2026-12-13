@@ -1075,18 +1075,24 @@ class AXeExplorerClient:
             if env_dim.isdigit() and int(env_dim) > 0:
                 max_dim = int(env_dim)
         with tempfile.NamedTemporaryFile(
-            prefix="axe_shot_", suffix=".jpg", delete=False
+            prefix="axe_shot_", suffix=".png", delete=False
         ) as tf:
             path = tf.name
         try:
-            code, _, stderr = await _run([
-                "xcrun", "simctl", "io", self._udid, "screenshot", "--type=jpeg", path
-            ])
+            code, stderr = -1, ""
+            if AXE is not None:
+                code, _, stderr = await _run([
+                    AXE, "screenshot", "--output", path, "--udid", self._udid,
+                ])
+            if code != 0 or not _os.path.exists(path) or _os.path.getsize(path) == 0:
+                code, _, stderr = await _run([
+                    "xcrun", "simctl", "io", self._udid, "screenshot", path,
+                ])
             if code != 0:
                 if _is_simulator_down(stderr):
                     raise SimulatorDownError(
                         f"simulator {self._udid} is no longer booted "
-                        f"(simctl io screenshot: {stderr[:160]})"
+                        f"(screenshot: {stderr[:160]})"
                     )
                 return ""
 
@@ -1104,6 +1110,13 @@ class AXeExplorerClient:
                     new_w = int(round(img.width * scale))
                     new_h = int(round(img.height * scale))
                     img = img.resize((new_w, new_h), Image.BILINEAR)
+            try:
+                from explorer.sim_mirror_fallback import push_mirror_frame
+                jbuf = BytesIO()
+                img.save(jbuf, format="JPEG", quality=72)
+                push_mirror_frame(self._udid, jbuf.getvalue())
+            except Exception:
+                pass
             buf = BytesIO()
             img.save(buf, format="PNG", compress_level=1)
             return base64.b64encode(buf.getvalue()).decode("utf-8")
