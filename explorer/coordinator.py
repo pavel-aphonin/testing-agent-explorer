@@ -214,6 +214,20 @@ class LocalSharedCoordinator:
             self._events.append(("edge", edge))
             self._append_journal("edge", edge.model_dump(mode="json"))
 
+    async def mark_edge_lost(self, edge: GraphEdge, lost_note: str = "lost_to_app_switch") -> None:
+        """Mark a previously published self-loop edge as swallowed by a late external-app switch."""
+        async with self._lock:
+            src = self._aliases.get(edge.source_screen_id, edge.source_screen_id)
+            dst = self._aliases.get(edge.target_screen_id, edge.target_screen_id)
+            key = (src, dst, edge.action.signature())
+            changed = False
+            for e in self._edges:
+                if _edge_dedup_key(e) == key and e.notes != lost_note:
+                    e.notes = lost_note
+                    changed = True
+            if changed:
+                self._events.append(("lost_edge", (key, lost_note)))
+
     async def sync_into(
         self,
         graph: AppGraph,
@@ -250,6 +264,13 @@ class LocalSharedCoordinator:
                     touched_screens.add(edge.source_screen_id)
                     touched_screens.add(edge.target_screen_id)
                     applied += 1
+            elif kind == "lost_edge":
+                key, lost_note = item
+                for e in graph.outgoing_edges(key[0]):
+                    if _edge_dedup_key(e) == key and e.notes != lost_note:
+                        e.notes = lost_note
+                        touched_screens.add(key[0])
+                        applied += 1
 
         if archive is not None:
             for sid in touched_screens:

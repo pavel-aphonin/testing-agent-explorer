@@ -319,6 +319,64 @@ class RealExecutor:
             ),
         )
 
+        mirror_proc = None
+        headless_mirror = None
+        mirror_init_task: asyncio.Task | None = None
+
+        async def _stop_live_mirror() -> None:
+            nonlocal mirror_proc, headless_mirror, mirror_init_task
+            if mirror_init_task is not None and not mirror_init_task.done():
+                mirror_init_task.cancel()
+                try:
+                    await mirror_init_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            mirror_init_task = None
+            if headless_mirror is not None:
+                try:
+                    await headless_mirror.stop()
+                except Exception:
+                    pass
+                headless_mirror = None
+            if mirror_proc is not None and mirror_proc.returncode is None:
+                try:
+                    mirror_proc.send_signal(signal.SIGINT)
+                    await asyncio.wait_for(mirror_proc.wait(), timeout=2.0)
+                except (asyncio.TimeoutError, ProcessLookupError):
+                    try:
+                        mirror_proc.kill()
+                    except Exception:
+                        pass
+            mirror_proc = None
+
+        def _launch_live_mirror_now(target_udid: str) -> None:
+            """Start HeadlessSimMirror immediately once a simulator UDID is booted,
+            so /progress streams live frames during app install, launch, and exploration."""
+            nonlocal mirror_init_task
+            if (
+                self._client_factory is not None
+                or platform != "ios"
+                or not target_udid
+                or target_udid == "BOOTED"
+                or mirror_init_task is not None
+            ):
+                return
+
+            async def _init_mirror_bg() -> None:
+                nonlocal headless_mirror
+                mirror_port = int(os.environ.get("TA_SIM_MIRROR_PORT", "9999"))
+                mirror_bind = os.environ.get("TA_SIM_MIRROR_BIND", "0.0.0.0")
+                try:
+                    from explorer.sim_mirror_fallback import HeadlessSimMirror
+
+                    hm = HeadlessSimMirror(udid=target_udid, host=mirror_bind, port=mirror_port)
+                    if await hm.start():
+                        headless_mirror = hm
+                except Exception:
+                    logger.warning("HeadlessSimMirror could not start", exc_info=True)
+
+            mirror_init_task = asyncio.create_task(_init_mirror_bg())
+
         if baseline_udid:
             from explorer.simulator import IOSSimulatorManager
 
@@ -337,6 +395,7 @@ class RealExecutor:
                     "message": f"Запуск клона симулятора {device_id[:8]}…",
                 })
                 await sim_manager.boot()
+                _launch_live_mirror_now(device_id)
                 # Skip install (app is already in the clone) and skip
                 # launch (the baseline was logged in — the app may
                 # already be in the foreground, and re-launching can
@@ -386,25 +445,28 @@ class RealExecutor:
                 booted_id = await sim_manager.boot()
                 if booted_id:
                     device_id = booted_id
+                # Start live mirror immediately so browser sees SpringBoard + install + launch in real time!
+                _launch_live_mirror_now(device_id)
 
                 full_app_path = str(Path(uploads_base) / app_file_path) if app_file_path else None
-                if full_app_path:
-                    await event_sink({"type": "log", "step_idx": 0, "message": "Установка приложения…"})
-                    await sim_manager.install(full_app_path)
-
-                await event_sink({"type": "log", "step_idx": 0, "message": "Запуск приложения…"})
-                await sim_manager.launch(bundle_id)
-
-                # Provision sibling simulators concurrently when parallel_workers > 1 on iOS
-                if (
+                want_peers = (
                     parallel_workers > 1
                     and platform == "ios"
                     and not (config.get("scenarios") or [])
                     and not (config.get("replay_actions") or [])
-                ):
+                )
+
+                async def _install_and_launch_primary() -> None:
+                    if full_app_path:
+                        await event_sink({"type": "log", "step_idx": 0, "message": "Установка приложения…"})
+                        await sim_manager.install(full_app_path)
+                    await event_sink({"type": "log", "step_idx": 0, "message": "Запуск приложения…"})
+                    await sim_manager.launch(bundle_id)
+
+                if want_peers:
                     await event_sink({
                         "type": "log", "step_idx": 0,
-                        "message": f"Подключение дополнительных параллельных симуляторов ({parallel_workers - 1} шт.)…",
+                        "message": f"Параллельная подготовка {parallel_workers} симуляторов…",
                     })
 
                     async def _provision_peer(idx: int) -> tuple[Any, str]:
@@ -419,17 +481,21 @@ class RealExecutor:
                         await mgr.launch(bundle_id)
                         return mgr, uid
 
-                    peer_results = await asyncio.gather(
+                    all_setup = await asyncio.gather(
+                        _install_and_launch_primary(),
                         *(_provision_peer(i) for i in range(1, parallel_workers)),
                         return_exceptions=True,
                     )
-                    peer_udids: list[str] = []
-                    for pr in peer_results:
+                    if isinstance(all_setup[0], Exception):
+                        raise all_setup[0]
+                    peer_udids = []
+                    for pr in all_setup[1:]:
                         if isinstance(pr, Exception):
                             logger.warning("Parallel peer provisioning skipped: %s", pr)
                         else:
                             peer_udids.append(pr[1])
                 else:
+                    await _install_and_launch_primary()
                     peer_udids = []
 
                 await event_sink({"type": "log", "step_idx": 0, "message": "Приложение запущено, начинаем исследование…"})
@@ -445,6 +511,7 @@ class RealExecutor:
                 # event with 409 or, worse, marked the run completed
                 # despite the upstream error.
                 logger.exception("Simulator setup failed for run %s", run_id)
+                await _stop_live_mirror()
                 for mgr in ([sim_manager] if sim_manager else []) + list(extra_sim_managers):
                     try:
                         await mgr.cleanup()
@@ -485,13 +552,11 @@ class RealExecutor:
             peer_udids = []
 
         timing.install()
-        mirror_proc = None
-        headless_mirror = None
-        mirror_init_task: asyncio.Task | None = None
         result = None
         try:
             if connect_fn is not None:
                 await connect_fn(udid=device_id)
+            _launch_live_mirror_now(device_id)
             if "peer_udids" in locals() and peer_udids:
                 for p_udid in peer_udids:
                     if self._client_factory is not None:
@@ -539,78 +604,6 @@ class RealExecutor:
                         logger.info("Launched %s on %s: %s", bundle_id, device_id, stdout.decode().strip())
                 except (asyncio.TimeoutError, FileNotFoundError) as exc:
                     logger.warning("simctl launch failed: %s", exc)
-
-            # ── SimMirror sidecar (non-blocking background startup) ──
-            if self._client_factory is None and platform == "ios":
-                async def _init_mirror_bg() -> None:
-                    nonlocal mirror_proc, headless_mirror
-                    mirror_bin = os.environ.get(
-                        "TA_SIM_MIRROR_BIN",
-                        str(Path(__file__).resolve().parent.parent.parent
-                            / "testing-agent-sim-mirror" / ".build" / "release" / "SimMirror"),
-                    )
-                    mirror_port = os.environ.get("TA_SIM_MIRROR_PORT", "9999")
-                    mirror_log_path = Path("/tmp") / "ta-sim-mirror.log"
-                    if Path(mirror_bin).exists():
-                        await asyncio.sleep(0.35)
-                        try:
-                            mirror_log = mirror_log_path.open("w")
-                            mirror_bind = os.environ.get("TA_SIM_MIRROR_BIND", "0.0.0.0")
-                            mirror_window_title = f"TA-{run_id[:8]}"
-                            proc = await asyncio.create_subprocess_exec(
-                                mirror_bin,
-                                "--port", mirror_port,
-                                "--bind", mirror_bind,
-                                "--max-width", "480",
-                                "--fps", "15",
-                                "--window-title-substring", mirror_window_title,
-                                stdout=mirror_log,
-                                stderr=mirror_log,
-                            )
-                            mirror_proc = proc
-                            logger.info(
-                                "SimMirror started (pid=%s, port=%s, log=%s)",
-                                proc.pid, mirror_port, mirror_log_path,
-                            )
-                            mirror_ok = False
-                            for _ in range(3):
-                                await asyncio.sleep(0.35)
-                                if proc.returncode is not None:
-                                    break
-                                try:
-                                    async with httpx.AsyncClient(timeout=0.4, trust_env=False) as hc:
-                                        r = await hc.get(f"http://127.0.0.1:{mirror_port}/snapshot.jpg")
-                                        if r.status_code == 200 and len(r.content) > 100:
-                                            mirror_ok = True
-                                            break
-                                except Exception:
-                                    pass
-                            if not mirror_ok:
-                                if proc.returncode is None:
-                                    proc.terminate()
-                                    try:
-                                        await asyncio.wait_for(proc.wait(), timeout=1.0)
-                                    except Exception:
-                                        proc.kill()
-                                logger.warning(
-                                    "SimMirror did not capture window (exit=%s); switching to HeadlessSimMirror. See %s",
-                                    proc.returncode, mirror_log_path,
-                                )
-                                mirror_proc = None
-                        except Exception:
-                            logger.exception("SimMirror failed to start")
-                    if mirror_proc is None and device_id and device_id != "BOOTED":
-                        try:
-                            from explorer.sim_mirror_fallback import HeadlessSimMirror
-
-                            mirror_bind = os.environ.get("TA_SIM_MIRROR_BIND", "0.0.0.0")
-                            hm = HeadlessSimMirror(udid=device_id, host=mirror_bind, port=int(mirror_port))
-                            if await hm.start():
-                                headless_mirror = hm
-                        except Exception:
-                            logger.warning("HeadlessSimMirror fallback could not start", exc_info=True)
-
-                mirror_init_task = asyncio.create_task(_init_mirror_bg())
 
             # ── Exploration runtime ──
             # Three modes, three execution paths. Each one is the
@@ -1096,27 +1089,7 @@ class RealExecutor:
                     except Exception:
                         logger.debug("peer controller disconnect failed", exc_info=True)
             # SimMirror teardown
-            if mirror_init_task is not None and not mirror_init_task.done():
-                mirror_init_task.cancel()
-                try:
-                    await mirror_init_task
-                except (asyncio.CancelledError, Exception):
-                    pass
-            if headless_mirror is not None:
-                try:
-                    await headless_mirror.stop()
-                except Exception:
-                    pass
-            if mirror_proc is not None and mirror_proc.returncode is None:
-                try:
-                    mirror_proc.send_signal(signal.SIGINT)
-                    await asyncio.wait_for(mirror_proc.wait(), timeout=3.0)
-                    logger.info("SimMirror stopped")
-                except (asyncio.TimeoutError, ProcessLookupError):
-                    try:
-                        mirror_proc.kill()
-                    except Exception:
-                        pass
+            await _stop_live_mirror()
             # V2: tear down auto-provisioned simulator(s) in background so run completion is instant
             all_sim_managers = ([sim_manager] if sim_manager is not None else []) + list(extra_sim_managers)
             for mgr in all_sim_managers:

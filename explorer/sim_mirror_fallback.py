@@ -45,7 +45,7 @@ def _png_to_jpeg_sync(path: Path) -> bytes | None:
 
 
 class HeadlessSimMirror:
-    def __init__(self, udid: str, host: str = "0.0.0.0", port: int = 9999, interval_s: float = 1.6) -> None:
+    def __init__(self, udid: str, host: str = "0.0.0.0", port: int = 9999, interval_s: float = 0.18) -> None:
         self.udid = udid
         self.host = host
         self.port = int(port)

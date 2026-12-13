@@ -75,6 +75,47 @@ def _track_bg_task(coro) -> asyncio.Task:
     return task
 
 
+async def _ensure_warmup_stub_app() -> Path | None:
+    """Build a tiny iOS-simulator arm64 stub .app once so standby warm-up
+    runs a real ``simctl install + uninstall``, priming ``installd`` so
+    subsequent user app installs finish in ~0.8 s instead of ~90 s."""
+    stub_dir = Path("/tmp/ta-warmup-stub")
+    app_dir = stub_dir / "TAWarmup.app"
+    exe_path = app_dir / "TAWarmup"
+    plist_path = app_dir / "Info.plist"
+    if exe_path.exists() and plist_path.exists():
+        return app_dir
+    try:
+        import plistlib
+
+        app_dir.mkdir(parents=True, exist_ok=True)
+        src_c = stub_dir / "main.c"
+        src_c.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        await _exec(
+            "xcrun", "--sdk", "iphonesimulator", "clang",
+            "-arch", "arm64", str(src_c), "-o", str(exe_path),
+            timeout=20.0,
+        )
+        os.chmod(exe_path, 0o755)
+        plist_data = {
+            "CFBundleIdentifier": "com.ta.warmup.stub",
+            "CFBundleExecutable": "TAWarmup",
+            "CFBundleName": "TAWarmup",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+            "MinimumOSVersion": "17.0",
+            "UIDeviceFamily": [1, 2],
+        }
+        with plist_path.open("wb") as fh:
+            plistlib.dump(plist_data, fh)
+        await _exec("codesign", "-f", "-s", "-", str(app_dir), timeout=10.0)
+        return app_dir
+    except Exception as exc:
+        logger.debug("Could not build warmup stub .app: %s", exc)
+        return None
+
+
 class IOSSimulatorManager:
     """Lifecycle manager for a single iOS Simulator instance."""
 
@@ -254,8 +295,16 @@ class IOSSimulatorManager:
                     if not already_booted:
                         await _exec("xcrun", "simctl", "boot", udid, timeout=30.0)
                     await _exec("xcrun", "simctl", "bootstatus", udid, "-b", timeout=120.0)
-                    # Pre-warm installd / LaunchServices so ``simctl install`` runs in <1 s instead of ~75 s.
-                    await _exec("xcrun", "simctl", "listapps", udid, timeout=120.0)
+                    # Pre-warm installd's real staging/signing pipeline so user app install takes <1 s instead of ~90 s.
+                    stub_app = await _ensure_warmup_stub_app()
+                    if stub_app is not None:
+                        await _exec("xcrun", "simctl", "install", udid, str(stub_app), timeout=180.0)
+                        try:
+                            await _exec("xcrun", "simctl", "uninstall", udid, "com.ta.warmup.stub", timeout=30.0)
+                        except Exception:
+                            pass
+                    else:
+                        await _exec("xcrun", "simctl", "listapps", udid, timeout=120.0)
                     logger.info("Standby simulator ready and warm: %s (%s)", name, udid)
                 except Exception as exc:
                     logger.warning("Standby simulator warm-up failed for %s (%s): %s", name, udid, exc)
@@ -345,15 +394,11 @@ class IOSSimulatorManager:
         # and the user can see what's happening. Without this, simctl boot
         # runs headless and ScreenCaptureKit can't find the window.
         try:
-            await _exec(
-                "open", "-g", "-a", "Simulator",
-                "--args", "-CurrentDeviceUDID", self.udid,
-                timeout=2.5,
-            )
+            await _exec("open", "-g", "-a", "Simulator", timeout=2.5)
             if not self._already_booted:
                 await asyncio.sleep(0.3)
         except Exception:
-            logger.warning("Could not open Simulator.app GUI — live mirror will be unavailable")
+            logger.debug("Simulator.app GUI open skipped (HeadlessSimMirror handles headless capture)")
         logger.info("Simulator %s booted (pre_booted=%s)", self.udid, self._already_booted)
         return self.udid
 

@@ -1210,16 +1210,17 @@ class ExplorationEngine:
             action_ids.append(action_id_for(el))
 
         priors: dict[str, float] | None = None
-        if self.mode_config.use_llm_priors and self.prior_provider is not None:
+        if (
+            self.mode_config.use_llm_priors
+            and self.prior_provider is not None
+            and not inspect.iscoroutinefunction(self.prior_provider)
+            and not inspect.iscoroutinefunction(getattr(self.prior_provider, "__call__", None))
+        ):
             try:
                 raw = self.prior_provider(node)
                 if asyncio.iscoroutine(raw):
-                    # The provider is async; we cannot await here. The caller
-                    # should pass an async provider via _on_screen_landed instead.
-                    logger.warning(
-                        "prior_provider returned a coroutine in sync path; "
-                        "ignoring priors. Use _on_screen_landed for async."
-                    )
+                    raw.close()
+                    raw = None
                 elif isinstance(raw, dict):
                     priors = raw
             except Exception:
@@ -1954,10 +1955,11 @@ class ExplorationEngine:
         )
         if _EXTERNAL_APP_LABEL_RE.search(lbl_clean):
             # Cold-launching an external app (e.g. iOS Settings on a freshly
-            # cloned simulator) can take 1.5-4.5 s; waiting here lets
-            # _capture_screen catch the switch immediately and return to the
-            # app under test without swallowing subsequent taps on this screen.
-            idle_cap = 4.5
+            # cloned simulator, especially under multi-simulator load) can take
+            # 2-6.5 s; waiting up to 7 s lets _capture_screen catch the switch
+            # immediately (returning as soon as Settings opens!) and avoids
+            # swallowing subsequent taps like «Выйти» on the same screen.
+            idle_cap = 7.0
         elif nav_back or is_modal_or_session_exit:
             idle_cap = OUTCOME_BACK_IDLE_S
         elif element.element_type in TAB_BAR_TYPES or element.kind == ElementKind.SWITCH:
@@ -2672,6 +2674,8 @@ class ExplorationEngine:
                 edge.notes = LOST_NOTE
                 self._app_switch_retries[(screen_id, lost_aid)] = 1
                 unmarked += 1
+                if self.coordinator is not None and hasattr(self.coordinator, "mark_edge_lost"):
+                    self._spawn_role_task(self.coordinator.mark_edge_lost(edge, LOST_NOTE))
         self._stuck_count = 0
         if self._leave_screen == screen_id:
             self._leave_screen = None
