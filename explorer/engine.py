@@ -123,8 +123,8 @@ STABLE_POLL_S = 0.16
 OUTCOME_MAX_S = 2.2
 # A tap that changed nothing and shows no spinner is a self-loop after this
 # long; a late effect is caught before the next tap (_late_effect_seen).
-OUTCOME_IDLE_S = 0.72
-OUTCOME_FAST_IDLE_MAX_S = 0.60
+OUTCOME_IDLE_S = 0.95
+OUTCOME_FAST_IDLE_MAX_S = 0.85
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.65
 ROLE_CALL_TIMEOUT_S = 3.5
@@ -1711,6 +1711,14 @@ class ExplorationEngine:
             self._scrolled_screens.add(before_screen)
             stuck = getattr(self.controller, "scroll_stuck", False)
             if frame is None:
+                post_scroll = await self._peek(fresh=False)
+                if self._app_label and post_scroll and _root_label(post_scroll) != self._app_label:
+                    print(
+                        f"    -> System popup or app switch interrupted scroll for {element.label!r}; dismissing",
+                        flush=True,
+                    )
+                    await self._dismiss_system_popup()
+                    return
                 attempts = self._unreachable_attempts.get(attempt_key, 0) + 1
                 self._unreachable_attempts[attempt_key] = attempts
                 print(f"    ! Could not bring {element.label!r} on screen, skipping", flush=True)

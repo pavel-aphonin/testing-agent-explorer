@@ -98,3 +98,22 @@ async def test_element_reached_on_the_second_try_is_not_written_off(tmp_path):
     assert controller.scrolls == 2
     assert controller.taps == [MARKER_FRAME["y"] + MARKER_FRAME["height"] // 2]
     assert not any(e.notes == UNREACHABLE_NOTE for e in engine.graph.edges)
+
+
+@pytest.mark.asyncio
+async def test_system_popup_interrupting_scroll_does_not_mark_element_explored(tmp_path):
+    app_tree = _app("Testbed", _button("Дальняя карта", 900))
+    popup_tree = _app("", _button("Don’t Allow", 518))
+    controller = _ScrollController(answers=[None], tree=app_tree)
+    engine, node = await _map_engine(tmp_path, controller)
+    engine._app_label = "Testbed"
+    card = node.interactive_elements[0]
+
+    # A late iOS permission alert appears right during scroll_into_view.
+    controller.tree = popup_tree
+    await engine._explore_tap(card)
+
+    # Element stays unexplored and has 0 unreachable strikes against it.
+    assert len(engine.graph.get_unexplored_actions(node.screen_id)) == 1
+    assert engine._unreachable_attempts == {}
+    assert engine.graph.edges == []
