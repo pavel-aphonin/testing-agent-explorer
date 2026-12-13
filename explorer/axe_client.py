@@ -941,7 +941,7 @@ class AXeExplorerClient:
             # An empty field reports its placeholder as the AX value, so
             # there is nothing to verify — just clear it.
             await self.tap_by_id(test_id)
-            await self.wait_for_keyboard(5000)
+            await self.wait_for_keyboard(700)
             await asyncio.sleep(_FOCUS_SETTLE_S)
             await self._clear_focused_field()
             return True
@@ -952,7 +952,10 @@ class AXeExplorerClient:
         # retry until it holds exactly ``text``.
         for attempt in range(1, _TYPE_ATTEMPTS + 1):
             await self.tap_by_id(test_id)
-            await self.wait_for_keyboard(5000)
+            # With a hardware/HID keyboard connected, iOS hides the on-screen
+            # software keyboard so wait_for_keyboard(5000) used to burn 5 s
+            # and ~20 describe-ui polls per field before typing anyway.
+            await self.wait_for_keyboard(700 if attempt == 1 else 2000)
             await asyncio.sleep(_FOCUS_SETTLE_S)
             # Clearing costs two HID commands, 1.5 s (testbed: half of a
             # 3.4 s field). Most fields are empty when first filled, so the
@@ -970,12 +973,17 @@ class AXeExplorerClient:
         return False
 
     async def _field_is_empty(self, test_id: str) -> bool:
-        """True when the field shows no value of its own. An empty field may
-        report its placeholder as the value; that is not known here, so any
-        non-empty value counts as content and gets cleared."""
+        """True when the field shows no user-entered value of its own."""
         for el in await self.get_ui_elements(reuse=True, web=False):
             if el.get("test_id") == test_id:
-                return not (el.get("value") or "").strip()
+                val = (el.get("value") or "").strip()
+                if not val:
+                    return True
+                if el.get("type") == "SecureTextField" and set(val) != {"•"}:
+                    return True
+                if "email" in test_id.lower() and "@" not in val:
+                    return True
+                return False
         return False
 
     async def _field_holds_soon(self, test_id: str, text: str) -> bool:

@@ -93,3 +93,9 @@ async def test_a_field_with_text_is_cleared_first(monkeypatch):
     client, calls = _typing_client(monkeypatch, ["old@x.y", "a@b.c"])
     assert await client.set_text_in_field("login.email", None, "a@b.c")
     assert "key-combo" in calls
+
+
+async def test_email_and_secure_placeholders_skip_clearing(monkeypatch):
+    client, calls = _typing_client(monkeypatch, ["Email", "a@b.c"])
+    assert await client.set_text_in_field("login.email", None, "a@b.c")
+    assert "key-combo" not in calls
