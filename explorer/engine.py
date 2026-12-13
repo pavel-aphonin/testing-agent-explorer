@@ -3191,6 +3191,8 @@ class ExplorationEngine:
 
     def _record_replay_edge(self, source_id: str, action: ActionDetail, landed_id: str) -> None:
         """Navigation landed somewhere no edge leads to: record how."""
+        if source_id not in self.graph.nodes or landed_id not in self.graph.nodes:
+            return
         if add_replay_edge(self.graph, source_id, action, landed_id):
             logger.info("Replay: %s -> %s recorded", source_id[:8], landed_id[:8])
             if self.coordinator is not None:

@@ -45,7 +45,7 @@ def _png_to_jpeg_sync(path: Path) -> bytes | None:
 
 
 class HeadlessSimMirror:
-    def __init__(self, udid: str, host: str = "0.0.0.0", port: int = 9999, interval_s: float = 0.18) -> None:
+    def __init__(self, udid: str, host: str = "0.0.0.0", port: int = 9999, interval_s: float = 0.20) -> None:
         self.udid = udid
         self.host = host
         self.port = int(port)
@@ -55,7 +55,7 @@ class HeadlessSimMirror:
         self._last_pushed_at: float = 0.0
         self._server: asyncio.AbstractServer | None = None
         self._capture_task: asyncio.Task | None = None
-        self._mirror_serve = None
+        self._boot_serve = None
         self._running = False
 
     async def start(self) -> bool:
@@ -69,12 +69,12 @@ class HeadlessSimMirror:
         try:
             from explorer import axe_client
             from explorer.axe_serve import AxeServe
-            if axe_client.AXE and axe_client.SERVE_ENABLED:
+            if axe_client.AXE and axe_client.SERVE_ENABLED and self.udid not in axe_client._servers:
                 env = axe_client._axe_env()
                 env["AXE_HID_STABILIZATION_MS"] = "25"
-                self._mirror_serve = AxeServe(axe_client.AXE, self.udid, env=env)
+                self._boot_serve = AxeServe(axe_client.AXE, self.udid, env=env)
         except Exception:
-            self._mirror_serve = None
+            self._boot_serve = None
         self._capture_task = asyncio.create_task(self._capture_loop())
         logger.info("HeadlessSimMirror serving live frames for %s on %s:%d", self.udid, self.host, self.port)
         return True
@@ -89,12 +89,12 @@ class HeadlessSimMirror:
             except (asyncio.CancelledError, Exception):
                 pass
             self._capture_task = None
-        if self._mirror_serve is not None:
+        if self._boot_serve is not None:
             try:
-                await self._mirror_serve.close()
+                await self._boot_serve.close()
             except Exception:
                 pass
-            self._mirror_serve = None
+            self._boot_serve = None
         if self._server is not None:
             self._server.close()
             try:
@@ -103,19 +103,36 @@ class HeadlessSimMirror:
                 pass
             self._server = None
 
-    async def _capture_once(self) -> bytes | None:
+    async def _capture_once(self, allow_busy_skip: bool = True) -> bytes | None:
+        from explorer import axe_client
+
+        main_srv = axe_client._servers.get(self.udid)
+        # CRITICAL: Never keep two AxeServe processes connected to the same
+        # simulator UDID at once — dual IndigoHID clients drop simultaneous taps!
+        # Once the explorer registers main_srv, close _boot_serve and politely
+        # skip whenever main_srv._lock is held by an active tap or AX read.
+        if main_srv is not None and self._boot_serve is not None:
+            bs, self._boot_serve = self._boot_serve, None
+            try:
+                await bs.close()
+            except Exception:
+                pass
+        active_srv = main_srv or self._boot_serve
+        if active_srv is not None and allow_busy_skip and active_srv._lock.locked():
+            return None
+
         with tempfile.NamedTemporaryFile(prefix="ta_mirror_", suffix=".png", delete=False) as tf:
             tmp_path = Path(tf.name)
         try:
-            # Use our own dedicated AxeServe instance so live mirror streaming
-            # never contends with the explorer's AxeServe._lock.
-            if self._mirror_serve is not None:
-                res = await self._mirror_serve.run(
-                    [self._mirror_serve.binary, "screenshot", "--output", str(tmp_path), "--udid", self.udid],
+            if active_srv is not None:
+                res = await active_srv.run(
+                    [active_srv.binary, "screenshot", "--output", str(tmp_path), "--udid", self.udid],
                     timeout=3.0,
                 )
                 if res is not None and res[0] == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
                     return await asyncio.to_thread(_png_to_jpeg_sync, tmp_path)
+            if main_srv is not None and allow_busy_skip:
+                return None
             proc = await asyncio.create_subprocess_exec(
                 "xcrun", "simctl", "io", self.udid, "screenshot", "--type=jpeg", str(tmp_path),
                 stdout=asyncio.subprocess.DEVNULL,
@@ -141,17 +158,22 @@ class HeadlessSimMirror:
         # Capture one initial frame so the first viewer probe gets HTTP 200 immediately,
         # then only poll while an active viewer has requested frames recently and no
         # fresh frame was just pushed by take_screenshot().
-        first = await self._capture_once()
+        first = await self._capture_once(allow_busy_skip=False)
         if first:
             self._latest_jpg = first
         while self._running:
             now = time.monotonic()
             if now - self._last_viewer_at <= 4.0:
                 if now - self._last_pushed_at >= self.interval_s * 0.8:
-                    frame = await self._capture_once()
+                    frame = await self._capture_once(allow_busy_skip=True)
                     if frame:
                         self._latest_jpg = frame
-                await asyncio.sleep(self.interval_s)
+                        await asyncio.sleep(self.interval_s)
+                    else:
+                        # Explorer's AxeServe was mid-command; retry right after it finishes
+                        await asyncio.sleep(0.05)
+                else:
+                    await asyncio.sleep(self.interval_s)
             else:
                 await asyncio.sleep(0.6)
 
@@ -171,7 +193,7 @@ class HeadlessSimMirror:
                     break
 
             if self._latest_jpg is None:
-                frame = await self._capture_once()
+                frame = await self._capture_once(allow_busy_skip=False)
                 if frame:
                     self._latest_jpg = frame
 
