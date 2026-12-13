@@ -61,6 +61,20 @@ async def _exec(
 
 # ───────────────────────────────────────────── iOS Simulator ──
 
+_STANDBY_CLAIM_LOCK = asyncio.Lock()
+_WARMING_STANDBY_UDIDS: set[str] = set()
+_BG_SIM_TASKS: set[asyncio.Task] = set()
+_STANDBY_POOL_ACTIVE: bool = False
+_REFILL_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+
+
+def _track_bg_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _BG_SIM_TASKS.add(task)
+    task.add_done_callback(_BG_SIM_TASKS.discard)
+    return task
+
+
 class IOSSimulatorManager:
     """Lifecycle manager for a single iOS Simulator instance."""
 
@@ -69,29 +83,70 @@ class IOSSimulatorManager:
         self.runtime_identifier = runtime_identifier
         self.udid: str | None = None
         self._name: str | None = None
+        self._already_booted: bool = False
 
     def warm_template_name(self) -> str:
         dev_slug = self.device_identifier.rsplit(".", 1)[-1]
         rt_slug = self.runtime_identifier.rsplit(".", 1)[-1]
         return f"Markov-warm-{dev_slug}-{rt_slug}"
 
-    async def _find_warm_template_udid(self) -> str | None:
+    def standby_prefix(self) -> str:
+        dev_slug = self.device_identifier.rsplit(".", 1)[-1]
+        rt_slug = self.runtime_identifier.rsplit(".", 1)[-1]
+        return f"TA-warm-standby-{dev_slug}-{rt_slug}-"
+
+    async def _inspect_pool_and_template(self) -> tuple[str | None, str | None]:
         if os.environ.get("TA_USE_WARM_SIM_TEMPLATE", "1").strip().lower() in ("0", "false", "no", "off"):
-            return None
+            return None, None
         try:
             raw = await _exec("xcrun", "simctl", "list", "devices", "-j", timeout=15.0)
             data = json.loads(raw)
         except Exception:
-            return None
+            return None, None
+        rt_devices = data.get("devices", {}).get(self.runtime_identifier, [])
+        sb_prefix = self.standby_prefix()
+        standby_udid: str | None = None
+        for d in rt_devices:
+            uid = d.get("udid")
+            if (
+                uid
+                and (d.get("name") or "").startswith(sb_prefix)
+                and d.get("state") == "Booted"
+                and d.get("isAvailable", True)
+                and uid not in _WARMING_STANDBY_UDIDS
+            ):
+                standby_udid = uid
+                break
         want_name = self.warm_template_name()
-        for d in data.get("devices", {}).get(self.runtime_identifier, []):
+        warm_udid: str | None = None
+        for d in rt_devices:
             if d.get("name") == want_name and d.get("state") == "Shutdown" and d.get("isAvailable", True):
-                return d.get("udid")
-        return None
+                warm_udid = d.get("udid")
+                break
+        return standby_udid, warm_udid
 
-    async def create(self, run_id: str) -> str:
-        self._name = f"TA-{run_id[:8]}"
-        warm_udid = await self._find_warm_template_udid()
+    async def create(self, run_id: str, suffix: str = "") -> str:
+        self._name = f"TA-{run_id[:8]}{suffix}"
+        self._already_booted = False
+        async with _STANDBY_CLAIM_LOCK:
+            standby_udid, warm_udid = await self._inspect_pool_and_template()
+            if standby_udid:
+                try:
+                    await _exec(
+                        "xcrun", "simctl", "rename", standby_udid, self._name,
+                        timeout=10.0,
+                    )
+                    self.udid = standby_udid
+                    self._already_booted = True
+                    logger.info(
+                        "Claimed pre-booted standby simulator %s -> %s",
+                        standby_udid, self._name,
+                    )
+                    if _STANDBY_POOL_ACTIVE:
+                        self.ensure_standby_pool(self.device_identifier, self.runtime_identifier)
+                    return self.udid
+                except Exception as exc:
+                    logger.warning("Standby simulator claim failed (%s), falling back", exc)
         if warm_udid:
             try:
                 self.udid = await _exec(
@@ -102,6 +157,8 @@ class IOSSimulatorManager:
                     "Cloned warm template %s -> %s (udid=%s)",
                     warm_udid, self._name, self.udid,
                 )
+                if _STANDBY_POOL_ACTIVE:
+                    self.ensure_standby_pool(self.device_identifier, self.runtime_identifier)
                 return self.udid
             except Exception as exc:
                 logger.warning("Warm template clone failed (%s), falling back to simctl create", exc)
@@ -111,7 +168,128 @@ class IOSSimulatorManager:
             timeout=30.0,
         )
         logger.info("Created iOS simulator %s (udid=%s)", self._name, self.udid)
+        if _STANDBY_POOL_ACTIVE:
+            self.ensure_standby_pool(self.device_identifier, self.runtime_identifier)
         return self.udid
+
+    @classmethod
+    def ensure_standby_pool(
+        cls,
+        device_identifier: str,
+        runtime_identifier: str,
+        pool_size: int | None = None,
+    ) -> None:
+        """Maintain ``pool_size`` pre-booted, installd-warmed standby simulators in the background."""
+        global _STANDBY_POOL_ACTIVE
+        if not device_identifier or not runtime_identifier:
+            return
+        target = pool_size if pool_size is not None else int(os.environ.get("TA_WARM_STANDBY_POOL_SIZE", "2"))
+        if target <= 0:
+            return
+        _STANDBY_POOL_ACTIVE = True
+        _track_bg_task(cls._refill_standby_pool(device_identifier, runtime_identifier, target))
+
+    @classmethod
+    async def warm_default_pool(cls, pool_size: int | None = None) -> int:
+        """Pre-boot standby simulators for every ``Markov-warm-*`` template on this host."""
+        if os.environ.get("TA_USE_WARM_SIM_TEMPLATE", "1").strip().lower() in ("0", "false", "no", "off"):
+            return 0
+        try:
+            raw = await _exec("xcrun", "simctl", "list", "devices", "-j", timeout=15.0)
+            data = json.loads(raw)
+        except Exception:
+            return 0
+        warmed = 0
+        for rt_id, devices in data.get("devices", {}).items():
+            for d in devices:
+                nm = d.get("name") or ""
+                dt_id = d.get("deviceTypeIdentifier") or ""
+                if (
+                    nm.startswith("Markov-warm-")
+                    and d.get("state") == "Shutdown"
+                    and d.get("isAvailable", True)
+                    and dt_id
+                    and rt_id
+                ):
+                    cls.ensure_standby_pool(dt_id, rt_id, pool_size=pool_size)
+                    warmed += 1
+        return warmed
+
+    @classmethod
+    async def _refill_standby_pool(
+        cls,
+        device_identifier: str,
+        runtime_identifier: str,
+        pool_size: int,
+    ) -> None:
+        key = (device_identifier, runtime_identifier)
+        lock = _REFILL_LOCKS.setdefault(key, asyncio.Lock())
+        if lock.locked():
+            return
+        async with lock:
+            helper = cls(device_identifier, runtime_identifier)
+            sb_prefix = helper.standby_prefix()
+            want_tpl = helper.warm_template_name()
+            try:
+                raw = await _exec("xcrun", "simctl", "list", "devices", "-j", timeout=15.0)
+                data = json.loads(raw)
+            except Exception:
+                return
+            rt_devices = data.get("devices", {}).get(runtime_identifier, [])
+            existing_standbys = [
+                d for d in rt_devices
+                if (d.get("name") or "").startswith(sb_prefix) and d.get("isAvailable", True)
+            ]
+            warm_tpl_udid = next(
+                (
+                    d.get("udid") for d in rt_devices
+                    if d.get("name") == want_tpl and d.get("state") == "Shutdown" and d.get("isAvailable", True)
+                ),
+                None,
+            )
+
+            async def _warm_one(udid: str, name: str, already_booted: bool) -> None:
+                _WARMING_STANDBY_UDIDS.add(udid)
+                try:
+                    if not already_booted:
+                        await _exec("xcrun", "simctl", "boot", udid, timeout=30.0)
+                    await _exec("xcrun", "simctl", "bootstatus", udid, "-b", timeout=120.0)
+                    # Pre-warm installd / LaunchServices so ``simctl install`` runs in <1 s instead of ~75 s.
+                    await _exec("xcrun", "simctl", "listapps", udid, timeout=120.0)
+                    logger.info("Standby simulator ready and warm: %s (%s)", name, udid)
+                except Exception as exc:
+                    logger.warning("Standby simulator warm-up failed for %s (%s): %s", name, udid, exc)
+                finally:
+                    _WARMING_STANDBY_UDIDS.discard(udid)
+
+            # Boot & warm any existing Shutdown standby devices first
+            ready_or_warming = 0
+            for d in existing_standbys:
+                uid = d.get("udid")
+                nm = d.get("name") or sb_prefix
+                if not uid:
+                    continue
+                ready_or_warming += 1
+                if d.get("state") != "Booted":
+                    await _warm_one(uid, nm, already_booted=False)
+
+            # Create missing standby slots up to pool_size
+            slot_idx = len(existing_standbys)
+            while ready_or_warming < pool_size:
+                nm = f"{sb_prefix}{slot_idx}-{os.getpid()}"
+                slot_idx += 1
+                ready_or_warming += 1
+                try:
+                    if warm_tpl_udid:
+                        new_udid = await _exec("xcrun", "simctl", "clone", warm_tpl_udid, nm, timeout=45.0)
+                    else:
+                        new_udid = await _exec(
+                            "xcrun", "simctl", "create", nm, device_identifier, runtime_identifier, timeout=30.0,
+                        )
+                    await _warm_one(new_udid, nm, already_booted=False)
+                except Exception as exc:
+                    logger.warning("Could not provision standby simulator %s: %s", nm, exc)
+                    break
 
     async def clone_from(self, baseline_udid: str, run_id: str) -> str:
         """PER-162: clone a pre-configured baseline simulator.
@@ -154,14 +332,15 @@ class IOSSimulatorManager:
         )
         return self.udid
 
-    async def boot(self) -> None:
+    async def boot(self) -> str | None:
         assert self.udid
-        await _exec("xcrun", "simctl", "boot", self.udid, timeout=30.0)
-        # Wait for full boot (bootstatus -b blocks until ready)
-        await _exec(
-            "xcrun", "simctl", "bootstatus", self.udid, "-b",
-            timeout=120.0,
-        )
+        if not self._already_booted:
+            await _exec("xcrun", "simctl", "boot", self.udid, timeout=30.0)
+            # Wait for full boot (bootstatus -b blocks until ready)
+            await _exec(
+                "xcrun", "simctl", "bootstatus", self.udid, "-b",
+                timeout=120.0,
+            )
         # Open Simulator.app GUI so the window is visible for SimMirror
         # and the user can see what's happening. Without this, simctl boot
         # runs headless and ScreenCaptureKit can't find the window.
@@ -171,10 +350,12 @@ class IOSSimulatorManager:
                 "--args", "-CurrentDeviceUDID", self.udid,
                 timeout=2.5,
             )
-            await asyncio.sleep(0.3)
+            if not self._already_booted:
+                await asyncio.sleep(0.3)
         except Exception:
             logger.warning("Could not open Simulator.app GUI — live mirror will be unavailable")
-        logger.info("Simulator %s booted", self.udid)
+        logger.info("Simulator %s booted (pre_booted=%s)", self.udid, self._already_booted)
+        return self.udid
 
     async def install(self, app_path: str) -> None:
         assert self.udid
@@ -216,6 +397,10 @@ class IOSSimulatorManager:
         """Shutdown + delete, swallowing errors. Call from finally blocks."""
         await self.shutdown()
         await self.delete()
+
+    def schedule_cleanup(self) -> asyncio.Task:
+        """Non-blocking background teardown so run completion is not delayed by ~13 s."""
+        return _track_bg_task(self.cleanup())
 
     # ── static discovery ──
 
@@ -441,6 +626,10 @@ class AndroidEmulatorManager:
         """Shutdown + delete, swallowing errors. Call from finally blocks."""
         await self.shutdown()
         await self.delete()
+
+    def schedule_cleanup(self) -> asyncio.Task:
+        """Non-blocking background teardown so run completion is not delayed by ~13 s."""
+        return _track_bg_task(self.cleanup())
 
     # ── static discovery ──
 

@@ -131,3 +131,46 @@ async def test_create_uses_warm_template_clone_when_available() -> None:
     assert udid == "CLONED-UDID-99"
     assert calls[1] == ("xcrun", "simctl", "clone", "WARM-UDID-1", "TA-99887766")
 
+
+@pytest.mark.asyncio
+async def test_create_claims_prebooted_standby_simulator_via_rename_and_skips_cold_boot() -> None:
+    manager = IOSSimulatorManager(
+        device_identifier="com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+        runtime_identifier="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+    )
+    devices_json = (
+        '{"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": ['
+        '{"name": "TA-warm-standby-iPhone-17-Pro-iOS-27-2-0", "udid": "STANDBY-UDID-7", '
+        '"state": "Booted", "isAvailable": true}, '
+        '{"name": "Markov-warm-iPhone-17-Pro-iOS-27-2", "udid": "WARM-UDID-1", '
+        '"state": "Shutdown", "isAvailable": true}]}}'
+    )
+    calls: list[tuple] = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append(args)
+        if args[:4] == ("xcrun", "simctl", "list", "devices"):
+            return devices_json
+        if args[:3] == ("xcrun", "simctl", "rename"):
+            return ""
+        if args[:1] == ("open",):
+            return ""
+        if args[:3] in (("xcrun", "simctl", "shutdown"), ("xcrun", "simctl", "delete")):
+            return ""
+        raise AssertionError(f"Unexpected call: {args}")
+
+    with patch("explorer.simulator._exec", new=fake_exec):
+        udid = await manager.create("11223344-5566", suffix="-w1")
+        assert udid == "STANDBY-UDID-7"
+        assert manager._already_booted is True
+        booted = await manager.boot()
+        assert booted == "STANDBY-UDID-7"
+        cleanup_task = manager.schedule_cleanup()
+        await cleanup_task
+
+    assert ("xcrun", "simctl", "rename", "STANDBY-UDID-7", "TA-11223344-w1") in calls
+    assert not any(c[:3] == ("xcrun", "simctl", "boot") for c in calls)
+    assert ("xcrun", "simctl", "shutdown", "STANDBY-UDID-7") in calls
+    assert ("xcrun", "simctl", "delete", "STANDBY-UDID-7") in calls
+
+

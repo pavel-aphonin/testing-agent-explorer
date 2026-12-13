@@ -415,3 +415,54 @@ async def test_fast_in_app_self_loop_finishes_under_one_second(monkeypatch, tmp_
     await eng._explore_tap(home.interactive_elements[0])
     assert OUTCOME_FAST_IDLE_MAX_S <= clock["t"] < OUTCOME_MAX_S
     assert clock["t"] <= 1.25
+
+
+async def test_real_executor_parallel_workers_fans_out_and_deduplicates_events(monkeypatch, tmp_path: Path):
+    import asyncio
+    import json
+    from explorer.worker import RealExecutor
+
+    orig_sleep = asyncio.sleep
+
+    async def fast_sleep(_s: float) -> None:
+        await orig_sleep(0)
+
+    monkeypatch.setattr("explorer.engine.asyncio.sleep", fast_sleep)
+    monkeypatch.setattr("explorer.navigator.asyncio.sleep", fast_sleep)
+
+    def make_ctrl():
+        return _SimulatedAppController([])
+
+    events: list[dict] = []
+
+    async def sink(ev: dict) -> None:
+        events.append(ev)
+
+    executor = RealExecutor(output_root=tmp_path, client_factory=make_ctrl)
+    await executor.run(
+        {
+            "run_id": "abcd1234-0000-0000-0000-000000000000",
+            "bundle_id": "org.bank.app",
+            "device_id": "SIM-TEST",
+            "platform": "ios",
+            "mode": "mc",
+            "max_steps": 30,
+            "parallel_workers": 3,
+        },
+        sink,
+    )
+
+    graph_file = tmp_path / "abcd1234-0000-0000-0000-000000000000" / "graph.json"
+    assert graph_file.exists()
+    data = json.loads(graph_file.read_text())
+    names = {n["name"] for n in data["nodes"].values()}
+    assert names == {"Home", "Accounts", "Checking", "Savings", "Payments", "Transfer", "Cards"}
+
+    new_screen_hashes = [
+        e["screen_id_hash"] for e in events if e.get("type") == "screen_discovered" and e.get("is_new")
+    ]
+    assert len(new_screen_hashes) == len(set(new_screen_hashes)) == 7
+
+    edge_steps = [e["step_idx"] for e in events if e.get("type") == "edge_discovered"]
+    assert len(edge_steps) == len(set(edge_steps))
+

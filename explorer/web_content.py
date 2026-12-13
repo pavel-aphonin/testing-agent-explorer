@@ -118,9 +118,14 @@ def parse_agent_snapshot(stdout: str) -> tuple[str, list[str]] | None:
     return str(parsed[0][0]), parsed[1]
 
 
-def forget() -> None:
+def forget(udid: str = "") -> None:
     """Something was tapped, typed or swiped: pages may have changed."""
-    _cache.clear()
+    if not udid:
+        _cache.clear()
+        return
+    stale = [k for k in _cache if len(k) == 5 and k[0] == udid]
+    for k in stale:
+        _cache.pop(k, None)
 
 
 def _frame(node: dict) -> dict:
@@ -313,6 +318,7 @@ async def scan(
 async def fill_hollow_areas(
     roots: list, probe: Probe, width: float, height: float,
     expected: list[str] | None = None, page_key: tuple | None = None,
+    udid: str = "",
 ) -> int:
     """Put what the probes find into each hollow scroll view; returns the
     number of elements added.
@@ -324,14 +330,15 @@ async def fill_hollow_areas(
     """
     added = 0
     for area in hollow_areas(roots, width, height):
-        key = tuple(round(_frame(area).get(k, 0)) for k in ("x", "y", "width", "height"))
+        rect_key = tuple(round(_frame(area).get(k, 0)) for k in ("x", "y", "width", "height"))
+        cache_key = (udid, *rect_key) if udid else rect_key
         if page_key is not None:
             w_only_key = (
-                (("w_rows", page_key[3]), key)
+                (("w_rows", page_key[3]), rect_key)
                 if isinstance(page_key, tuple) and len(page_key) >= 4 and page_key[3]
                 else None
             )
-            hit = _page_cache.get((page_key, key)) or (
+            hit = _page_cache.get((page_key, rect_key)) or (
                 _page_cache.get(w_only_key) if w_only_key is not None else None
             )
             if hit is not None and time.monotonic() - hit[0] < PAGE_CACHE_SECONDS:
@@ -339,7 +346,7 @@ async def fill_hollow_areas(
                 area.setdefault("children", []).extend(elements)
                 added += len(elements)
                 continue
-        cached = _cache.get(key)
+        cached = _cache.get(cache_key)
         fresh = cached is not None and time.monotonic() - cached[0] < CACHE_SECONDS
         if page_key is None and fresh and cached[2]:
             elements = cached[1]
@@ -352,12 +359,12 @@ async def fill_hollow_areas(
             # An empty read may be a page still loading: read it again.
             if elements:
                 confirmed = fresh and cached[1] == elements
-                _cache[key] = (time.monotonic(), elements, confirmed)
+                _cache[cache_key] = (time.monotonic(), elements, confirmed)
                 if page_key is not None and (expected is None or _labels_found(elements, expected)):
                     now_ts = time.monotonic()
-                    _page_cache[(page_key, key)] = (now_ts, elements)
+                    _page_cache[(page_key, rect_key)] = (now_ts, elements)
                     if isinstance(page_key, tuple) and len(page_key) >= 4 and page_key[3]:
-                        _page_cache[(("w_rows", page_key[3]), key)] = (now_ts, elements)
+                        _page_cache[(("w_rows", page_key[3]), rect_key)] = (now_ts, elements)
         area.setdefault("children", []).extend(elements)
         added += len(elements)
     return added

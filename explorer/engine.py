@@ -2056,7 +2056,7 @@ class ExplorationEngine:
             aid = action_id_for(field)
             if before_screen in self.graph.nodes:
                 # Record a self-loop edge so get_unexplored_actions() skips it
-                self.graph.add_edge(GraphEdge(
+                explored_edge = GraphEdge(
                     source_screen_id=before_screen,
                     target_screen_id=before_screen,
                     action=ActionDetail(
@@ -2066,7 +2066,10 @@ class ExplorationEngine:
                         target_frame=field.frame,
                         input_category="explored",
                     ),
-                ))
+                )
+                self.graph.add_edge(explored_edge)
+                if self.coordinator is not None:
+                    await self.coordinator.publish_edge(explored_edge, self.worker_id)
 
     async def _fill_and_submit(self, fields: list[ElementSnapshot]) -> ElementSnapshot | None:
         """Fill every field with its valid value, then tap the submit button."""
@@ -2213,13 +2216,15 @@ class ExplorationEngine:
 
         # Now record the actual result state (the submit wait has just read it)
         new_node = await self._capture_screen(reuse=True)
+        if self.coordinator is not None:
+            new_node = await self.coordinator.publish_node(new_node, self.worker_id)
         self.graph.add_node(new_node)
 
         # When tapping the form's submit button transitioned to another screen,
         # mark the submit button itself explored on the source screen so PUCT
         # does not waste a later revisit tapping it with empty fields.
         if tapped_submit is not None and before_screen and new_node.screen_id != before_screen:
-            self.graph.add_edge(GraphEdge(
+            sub_edge = GraphEdge(
                 source_screen_id=before_screen,
                 target_screen_id=before_screen,
                 action=ActionDetail(
@@ -2229,7 +2234,10 @@ class ExplorationEngine:
                     target_frame=tapped_submit.frame,
                 ),
                 notes="submitted_with_form",
-            ))
+            )
+            self.graph.add_edge(sub_edge)
+            if self.coordinator is not None:
+                await self.coordinator.publish_edge(sub_edge, self.worker_id)
 
         # Record edge for the trigger field with valid input.
         # The persisted ``input_text`` is redacted for sensitive
@@ -2249,11 +2257,14 @@ class ExplorationEngine:
             input_text=redacted_val,
             input_category="valid",
         )
-        self.graph.add_edge(GraphEdge(
+        form_edge = GraphEdge(
             source_screen_id=before_screen,
             target_screen_id=new_node.screen_id,
             action=action,
-        ))
+        )
+        self.graph.add_edge(form_edge)
+        if self.coordinator is not None:
+            await self.coordinator.publish_edge(form_edge, self.worker_id)
 
         self.current_screen_id = new_node.screen_id
 
@@ -2283,6 +2294,8 @@ class ExplorationEngine:
 
         await self._await_stable()
         new_node = await self._capture_screen(reuse=True, already_settled=True)
+        if self.coordinator is not None:
+            new_node = await self.coordinator.publish_node(new_node, self.worker_id)
         self.graph.add_node(new_node)
 
         # Redact stored input_text for sensitive fields — same policy
@@ -2298,11 +2311,14 @@ class ExplorationEngine:
             input_text=redacted_single,
             input_category=category,
         )
-        self.graph.add_edge(GraphEdge(
+        single_edge = GraphEdge(
             source_screen_id=before_screen,
             target_screen_id=new_node.screen_id,
             action=action,
-        ))
+        )
+        self.graph.add_edge(single_edge)
+        if self.coordinator is not None:
+            await self.coordinator.publish_edge(single_edge, self.worker_id)
 
         self.current_screen_id = new_node.screen_id
 
@@ -2327,13 +2343,23 @@ class ExplorationEngine:
         return None
 
     async def _tap_element_directly(self, element: ElementSnapshot) -> bool:
-        """Tap an element using the best available method (testID > coords)."""
+        """Tap an element using fast coordinate tap in pinned top bar, else testID > coords."""
         try:
+            center = element.get_center()
+            ctrl_h = getattr(self.controller, "_height", 0) or 0
+            if (
+                element.kind == ElementKind.BUTTON
+                and center is not None
+                and ctrl_h > 0
+                and 0 < center[1] < 125
+            ):
+                result = await self.controller.tap_at(center[0], center[1])
+                if not result.error:
+                    return True
             if element.test_id and hasattr(self.controller, 'tap_by_id'):
                 result = await self.controller.tap_by_id(element.test_id)
                 if not result.error:
                     return True
-            center = element.get_center()
             if center:
                 x, y = center
                 result = await self.controller.tap_at(x, y)
@@ -3162,6 +3188,18 @@ class ExplorationEngine:
         """Navigation landed somewhere no edge leads to: record how."""
         if add_replay_edge(self.graph, source_id, action, landed_id):
             logger.info("Replay: %s -> %s recorded", source_id[:8], landed_id[:8])
+            if self.coordinator is not None:
+                self._spawn_role_task(
+                    self.coordinator.publish_edge(
+                        GraphEdge(
+                            source_screen_id=source_id,
+                            target_screen_id=landed_id,
+                            action=action,
+                            notes="replay",
+                        ),
+                        self.worker_id,
+                    )
+                )
         if action.action_type == ActionType.BACK:
             back_el = getattr(self.controller, "last_back_element", None)
             if back_el is not None:
@@ -3172,7 +3210,18 @@ class ExplorationEngine:
                     target_test_id=tid,
                     target_frame=frame,
                 )
-                add_replay_edge(self.graph, source_id, tap_back, landed_id)
+                if add_replay_edge(self.graph, source_id, tap_back, landed_id) and self.coordinator is not None:
+                    self._spawn_role_task(
+                        self.coordinator.publish_edge(
+                            GraphEdge(
+                                source_screen_id=source_id,
+                                target_screen_id=landed_id,
+                                action=tap_back,
+                                notes="replay",
+                            ),
+                            self.worker_id,
+                        )
+                    )
                 self._update_archive_for(source_id)
 
     def _same_screen(self, a: str, b: str) -> bool:

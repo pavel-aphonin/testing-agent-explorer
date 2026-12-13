@@ -460,8 +460,20 @@ def _changes_screen(args: list[str]) -> bool:
 
 
 # Counts inputs and relaunches; a tree read in the same epoch, a moment ago,
-# is still the screen (see get_ui_elements).
+# is still the screen (see get_ui_elements). Per-UDID epochs keep parallel
+# multi-simulator runs from invalidating each other's cached AX trees.
 _screen_epoch = 0
+_screen_epochs: dict[str, int] = {}
+
+
+def _extract_udid(args: list[str]) -> str:
+    if "--udid" in args:
+        idx = args.index("--udid")
+        if idx + 1 < len(args):
+            return args[idx + 1]
+    if len(args) > 3 and args[1] == "simctl" and args[2] in _SIMCTL_SCREEN_CHANGES:
+        return args[3]
+    return ""
 # How long such a read stays usable. The screen can still change on its own
 # (loading, animations), so only operations that start right after a read
 # reuse it: back, scrolling to an element, reading a switch.
@@ -539,7 +551,10 @@ async def _run(args: list[str], timeout: float = 15) -> tuple[int, str, str]:
     if _changes_screen(args):
         global _screen_epoch
         _screen_epoch += 1
-        web_content.forget()  # input or a relaunch may change any page
+        target_udid = _extract_udid(args)
+        if target_udid:
+            _screen_epochs[target_udid] = _screen_epochs.get(target_udid, 0) + 1
+        web_content.forget(target_udid)  # input or a relaunch may change any page
     started = time.monotonic()
     if server is not None:
         result = await server.run(args, timeout)
@@ -604,6 +619,32 @@ async def stop_serve(udid: str) -> None:
 @dataclass
 class TapResult:
     error: str | None = None
+
+
+def _encode_screenshot_sync(
+    path: str, width: int, height: int, max_dim: int | None,
+) -> tuple[str, bytes]:
+    """Decode, resize, and encode PNG + mirror JPEG in a worker thread."""
+    from io import BytesIO
+    from PIL import Image
+
+    with Image.open(path) as src:
+        img = src.convert("RGB") if src.mode != "RGB" else src.copy()
+    if max_dim is None:
+        if width > 0 and height > 0:
+            img = img.resize((width, height), Image.BILINEAR)
+    else:
+        longest = max(img.width, img.height)
+        if longest > max_dim:
+            scale = max_dim / float(longest)
+            new_w = int(round(img.width * scale))
+            new_h = int(round(img.height * scale))
+            img = img.resize((new_w, new_h), Image.BILINEAR)
+    jbuf = BytesIO()
+    img.save(jbuf, format="JPEG", quality=72)
+    buf = BytesIO()
+    img.save(buf, format="PNG", compress_level=1)
+    return base64.b64encode(buf.getvalue()).decode("utf-8"), jbuf.getvalue()
 
 
 class AXeExplorerClient:
@@ -1008,8 +1049,8 @@ class AXeExplorerClient:
         return empty
 
     async def _field_holds_soon(self, test_id: str, text: str) -> bool:
-        """Read the field back until it holds ``text``, up to ~0.27 s."""
-        for delay in (0.03, 0.08, 0.16):
+        """Read the field back until it holds ``text``, up to ~0.24 s."""
+        for delay in (0.015, 0.07, 0.15):
             await asyncio.sleep(delay)
             if await self._field_holds(test_id, text):
                 return True
@@ -1096,36 +1137,26 @@ class AXeExplorerClient:
                     )
                 return ""
 
-            from io import BytesIO
-            from PIL import Image
-            img = Image.open(path)
-            if img.mode != "RGB":
-                img = img.convert("RGB")
-            if max_dim is None:
-                img = img.resize((self._width, self._height), Image.BILINEAR)
-            else:
-                longest = max(img.width, img.height)
-                if longest > max_dim:
-                    scale = max_dim / float(longest)
-                    new_w = int(round(img.width * scale))
-                    new_h = int(round(img.height * scale))
-                    img = img.resize((new_w, new_h), Image.BILINEAR)
+            png_b64, jpg_bytes = await asyncio.to_thread(
+                _encode_screenshot_sync, path, self._width, self._height, max_dim,
+            )
             try:
                 from explorer.sim_mirror_fallback import push_mirror_frame
-                jbuf = BytesIO()
-                img.save(jbuf, format="JPEG", quality=72)
-                push_mirror_frame(self._udid, jbuf.getvalue())
+                push_mirror_frame(self._udid, jpg_bytes)
             except Exception:
                 pass
-            buf = BytesIO()
-            img.save(buf, format="PNG", compress_level=1)
-            return base64.b64encode(buf.getvalue()).decode("utf-8")
+            return png_b64
         finally:
             try:
                 import os
                 os.unlink(path)
             except OSError:
                 pass
+
+    def _cur_epoch(self) -> int:
+        if self._udid:
+            return _screen_epochs.get(self._udid, 0)
+        return _screen_epoch
 
     async def get_ui_elements(self, reuse: bool = False, web: bool = True) -> list[dict]:
         """Get accessibility tree via AXe CLI.
@@ -1137,15 +1168,16 @@ class AXeExplorerClient:
         Now we surface ``SimulatorDownError`` so the worker can fail
         the run quickly instead of looping for 18 minutes.
         """
+        cur_ep = self._cur_epoch()
         last = self._last_read
         if (
-            reuse and last and last[0] == _screen_epoch and time.monotonic() - last[1] < TREE_REUSE_S
+            reuse and last and last[0] == cur_ep and time.monotonic() - last[1] < TREE_REUSE_S
             and (last[3] or not web)
         ):
             timing.record_caller("reused by", sys._getframe(1))
             return list(last[2])
         timing.record_caller("read by", sys._getframe(1))
-        epoch = _screen_epoch
+        epoch = cur_ep
         code, stdout, stderr = await _run([
             AXE, "describe-ui", "--minimal-keys", "--udid", self._udid
         ], timeout=DESCRIBE_UI_TIMEOUT_S)
@@ -1169,7 +1201,7 @@ class AXeExplorerClient:
                         page_key, expected = snap
                 added = await web_content.fill_hollow_areas(
                     roots, self._probe_point, self._width, self._height,
-                    expected=expected, page_key=page_key,
+                    expected=expected, page_key=page_key, udid=self._udid,
                 )
                 if added:
                     logger.info("Web content: %d elements found by point queries", added)
@@ -1197,8 +1229,9 @@ class AXeExplorerClient:
 
     async def _web_snapshot(self) -> tuple[tuple, list[str] | None] | None:
         """Page cache key and optional web control labels from one AXe agent snapshot."""
+        cur_ep = self._cur_epoch()
         cached = self._last_web_snap
-        if cached is not None and cached[0] == _screen_epoch and time.monotonic() - cached[1] < 2.0:
+        if cached is not None and cached[0] == cur_ep and time.monotonic() - cached[1] < 2.0:
             return cached[2]
         # First WKWebView open cold-boots WebKit XPC (~3.2–4.0 s); cutting off
         # at 3.0 s forced a 37-point uncached grid scan (~9.7 s) + rescan.
@@ -1209,7 +1242,7 @@ class AXeExplorerClient:
         if code != 0:
             return None
         parsed = web_content.parse_agent_snapshot_with_key(stdout)
-        self._last_web_snap = (_screen_epoch, time.monotonic(), parsed)
+        self._last_web_snap = (self._cur_epoch(), time.monotonic(), parsed)
         return parsed
 
     async def _probe_point(self, x: int, y: int) -> dict | None:

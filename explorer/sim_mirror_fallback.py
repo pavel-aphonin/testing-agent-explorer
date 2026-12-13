@@ -29,6 +29,21 @@ def push_mirror_frame(udid: str, jpg_bytes: bytes) -> None:
         mirror._last_pushed_at = time.monotonic()
 
 
+def _png_to_jpeg_sync(path: Path) -> bytes | None:
+    from io import BytesIO
+    from PIL import Image
+
+    with Image.open(path) as src:
+        img = src.convert("RGB") if src.mode != "RGB" else src.copy()
+    # Downscale mirror frames to ~360px wide so browser streaming is crisp and tiny
+    if img.width > 420:
+        scale = 420.0 / float(img.width)
+        img = img.resize((420, int(round(img.height * scale))), Image.BILINEAR)
+    jbuf = BytesIO()
+    img.save(jbuf, format="JPEG", quality=68)
+    return jbuf.getvalue()
+
+
 class HeadlessSimMirror:
     def __init__(self, udid: str, host: str = "0.0.0.0", port: int = 9999, interval_s: float = 1.6) -> None:
         self.udid = udid
@@ -40,6 +55,7 @@ class HeadlessSimMirror:
         self._last_pushed_at: float = 0.0
         self._server: asyncio.AbstractServer | None = None
         self._capture_task: asyncio.Task | None = None
+        self._mirror_serve = None
         self._running = False
 
     async def start(self) -> bool:
@@ -50,6 +66,15 @@ class HeadlessSimMirror:
             return False
         self._running = True
         _ACTIVE_MIRRORS[self.udid] = self
+        try:
+            from explorer import axe_client
+            from explorer.axe_serve import AxeServe
+            if axe_client.AXE and axe_client.SERVE_ENABLED:
+                env = axe_client._axe_env()
+                env["AXE_HID_STABILIZATION_MS"] = "25"
+                self._mirror_serve = AxeServe(axe_client.AXE, self.udid, env=env)
+        except Exception:
+            self._mirror_serve = None
         self._capture_task = asyncio.create_task(self._capture_loop())
         logger.info("HeadlessSimMirror serving live frames for %s on %s:%d", self.udid, self.host, self.port)
         return True
@@ -64,6 +89,12 @@ class HeadlessSimMirror:
             except (asyncio.CancelledError, Exception):
                 pass
             self._capture_task = None
+        if self._mirror_serve is not None:
+            try:
+                await self._mirror_serve.close()
+            except Exception:
+                pass
+            self._mirror_serve = None
         if self._server is not None:
             self._server.close()
             try:
@@ -73,41 +104,28 @@ class HeadlessSimMirror:
             self._server = None
 
     async def _capture_once(self) -> bytes | None:
-        from io import BytesIO
-
         with tempfile.NamedTemporaryFile(prefix="ta_mirror_", suffix=".png", delete=False) as tf:
             tmp_path = Path(tf.name)
         try:
-            # Route through persistent AxeServe (~65 ms, serialized over _lock
-            # with zero XPC contention) whenever available, falling back to simctl.
-            used_axe = False
-            try:
-                from explorer import axe_client
-                if axe_client.AXE and self.udid in axe_client._servers:
-                    code, _, _ = await axe_client._run([
-                        axe_client.AXE, "screenshot", "--output", str(tmp_path), "--udid", self.udid,
-                    ], timeout=3.0)
-                    if code == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
-                        from PIL import Image
-                        img = Image.open(tmp_path)
-                        if img.mode != "RGB":
-                            img = img.convert("RGB")
-                        jbuf = BytesIO()
-                        img.save(jbuf, format="JPEG", quality=70)
-                        return jbuf.getvalue()
-            except Exception:
-                used_axe = False
-            if not used_axe:
-                proc = await asyncio.create_subprocess_exec(
-                    "xcrun", "simctl", "io", self.udid, "screenshot", "--type=jpeg", str(tmp_path),
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
+            # Use our own dedicated AxeServe instance so live mirror streaming
+            # never contends with the explorer's AxeServe._lock.
+            if self._mirror_serve is not None:
+                res = await self._mirror_serve.run(
+                    [self._mirror_serve.binary, "screenshot", "--output", str(tmp_path), "--udid", self.udid],
+                    timeout=3.0,
                 )
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-                if proc.returncode == 0 and tmp_path.exists():
-                    data = tmp_path.read_bytes()
-                    if data:
-                        return data
+                if res is not None and res[0] == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+                    return await asyncio.to_thread(_png_to_jpeg_sync, tmp_path)
+            proc = await asyncio.create_subprocess_exec(
+                "xcrun", "simctl", "io", self.udid, "screenshot", "--type=jpeg", str(tmp_path),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+            if proc.returncode == 0 and tmp_path.exists():
+                data = tmp_path.read_bytes()
+                if data:
+                    return data
         except Exception:
             pass
         finally:

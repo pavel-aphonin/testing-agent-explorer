@@ -333,3 +333,24 @@ async def test_start_serve_respects_the_switch(monkeypatch, routed):
     assert UDID in axe_client._servers
     await axe_client.stop_serve(UDID)
     assert UDID not in axe_client._servers
+
+
+async def test_per_udid_screen_epochs_isolate_parallel_simulators(routed):
+    udid_a, udid_b = "SIM-A", "SIM-B"
+    axe_client._servers[udid_a] = AxeServe("/bin/axe", udid_a, spawn=Spawner(FakeServe()))
+    axe_client._servers[udid_b] = AxeServe("/bin/axe", udid_b, spawn=Spawner(FakeServe()))
+
+    cli_a = axe_client.AXeExplorerClient()
+    cli_a._udid = udid_a
+    cli_b = axe_client.AXeExplorerClient()
+    cli_b._udid = udid_b
+
+    ep_a0 = cli_a._cur_epoch()
+    ep_b0 = cli_b._cur_epoch()
+    await axe_client._run(["/bin/axe", "tap", "-x", "10", "-y", "10", "--udid", udid_a])
+
+    assert cli_a._cur_epoch() == ep_a0 + 1
+    assert cli_b._cur_epoch() == ep_b0  # Simulator B's cached AX tree stays valid!
+    await axe_client.stop_serve(udid_a)
+    await axe_client.stop_serve(udid_b)
+

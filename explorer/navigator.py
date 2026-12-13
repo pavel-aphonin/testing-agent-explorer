@@ -372,7 +372,19 @@ async def replay_path(
                 # so polling _fingerprint would burn the full STEP_MAX_S (2.4 s).
                 await asyncio.sleep(STEP_ANIMATION_S)
             else:
-                await _await_change(controller, before, STEP_MAX_S, SETTLE_DELAY)
+                final_known_fps: set[str] | None = None
+                if (
+                    dst_n is not None
+                    and dst_n.native_id
+                    and graph is not None
+                    and not _is_modal_destination(src_n, dst_n)
+                    and sum(1 for n in graph.nodes.values() if n.native_id == dst_n.native_id) == 1
+                ):
+                    final_known_fps = {dst_n.native_id}
+                await _await_change(
+                    controller, before, STEP_MAX_S, SETTLE_DELAY,
+                    known_settled_fps=final_known_fps,
+                )
         landed_id = None
         if on_transition is not None:
             transit_target = edge.target_screen_id if remaining else None
@@ -409,6 +421,24 @@ async def replay_path(
         return landed_id
     current_id, _ = await capture_fn()
     return current_id
+
+
+_MODAL_LABELS = frozenset({"отмена", "cancel", "удалить", "delete"})
+
+
+def _is_modal_destination(src_n, dst_n) -> bool:
+    """True for alerts/sheets whose presentation animation is still running on Poll 1."""
+    if dst_n is None:
+        return True
+    name = (dst_n.name or "").strip()
+    if name.startswith("Диалог:"):
+        return True
+    if src_n is not None and name and name == (src_n.name or "").strip():
+        return True
+    for el in dst_n.interactive_elements:
+        if (el.label or "").strip().lower() in _MODAL_LABELS:
+            return True
+    return False
 
 
 def _is_variant_of(graph: AppGraph | None, a: str, b: str) -> bool:
