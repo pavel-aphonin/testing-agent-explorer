@@ -344,17 +344,30 @@ class ExplorationEngine:
         worker_id: str | None = None,
         shared_max_steps: int | None = None,
         agents: dict | None = None,
+        run_id: str | None = None,
+        defect_detector=None,
+        defect_callback: Callable[[dict], Awaitable[None]] | None = None,
+        pbt_enabled: bool = False,
     ):
         self.controller = controller
         self.coordinator = coordinator
         self.worker_id = worker_id or f"w-{id(self):x}"
         self.shared_max_steps = shared_max_steps
         self.agents: dict = dict(agents or {})
+        self.run_id = run_id
+        self._defect_detector = defect_detector
+        self.defect_callback = defect_callback
+        self.pbt_enabled = pbt_enabled
         self._safety_verdicts: dict[tuple[str, str], tuple[bool, list[str]]] = {}
         self._critic_scores: dict[tuple[str, str], float] = {}
         self._screen_contexts: dict[str, str] = {}
+        self._screen_embeddings: dict[str, list[float]] = {}
+        self._verified_groundings: dict[tuple[str, str], bool] = {}
         self._recent_history: list[str] = []
         self._bg_role_tasks: set[asyncio.Task] = set()
+        self._last_ai_reasoning: str | None = None
+        self._ai_step_prefetch: tuple[str, tuple[str, ...], asyncio.Task] | None = None
+        self._defect_queue: list[dict] = []
         # Skip actions that open system UI living outside the app's AX tree
         # (see opens_system_ui).
         self.system_ui_guard = system_ui_guard
@@ -666,13 +679,17 @@ class ExplorationEngine:
                     self._app_responds()
                     continue
 
-                # Local frontier exists — pick an action via PUCT, restricted
-                # to the still-unexplored elements on this screen (and claim it
-                # atomically when sharing the graph across devices).
+                # Local frontier exists — in Full AI mode (llm_per_step=True),
+                # PlannerAgent picks the next unexplored action + reasoning;
+                # in Hybrid/MC mode, PUCT picks from cached/structural priors.
+                self._last_ai_reasoning = None
                 candidates = list(unexplored)
                 action_id = None
                 while candidates:
-                    cand_id = self._select_action(self.current_screen_id, candidates)
+                    if self.mode_config.llm_per_step and "planner" in self.agents:
+                        cand_id = await self._select_action_ai(self.current_screen_id, candidates)
+                    else:
+                        cand_id = self._select_action(self.current_screen_id, candidates)
                     if cand_id is None:
                         break
                     if self.coordinator is None or await self.coordinator.claim_action(
@@ -764,6 +781,9 @@ class ExplorationEngine:
                     reward = await self._evaluate_self_loop_reward(before_screen, action_id, element)
                 self.puct.backup(before_screen, action_id, reward)
 
+                if after_screen == before_screen and "dynamic_perceiver" in self.agents:
+                    self._spawn_role_task(self._check_visual_delta_async(before_screen))
+
                 # Re-register the new screen with PUCT and update the archive
                 # for both endpoints. The source screen now has one fewer
                 # unexplored action; the target screen may be brand new.
@@ -772,6 +792,20 @@ class ExplorationEngine:
                     await self._on_screen_landed(target_node, is_new=is_new_screen, step=step)
                 self._update_archive_for(before_screen)
 
+                # Speculatively start next step's Full-AI Planner call BEFORE
+                # emitting events / checkpointing so it runs concurrently with
+                # network I/O and next step's popup check.
+                if self.mode_config.llm_per_step and "planner" in self.agents:
+                    self._prefetch_next_ai_step(after_screen)
+
+                # Enqueue background defect classification for suspicious steps.
+                self._maybe_enqueue_defect(
+                    step=step,
+                    element=element,
+                    before_screen=before_screen,
+                    after_screen=after_screen,
+                )
+
                 # Edge event: the worker writes this to Postgres + Redis.
                 await self._emit_edge(
                     step=step,
@@ -779,6 +813,8 @@ class ExplorationEngine:
                     target=after_screen,
                     action_type=ActionType.TAP if element.kind != ElementKind.TEXT_FIELD else ActionType.INPUT,
                     success=after_screen != before_screen or reward > 0,
+                    element=element,
+                    llm_reasoning=self._last_ai_reasoning,
                 )
 
                 # Periodic stats update so the UI doesn't have to count events.
@@ -801,6 +837,10 @@ class ExplorationEngine:
                 self._save_checkpoint()
 
         finally:
+            if self._defect_queue and self._defect_detector is not None and self.defect_callback is not None:
+                tail = self._defect_queue
+                self._defect_queue = []
+                self._spawn_role_task(self._process_defect_batch(tail))
             if self._bg_role_tasks:
                 await asyncio.gather(*list(self._bg_role_tasks), return_exceptions=True)
             if self.coordinator is not None:
@@ -837,6 +877,96 @@ class ExplorationEngine:
         # Exclude actions PUCT knows about that are no longer in the unexplored set.
         excluded = {aid for aid in ss.actions.keys() if aid not in unexplored_ids}
         return self.puct.select(state_id, exclude=excluded)
+
+    async def _ask_ai_planner_step(
+        self, node: ScreenNode, pool: list[ElementSnapshot]
+    ) -> tuple[int, str] | None:
+        planner = self.agents.get("planner")
+        if planner is None or not hasattr(planner, "choose_unexplored"):
+            return None
+        lines: list[str] = []
+        for idx, el in enumerate(pool):
+            kind = el.kind.value if hasattr(el.kind, "value") else str(el.kind)
+            lbl = el.label or el.test_id or el.element_type or "(без подписи)"
+            tid = f" [id={el.test_id}]" if el.test_id and el.test_id != el.label else ""
+            lines.append(f"{idx}. [{kind}] {lbl!r}{tid}")
+        ctx = self._screen_contexts.get(node.screen_id, "")
+        try:
+            return await asyncio.wait_for(
+                planner.choose_unexplored(
+                    screen_name=node.name or node.screen_id[:8],
+                    screen_context=ctx,
+                    candidates_lines=lines,
+                    recent_history=list(self._recent_history),
+                ),
+                timeout=1.8,
+            )
+        except Exception as exc:
+            logger.debug("AI step planner skipped: %s", exc)
+            return None
+
+    def _prefetch_next_ai_step(self, state_id: str | None) -> None:
+        if not state_id or state_id not in self.graph.nodes:
+            return
+        unexplored = self.graph.get_unexplored_actions(state_id)
+        if not unexplored:
+            return
+        non_back = [el for el in unexplored if not is_back_button(el)]
+        pool = non_back or unexplored
+        if len(pool) <= 1:
+            return
+        sig = tuple(action_id_for(el) for el in pool)
+        if self._ai_step_prefetch is not None and self._ai_step_prefetch[:2] == (state_id, sig):
+            return
+        node = self.graph.nodes[state_id]
+        task = self._spawn_role_task(self._ask_ai_planner_step(node, pool))
+        self._ai_step_prefetch = (state_id, sig, task)
+
+    async def _select_action_ai(
+        self,
+        state_id: str,
+        unexplored: list[ElementSnapshot],
+    ) -> str | None:
+        """Full-AI per-step action selector backed by PlannerAgent + PUCT fallback."""
+        if not unexplored:
+            return None
+        non_back = [el for el in unexplored if not is_back_button(el)]
+        pool = non_back or unexplored
+        node = self.graph.nodes.get(state_id)
+        screen_title = (node.name if node else None) or state_id[:8]
+        if len(pool) == 1:
+            el = pool[0]
+            target_lbl = el.label or el.test_id or el.element_type
+            self._last_ai_reasoning = f"Проверяем оставшийся неисследованный элемент «{target_lbl}» на экране «{screen_title}»."
+            return action_id_for(el)
+
+        sig = tuple(action_id_for(el) for el in pool)
+        choice: tuple[int, str] | None = None
+        pref = self._ai_step_prefetch
+        self._ai_step_prefetch = None
+        if pref is not None and pref[0] == state_id and pref[1] == sig:
+            try:
+                choice = await asyncio.wait_for(asyncio.shield(pref[2]), timeout=1.6)
+            except Exception:
+                choice = None
+        elif node is not None:
+            choice = await self._ask_ai_planner_step(node, pool)
+
+        if choice is not None:
+            idx, reason = choice
+            if 0 <= idx < len(pool):
+                picked = pool[idx]
+                self._last_ai_reasoning = reason or (
+                    f"Выбран элемент «{picked.label or picked.test_id or picked.element_type}» на экране «{screen_title}»."
+                )
+                return action_id_for(picked)
+
+        fallback_id = self._select_action(state_id, pool)
+        if fallback_id:
+            el = self._action_id_to_element.get(fallback_id)
+            lbl = (el.label or el.test_id or el.element_type) if el else fallback_id
+            self._last_ai_reasoning = f"Выбран приоритетный неисследованный элемент «{lbl}» на экране «{screen_title}»."
+        return fallback_id
 
     def _register_screen_with_puct(self, node: ScreenNode) -> None:
         """Register a screen's actions with the PUCT selector (idempotent).
@@ -905,10 +1035,17 @@ class ExplorationEngine:
 
         sync_priors: dict[str, float] | None = None
         async_prior_coro = None
+        # When Full-AI per-step PlannerAgent is active, skip the duplicate
+        # LLMPriorProvider call so PLANNER's dedicated llama-server slot stays
+        # exclusively free for low-latency per-step decisions.
+        use_batch_priors = (
+            self.mode_config.use_llm_priors
+            and self.prior_provider is not None
+            and not (self.mode_config.llm_per_step and "planner" in self.agents)
+        )
         if (
             is_new
-            and self.mode_config.use_llm_priors
-            and self.prior_provider is not None
+            and use_batch_priors
             and not self.puct.has_state(node.screen_id)
         ):
             try:
@@ -939,8 +1076,17 @@ class ExplorationEngine:
             if "context" in self.agents and node.screen_id not in self._screen_contexts:
                 self._spawn_role_task(self._classify_screen_context(node))
                 spawned = True
+            if "memory" in self.agents and node.screen_id not in self._screen_embeddings:
+                self._spawn_role_task(self._embed_screen_memory(node))
+                spawned = True
             if "safety" in self.agents and node.interactive_elements:
                 self._spawn_role_task(self._precheck_screen_safety(node))
+                spawned = True
+            if "grounding_verifier" in self.agents and node.interactive_elements:
+                self._spawn_role_task(self._verify_weak_elements_async(node))
+                spawned = True
+            if step == 0 and self.mode_config.llm_per_step and "planner" in self.agents:
+                self._prefetch_next_ai_step(node.screen_id)
                 spawned = True
             if spawned:
                 await _yield_once()
@@ -1006,6 +1152,135 @@ class ExplorationEngine:
         if res is not None:
             self._screen_contexts[node.screen_id] = res.label
             logger.info("ContextIdentifier[%s]: %s (%.2f)", node.screen_id[:8], res.label, res.confidence)
+
+    async def _embed_screen_memory(self, node: ScreenNode) -> None:
+        mem_agent = self.agents.get("memory")
+        if mem_agent is None or not hasattr(mem_agent, "embed"):
+            return
+        texts = [el.label for el in node.elements if el.label][:25]
+        summary = f"{node.name or ''} | " + ", ".join(texts)
+        try:
+            vec = await asyncio.wait_for(mem_agent.embed(summary, timeout=ROLE_CALL_TIMEOUT_S), timeout=ROLE_CALL_TIMEOUT_S)
+        except Exception:
+            return
+        if vec:
+            self._screen_embeddings[node.screen_id] = vec
+
+    async def _verify_weak_elements_async(self, node: ScreenNode) -> None:
+        verifier = self.agents.get("grounding_verifier")
+        if verifier is None or not hasattr(verifier, "verify"):
+            return
+        weak = [
+            el for el in node.interactive_elements
+            if not (el.label or "").strip() or (el.label or "").startswith("canvas_region_")
+        ][:3]
+        if not weak:
+            return
+        ctx = f"{node.name or node.screen_id[:8]} ({len(node.interactive_elements)} elements)"
+        for el in weak:
+            aid = action_id_for(el)
+            key = (node.screen_id, aid)
+            if key in self._verified_groundings:
+                continue
+            try:
+                res = await asyncio.wait_for(
+                    verifier.verify(f"{el.kind} label={el.label!r} id={el.test_id!r} frame={el.frame}", ctx),
+                    timeout=ROLE_CALL_TIMEOUT_S,
+                )
+            except Exception:
+                continue
+            if res is not None:
+                self._verified_groundings[key] = res.verified
+
+    async def _check_visual_delta_async(self, screen_id: str) -> None:
+        perceiver = self.agents.get("dynamic_perceiver")
+        node = self.graph.nodes.get(screen_id)
+        if perceiver is None or node is None or not node.screenshot_b64:
+            return
+        try:
+            after_b64 = await asyncio.wait_for(self.controller.take_screenshot(), timeout=3.0)
+            if not after_b64:
+                return
+            await asyncio.wait_for(
+                perceiver.compare(base64.b64decode(node.screenshot_b64), base64.b64decode(after_b64), timeout=ROLE_CALL_TIMEOUT_S),
+                timeout=ROLE_CALL_TIMEOUT_S,
+            )
+        except Exception:
+            return
+
+    def _maybe_enqueue_defect(
+        self,
+        *,
+        step: int,
+        element: ElementSnapshot,
+        before_screen: str,
+        after_screen: str,
+    ) -> None:
+        if self._defect_detector is None or self.defect_callback is None:
+            return
+        moved = before_screen != after_screen
+        is_input = element.kind == ElementKind.TEXT_FIELD
+        if moved and not is_input:
+            return
+        before_node = self.graph.nodes.get(before_screen)
+        after_node = self.graph.nodes.get(after_screen)
+        self._defect_queue.append({
+            "step": step,
+            "action_type": "input" if is_input else "tap",
+            "element_label": element.label or element.test_id or "",
+            "value": None,
+            "screen_before_name": (before_node.name if before_node else None) or before_screen[:8],
+            "screen_after_name": (after_node.name if after_node else None) or after_screen[:8],
+            "screen_after_id": after_screen,
+            "elements_before": len(before_node.interactive_elements) if before_node else 0,
+            "elements_after": len(after_node.interactive_elements) if after_node else 0,
+        })
+        if len(self._defect_queue) >= 5:
+            batch = self._defect_queue
+            self._defect_queue = []
+            self._spawn_role_task(self._process_defect_batch(batch))
+
+    async def _process_defect_batch(self, batch: list[dict]) -> None:
+        if self._defect_detector is None or self.defect_callback is None:
+            return
+        for entry in batch:
+            try:
+                verdict = await asyncio.wait_for(
+                    self._defect_detector.classify(
+                        action=entry["action_type"],
+                        element_label=entry["element_label"],
+                        value=entry["value"],
+                        screen_name_before=entry["screen_before_name"],
+                        screen_name_after=entry["screen_after_name"],
+                        element_count_before=entry["elements_before"],
+                        element_count_after=entry["elements_after"],
+                    ),
+                    timeout=10.0,
+                )
+            except Exception:
+                continue
+            if not verdict or not verdict.is_defect or verdict.is_infra:
+                continue
+            try:
+                await self.defect_callback({
+                    "run_id": self.run_id,
+                    "step_idx": entry["step"],
+                    "screen_id_hash": entry["screen_after_id"],
+                    "screen_name": entry["screen_after_name"],
+                    "priority": verdict.priority,
+                    "kind": verdict.kind,
+                    "title": verdict.title,
+                    "description": verdict.description,
+                    "screenshot_path": None,
+                    "llm_analysis_json": {
+                        "action": entry["action_type"],
+                        "element": entry["element_label"],
+                        "before": entry["screen_before_name"],
+                        "after": entry["screen_after_name"],
+                    },
+                })
+            except Exception:
+                logger.debug("Defect callback failed", exc_info=True)
 
     async def _enrich_canvas_with_screen_parser(self, node: ScreenNode) -> None:
         parser = self.agents.get("screen_parser")
@@ -1221,8 +1496,10 @@ class ExplorationEngine:
                 "type": "screen_discovered",
                 "step_idx": step,
                 "screen_id_hash": node.screen_id,
-                "screen_name": node.name or node.screen_id[:8],
+                "screen_name": node.name or "Главный экран",
+                "is_new": True,
                 "screenshot_path": None,
+                "screenshot_b64": node.screenshot_b64,
             }
         )
 
@@ -1234,17 +1511,31 @@ class ExplorationEngine:
         target: str,
         action_type: ActionType,
         success: bool,
+        element: ElementSnapshot | None = None,
+        llm_reasoning: str | None = None,
     ) -> None:
-        await self._emit(
-            {
-                "type": "edge_discovered",
-                "step_idx": step,
-                "source_screen_hash": source,
-                "target_screen_hash": target,
-                "action_type": str(action_type),
-                "success": success,
+        before_node = self.graph.nodes.get(source)
+        after_node = self.graph.nodes.get(target)
+        payload: dict = {
+            "type": "edge_discovered",
+            "step_idx": step,
+            "source_screen_hash": source,
+            "target_screen_hash": target,
+            "action_type": str(action_type),
+            "success": success,
+        }
+        if element is not None:
+            payload["action_details"] = {
+                "element": element.label or element.test_id or None,
+                "value": None,
             }
-        )
+        if llm_reasoning:
+            payload["llm_reasoning"] = llm_reasoning
+        if before_node and before_node.screenshot_b64:
+            payload["screenshot_before_b64"] = before_node.screenshot_b64
+        if after_node and after_node.screenshot_b64:
+            payload["screenshot_after_b64"] = after_node.screenshot_b64
+        await self._emit(payload)
 
     async def _emit_stats(self, *, step: int) -> None:
         await self._emit(

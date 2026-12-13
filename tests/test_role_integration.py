@@ -268,3 +268,98 @@ async def test_slow_priors_and_benign_safety_do_not_block_step_loop(monkeypatch,
     assert any(215 <= y <= 265 for _, y in tapped)
     assert elapsed < 0.65
 
+
+async def test_full_ai_mode_uses_per_step_planner_reasoning_and_all_roles(monkeypatch, tmp_path: Path):
+    async def fast_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr("explorer.engine.asyncio.sleep", fast_sleep)
+
+    tapped: list[tuple[int, int]] = []
+    screen_els = [
+        {"type": "Application", "label": "DemoApp", "frame": {"x": 0, "y": 0, "width": 400, "height": 850}},
+        _el("Button", "Tab One", 160),
+        _el("Button", "Tab Two", 220),
+        _el("Button", "", 280),
+    ]
+
+    class _Ctrl:
+        scan_web_content = False
+        scroll_stuck = False
+
+        async def get_ui_elements(self, reuse: bool = False, web: bool = True):
+            return screen_els
+
+        async def take_screenshot(self) -> str:
+            return base64.b64encode(b"pngbytes").decode()
+
+        async def tap_at(self, x: int, y: int):
+            from explorer.controller import TapResult
+            tapped.append((x, y))
+            return TapResult()
+
+    planner_calls = 0
+    memory_calls = 0
+    perceiver_calls = 0
+    verifier_calls = 0
+
+    class _Planner:
+        async def choose_unexplored(self, screen_name, screen_context, candidates_lines, recent_history):
+            nonlocal planner_calls
+            planner_calls += 1
+            # Prefer second candidate ("Tab Two") first
+            return (1 if len(candidates_lines) > 1 else 0), "Переходим во вторую вкладку для проверки раздела."
+
+    class _Memory:
+        async def embed(self, text: str, *, timeout: float = 5.0):
+            nonlocal memory_calls
+            memory_calls += 1
+            return [0.1, 0.2, 0.3]
+
+    class _Perceiver:
+        async def compare(self, before_png: bytes, after_png: bytes, *, timeout: float = 5.0):
+            nonlocal perceiver_calls
+            perceiver_calls += 1
+            return type("Sim", (), {"similarity": 0.99, "changed": False})()
+
+    class _Verifier:
+        async def verify(self, action_description: str, screen_context: str = ""):
+            nonlocal verifier_calls
+            verifier_calls += 1
+            return type("Ver", (), {"verified": True, "confidence": 0.9, "reason": "ok"})()
+
+    class _VisionPriorStub:
+        vision_enabled = True
+
+        async def __call__(self, node):
+            return {}
+
+    events: list[dict] = []
+    eng = ExplorationEngine(
+        controller=_Ctrl(),
+        app_bundle_id="org.demo",
+        output_dir=str(tmp_path),
+        mode=ExplorationMode.AI,
+        max_steps=3,
+        prior_provider=_VisionPriorStub(),
+        event_callback=events.append,
+        agents={
+            "planner": _Planner(),
+            "memory": _Memory(),
+            "dynamic_perceiver": _Perceiver(),
+            "grounding_verifier": _Verifier(),
+        },
+    )
+    await eng.run()
+    assert planner_calls >= 1
+    assert memory_calls == 1
+    assert perceiver_calls >= 1
+    assert verifier_calls >= 1
+    # First tap picked "Tab Two" (y=220..264) as chosen by PlannerAgent:
+    assert 215 <= tapped[0][1] <= 265
+    edge_events = [e for e in events if e.get("type") == "edge_discovered"]
+    assert edge_events and edge_events[0].get("llm_reasoning")
+    screen_events = [e for e in events if e.get("type") == "screen_discovered"]
+    assert screen_events and screen_events[0].get("screenshot_b64")
+
+

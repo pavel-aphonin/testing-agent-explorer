@@ -69,6 +69,54 @@ class PlannerAgent(RoleAgent):
             return None
         return _safe_json_parse(result)
 
+    async def choose_unexplored(
+        self,
+        screen_name: str,
+        screen_context: str,
+        candidates_lines: list[str],
+        recent_history: list[str],
+    ) -> tuple[int, str] | None:
+        """Fast per-step Full-AI selector over unexplored elements on the current screen.
+
+        Returns ``(candidate_index, russian_reasoning)`` or ``None`` on error.
+        """
+        ctx_suffix = f" ({screen_context})" if screen_context else ""
+        hist_block = "\n".join(recent_history[-6:]) if recent_history else "(начало обхода)"
+        elems_block = "\n".join(candidates_lines[:30])
+        sys_prompt = (
+            "Ты — ИИ-планировщик обхода мобильного приложения. "
+            "Выбери индекс (index) наиболее перспективного НЕИССЛЕДОВАННОГО элемента "
+            "для следующего шага (сначала ключевые вкладки, формы, кнопки разделов и действий) "
+            "и дай краткое обоснование в 1 предложении на русском языке. "
+            'Отвечай строго JSON: {"index": 0, "reason": "..."}'
+        )
+        user_msg = (
+            f"Экран: «{screen_name}»{ctx_suffix}\n"
+            f"Доступные неисследованные элементы:\n{elems_block}\n"
+            f"Последние шаги:\n{hist_block}"
+        )
+        result = await self.call(
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_msg},
+            ],
+            temperature=0.2,
+            max_tokens=96,
+            response_format={"type": "json_object"},
+        )
+        if result is None:
+            return None
+        parsed = _safe_json_parse(result)
+        if not parsed:
+            return None
+        raw_idx = parsed.get("index", parsed.get("element_index"))
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError):
+            return None
+        reason = str(parsed.get("reason") or parsed.get("reasoning") or "").strip()
+        return idx, reason
+
 
 def _safe_json_parse(result: RoleAgentResult) -> dict | None:
     """Strip code fences and parse JSON. None on failure."""

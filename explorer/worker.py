@@ -557,29 +557,17 @@ class RealExecutor:
                         journal_path=self._output_root / f"shared_{config['shared_group_id']}.jsonl",
                     )
 
-            if mode is ExplorationMode.AI:
-                # AI: LLM picks every action. Routes through
-                # LLMExplorationLoop, which sees the full element list
-                # + screenshot + history on every step.
+            if mode is ExplorationMode.AI and os.environ.get("TA_LEGACY_LLM_LOOP") == "1":
                 from explorer.llm_loop import LLMExplorationLoop
 
-                # URL of the RAG LLM — used as the "smart" classifier
-                # for defect detection. Falls back to the agent LLM
-                # if not set.
                 rag_llm_url = os.environ.get(
                     "TA_RAG_LLM_BASE_URL",
                     os.environ.get("TA_LLM_BASE_URL", "http://localhost:8083"),
                 )
-
-                # Defect poster injected by execute_one_run from the
-                # BackendClient. Falls back to a no-op if missing —
-                # keeps tests green when the executor is invoked
-                # standalone.
                 _post_defect = (
                     config.get("_post_defect")
                     or (lambda _payload: asyncio.sleep(0))
                 )
-
                 loop = LLMExplorationLoop(
                     controller=client,
                     app_bundle_id=bundle_id,
@@ -597,15 +585,34 @@ class RealExecutor:
                     vision_enabled=mode_config.vision_enabled,
                 )
 
-            elif mode is ExplorationMode.HYBRID:
-                # HYBRID: LLM evaluates each NEW screen once to assign
-                # priors over its elements; PUCT picks actions from
-                # those priors on subsequent visits. The prior_provider
-                # is built above (see the `if mode_config.use_llm_priors`
-                # block). ExplorationEngine consumes it via the
-                # ``prior_provider=`` constructor parameter and only
-                # invokes it when entering an unseen screen.
+            elif mode in (ExplorationMode.AI, ExplorationMode.HYBRID):
+                # Full AI (priority mode) & HYBRID both run on the hardened
+                # ExplorationEngine (Go-Explore + AXe 2 + all 13 dedicated
+                # role agents). In Full AI (mode_config.llm_per_step=True),
+                # PlannerAgent makes per-step decisions with speculative
+                # prefetch, russian llm_reasoning, screen thumbnails, and
+                # background DefectDetector.
                 from explorer.engine import ExplorationEngine
+
+                defect_det = None
+                _post_defect = config.get("_post_defect")
+                if mode is ExplorationMode.AI and _post_defect is not None:
+                    try:
+                        from explorer.defect_detector import DefectDetector
+                        from explorer.role_resolver import ModuleRole
+
+                        det_url = os.environ.get("TA_RAG_LLM_BASE_URL")
+                        det_model = "granite-4.1-3b"
+                        resolver = config.get("_role_resolver")
+                        if resolver is not None:
+                            ep = await resolver.resolve(ModuleRole.AMBIGUITY_RESOLVER, required=False)
+                            if ep is not None and ep.endpoint_url:
+                                det_url = ep.endpoint_url
+                                det_model = ep.model_name
+                        if det_url:
+                            defect_det = DefectDetector(llm_base_url=det_url, model=det_model, timeout=15.0)
+                    except Exception:
+                        logger.debug("DefectDetector init skipped", exc_info=True)
 
                 loop = ExplorationEngine(
                     controller=client,
@@ -622,6 +629,10 @@ class RealExecutor:
                     worker_id=f"worker-{run_id[:8]}",
                     shared_max_steps=config.get("shared_max_steps"),
                     agents=config.get("_agents"),
+                    run_id=run_id,
+                    defect_detector=defect_det,
+                    defect_callback=_post_defect,
+                    pbt_enabled=bool(config.get("pbt_enabled", False)),
                 )
 
             else:
