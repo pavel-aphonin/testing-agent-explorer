@@ -959,7 +959,8 @@ class AXeExplorerClient:
             # With a hardware/HID keyboard connected, iOS hides the on-screen
             # software keyboard so wait_for_keyboard(5000) used to burn 5 s
             # and ~20 describe-ui polls per field before typing anyway.
-            await self.wait_for_keyboard(100 if attempt == 1 else 1200)
+            if attempt > 1:
+                await self.wait_for_keyboard(1200)
             await asyncio.sleep(_FOCUS_SETTLE_S if attempt == 1 else 0.28)
             # Clearing costs two HID commands, 1.5 s (testbed: half of a
             # 3.4 s field). Most fields are empty when first filled, so the

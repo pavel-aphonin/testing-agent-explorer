@@ -121,8 +121,8 @@ SPARSE_SCREEN_RECHECK_DELAY_S = 0.75
 OUTCOME_POLL_S = 0.16
 STABLE_POLL_S = 0.16
 OUTCOME_MAX_S = 2.2
-OUTCOME_IDLE_S = 0.56
-OUTCOME_FAST_IDLE_MAX_S = 0.30
+OUTCOME_IDLE_S = 0.16
+OUTCOME_FAST_IDLE_MAX_S = 0.16
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.50
 ROLE_CALL_TIMEOUT_S = 3.5
@@ -2375,9 +2375,18 @@ class ExplorationEngine:
                 outer, self._dismissing_popup = self._dismissing_popup, True
                 try:
                     new_node = await self._capture_screen(reuse=True)
+                    if (
+                        new_node.screen_id not in self.graph.nodes
+                        and len(new_node.interactive_elements) <= 1
+                    ):
+                        await asyncio.sleep(0.45)
+                        new_node = await self._capture_screen()
                 finally:
                     self._dismissing_popup = outer
-                if not self._app_label or (new_node.app_label or "").strip() == self._app_label:
+                if (
+                    (not self._app_label or (new_node.app_label or "").strip() == self._app_label)
+                    and (new_node.screen_id in self.graph.nodes or len(new_node.interactive_elements) > 1)
+                ):
                     self.current_screen_id = new_node.screen_id
                     self.graph.add_node(new_node)
             except Exception as exc:
