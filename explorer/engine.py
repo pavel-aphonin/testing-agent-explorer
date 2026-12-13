@@ -363,6 +363,7 @@ class ExplorationEngine:
         self._screen_contexts: dict[str, str] = {}
         self._screen_embeddings: dict[str, list[float]] = {}
         self._verified_groundings: dict[tuple[str, str], bool] = {}
+        self._perceiver_checked_screens: set[str] = set()
         self._recent_history: list[str] = []
         self._bg_role_tasks: set[asyncio.Task] = set()
         self._last_ai_reasoning: str | None = None
@@ -1193,10 +1194,13 @@ class ExplorationEngine:
                 self._verified_groundings[key] = res.verified
 
     async def _check_visual_delta_async(self, screen_id: str) -> None:
+        if screen_id in self._perceiver_checked_screens:
+            return
         perceiver = self.agents.get("dynamic_perceiver")
         node = self.graph.nodes.get(screen_id)
         if perceiver is None or node is None or not node.screenshot_b64:
             return
+        self._perceiver_checked_screens.add(screen_id)
         try:
             after_b64 = await asyncio.wait_for(self.controller.take_screenshot(), timeout=3.0)
             if not after_b64:
