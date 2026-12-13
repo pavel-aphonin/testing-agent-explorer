@@ -59,9 +59,14 @@ INFRA RULES (set is_infra=true, is_defect=false):
   - App failed to launch
   - Agent's previous action was wrong and the current screen is just
     "recover from that mistake", not a real bug
+  - Submitting or dismissing an edit sheet / modal / form naturally reduces
+    the number of visible fields on the underlying screen (e.g. edit form
+    closes back to profile view, or toggle flips in place) — this is NORMAL UI
+    behaviour, NOT a defect (set is_defect=false).
 
-BE CONSERVATIVE. If unsure, set is_defect=false. Missing a defect is OK;
-posting noise is not.
+BE CONSERVATIVE. Flag is_defect=true ONLY when there is clear evidence of a
+crash, explicit error message, broken validation accepting obviously malformed
+input, or completely dead primary submit button. If unsure, set is_defect=false.
 
 Respond with ONLY the JSON object, no commentary."""
 

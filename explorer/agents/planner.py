@@ -117,6 +117,65 @@ class PlannerAgent(RoleAgent):
         reason = str(parsed.get("reason") or parsed.get("reasoning") or "").strip()
         return idx, reason
 
+    async def plan_screen(
+        self,
+        screen_name: str,
+        screen_context: str,
+        candidates_lines: list[str],
+        recent_history: list[str],
+    ) -> list[tuple[int, str]] | None:
+        """Batch-rank unexplored elements on a screen with Russian reasons in ONE call.
+
+        Eliminates synchronous per-step network wait on multi-action screens while
+        giving every step an authentic PlannerAgent ranking and Russian rationale.
+        """
+        ctx_suffix = f" ({screen_context})" if screen_context else ""
+        hist_block = "\n".join(recent_history[-4:]) if recent_history else "(начало обхода)"
+        elems_block = "\n".join(candidates_lines[:24])
+        sys_prompt = (
+            "Ты — ИИ-планировщик обхода мобильного приложения. "
+            "Упорядочи индексы доступных НЕИССЛЕДОВАННЫХ элементов от наиболее приоритетных "
+            "(ключевые вкладки, формы входа, разделы, карточки) к второстепенным "
+            "и дай краткое обоснование в 1 предложении на русском языке для каждого. "
+            'Отвечай строго JSON: {"plan": [{"index": 0, "reason": "..."}]}'
+        )
+        user_msg = (
+            f"Экран: «{screen_name}»{ctx_suffix}\n"
+            f"Доступные элементы:\n{elems_block}\n"
+            f"Контекст последних шагов:\n{hist_block}"
+        )
+        result = await self.call(
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_msg},
+            ],
+            temperature=0.2,
+            max_tokens=384,
+            response_format={"type": "json_object"},
+        )
+        if result is None:
+            return None
+        parsed = _safe_json_parse(result)
+        if not parsed:
+            return None
+        items = parsed.get("plan")
+        if not isinstance(items, list):
+            return None
+        out: list[tuple[int, str]] = []
+        seen: set[int] = set()
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            try:
+                idx = int(it.get("index"))
+            except (TypeError, ValueError):
+                continue
+            if idx in seen:
+                continue
+            seen.add(idx)
+            out.append((idx, str(it.get("reason") or "").strip()))
+        return out or None
+
 
 def _safe_json_parse(result: RoleAgentResult) -> dict | None:
     """Strip code fences and parse JSON. None on failure."""

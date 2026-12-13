@@ -433,6 +433,7 @@ class RealExecutor:
 
         timing.install()
         mirror_proc = None
+        headless_mirror = None
         result = None
         try:
             if connect_fn is not None:
@@ -527,6 +528,16 @@ class RealExecutor:
                             mirror_proc = None
                     except Exception:
                         logger.exception("SimMirror failed to start")
+                if mirror_proc is None and device_id and device_id != "BOOTED":
+                    try:
+                        from explorer.sim_mirror_fallback import HeadlessSimMirror
+
+                        mirror_bind = os.environ.get("TA_SIM_MIRROR_BIND", "0.0.0.0")
+                        hm = HeadlessSimMirror(udid=device_id, host=mirror_bind, port=int(mirror_port))
+                        if await hm.start():
+                            headless_mirror = hm
+                    except Exception:
+                        logger.warning("HeadlessSimMirror fallback could not start", exc_info=True)
 
             # ── Exploration runtime ──
             # Three modes, three execution paths. Each one is the
@@ -902,6 +913,11 @@ class RealExecutor:
                 except Exception:
                     logger.exception("controller disconnect failed")
             # SimMirror teardown
+            if headless_mirror is not None:
+                try:
+                    await headless_mirror.stop()
+                except Exception:
+                    pass
             if mirror_proc is not None and mirror_proc.returncode is None:
                 try:
                     mirror_proc.send_signal(signal.SIGINT)

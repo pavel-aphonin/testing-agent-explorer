@@ -123,8 +123,8 @@ STABLE_POLL_S = 0.16
 OUTCOME_MAX_S = 2.2
 # A tap that changed nothing and shows no spinner is a self-loop after this
 # long; a late effect is caught before the next tap (_late_effect_seen).
-OUTCOME_IDLE_S = 0.95
-OUTCOME_FAST_IDLE_MAX_S = 0.85
+OUTCOME_IDLE_S = 0.72
+OUTCOME_FAST_IDLE_MAX_S = 0.60
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.65
 ROLE_CALL_TIMEOUT_S = 3.5
@@ -367,7 +367,11 @@ class ExplorationEngine:
         self._recent_history: list[str] = []
         self._bg_role_tasks: set[asyncio.Task] = set()
         self._last_ai_reasoning: str | None = None
+        self._last_input_value: str | None = None
         self._ai_step_prefetch: tuple[str, tuple[str, ...], asyncio.Task] | None = None
+        self._ai_screen_plans: dict[str, list[tuple[str, str]]] = {}
+        self._ai_plan_tasks: dict[str, asyncio.Task] = {}
+        self._popup_checked_at: float = 0.0
         self._defect_queue: list[dict] = []
         # Skip actions that open system UI living outside the app's AX tree
         # (see opens_system_ui).
@@ -652,11 +656,23 @@ class ExplorationEngine:
                         on_transition=self._record_replay_edge,
                     )
                     if result:
+                        prev_before_nav = self.current_screen_id
                         self.current_screen_id = result
                         # Re-register and refresh archive after the jump.
                         if result in self.graph.nodes:
                             await self._on_screen_landed(
                                 self.graph.nodes[result], is_new=False, step=step
+                            )
+                        if prev_before_nav and result != prev_before_nav:
+                            tgt_name = self.graph.nodes[result].name if result in self.graph.nodes else result[:8]
+                            await self._emit_edge(
+                                step=step,
+                                source=prev_before_nav,
+                                target=result,
+                                action_type=ActionType.BACK,
+                                success=True,
+                                custom_label=tgt_name,
+                                llm_reasoning=f"Навигация по графу к экрану «{tgt_name}», где остались неисследованные элементы.",
                             )
                     else:
                         logger.warning(
@@ -684,6 +700,7 @@ class ExplorationEngine:
                 # PlannerAgent picks the next unexplored action + reasoning;
                 # in Hybrid/MC mode, PUCT picks from cached/structural priors.
                 self._last_ai_reasoning = None
+                self._last_input_value = None
                 candidates = list(unexplored)
                 action_id = None
                 while candidates:
@@ -813,8 +830,13 @@ class ExplorationEngine:
                     source=before_screen,
                     target=after_screen,
                     action_type=ActionType.TAP if element.kind != ElementKind.TEXT_FIELD else ActionType.INPUT,
-                    success=after_screen != before_screen or reward > 0,
+                    success=(
+                        after_screen != before_screen
+                        or reward > 0
+                        or element.kind == ElementKind.SWITCH
+                    ),
                     element=element,
+                    input_value=self._last_input_value,
                     llm_reasoning=self._last_ai_reasoning,
                 )
 
@@ -906,8 +928,58 @@ class ExplorationEngine:
             logger.debug("AI step planner skipped: %s", exc)
             return None
 
+    async def _build_ai_screen_plan(self, node: ScreenNode) -> None:
+        planner = self.agents.get("planner")
+        if planner is None or not hasattr(planner, "plan_screen"):
+            return
+        unexplored = self.graph.get_unexplored_actions(node.screen_id) or list(node.interactive_elements)
+        non_back = [el for el in unexplored if not is_back_button(el)]
+        pool = non_back or unexplored
+        if len(pool) <= 1:
+            return
+        lines: list[str] = []
+        for idx, el in enumerate(pool):
+            kind = el.kind.value if hasattr(el.kind, "value") else str(el.kind)
+            lbl = el.label or el.test_id or el.element_type or "(без подписи)"
+            tid = f" [id={el.test_id}]" if el.test_id and el.test_id != el.label else ""
+            lines.append(f"{idx}. [{kind}] {lbl!r}{tid}")
+        ctx = self._screen_contexts.get(node.screen_id, "")
+        try:
+            ranked = await asyncio.wait_for(
+                planner.plan_screen(
+                    screen_name=node.name or node.screen_id[:8],
+                    screen_context=ctx,
+                    candidates_lines=lines,
+                    recent_history=list(self._recent_history),
+                ),
+                timeout=3.5,
+            )
+        except Exception as exc:
+            logger.debug("AI screen plan skipped: %s", exc)
+            return
+        if not ranked:
+            return
+        plan_entries: list[tuple[str, str]] = []
+        for idx, reason in ranked:
+            if 0 <= idx < len(pool):
+                el = pool[idx]
+                plan_entries.append((action_id_for(el), reason))
+        if plan_entries:
+            self._ai_screen_plans[node.screen_id] = plan_entries
+
     def _prefetch_next_ai_step(self, state_id: str | None) -> None:
         if not state_id or state_id not in self.graph.nodes:
+            return
+        if state_id in self._ai_screen_plans:
+            return
+        existing = self._ai_plan_tasks.get(state_id)
+        if existing is not None and not existing.done():
+            return
+        node = self.graph.nodes[state_id]
+        planner = self.agents.get("planner")
+        if planner is not None and hasattr(planner, "plan_screen"):
+            task = self._spawn_role_task(self._build_ai_screen_plan(node))
+            self._ai_plan_tasks[state_id] = task
             return
         unexplored = self.graph.get_unexplored_actions(state_id)
         if not unexplored:
@@ -919,7 +991,6 @@ class ExplorationEngine:
         sig = tuple(action_id_for(el) for el in pool)
         if self._ai_step_prefetch is not None and self._ai_step_prefetch[:2] == (state_id, sig):
             return
-        node = self.graph.nodes[state_id]
         task = self._spawn_role_task(self._ask_ai_planner_step(node, pool))
         self._ai_step_prefetch = (state_id, sig, task)
 
@@ -941,16 +1012,51 @@ class ExplorationEngine:
             self._last_ai_reasoning = f"Проверяем оставшийся неисследованный элемент «{target_lbl}» на экране «{screen_title}»."
             return action_id_for(el)
 
+        pool_by_id = {action_id_for(el): el for el in pool}
+        plan_task = self._ai_plan_tasks.get(state_id)
+        if state_id not in self._ai_screen_plans and plan_task is not None and not plan_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(plan_task), timeout=0.55)
+            except Exception:
+                pass
+        cached_plan = self._ai_screen_plans.get(state_id)
+        if cached_plan:
+            for aid, reason in cached_plan:
+                if aid in pool_by_id:
+                    picked = pool_by_id[aid]
+                    self._last_ai_reasoning = reason or (
+                        f"Выбран элемент «{picked.label or picked.test_id or picked.element_type}» на экране «{screen_title}»."
+                    )
+                    return aid
+
+        planner = self.agents.get("planner")
+        if planner is not None and hasattr(planner, "plan_screen") and plan_task is None and node is not None:
+            t = self._spawn_role_task(self._build_ai_screen_plan(node))
+            self._ai_plan_tasks[state_id] = t
+            try:
+                await asyncio.wait_for(asyncio.shield(t), timeout=0.65)
+            except Exception:
+                pass
+            cached_plan = self._ai_screen_plans.get(state_id)
+            if cached_plan:
+                for aid, reason in cached_plan:
+                    if aid in pool_by_id:
+                        picked = pool_by_id[aid]
+                        self._last_ai_reasoning = reason or (
+                            f"Выбран элемент «{picked.label or picked.test_id or picked.element_type}» на экране «{screen_title}»."
+                        )
+                        return aid
+
         sig = tuple(action_id_for(el) for el in pool)
         choice: tuple[int, str] | None = None
         pref = self._ai_step_prefetch
         self._ai_step_prefetch = None
         if pref is not None and pref[0] == state_id and pref[1] == sig:
             try:
-                choice = await asyncio.wait_for(asyncio.shield(pref[2]), timeout=1.6)
+                choice = await asyncio.wait_for(asyncio.shield(pref[2]), timeout=1.2)
             except Exception:
                 choice = None
-        elif node is not None:
+        elif node is not None and (planner is None or not hasattr(planner, "plan_screen")):
             choice = await self._ask_ai_planner_step(node, pool)
 
         if choice is not None:
@@ -1086,7 +1192,7 @@ class ExplorationEngine:
             if "grounding_verifier" in self.agents and node.interactive_elements:
                 self._spawn_role_task(self._verify_weak_elements_async(node))
                 spawned = True
-            if step == 0 and self.mode_config.llm_per_step and "planner" in self.agents:
+            if self.mode_config.llm_per_step and "planner" in self.agents:
                 self._prefetch_next_ai_step(node.screen_id)
                 spawned = True
             if spawned:
@@ -1275,8 +1381,9 @@ class ExplorationEngine:
                     "kind": verdict.kind,
                     "title": verdict.title,
                     "description": verdict.description,
-                    "screenshot_path": None,
+                    "screenshot_path": f"screenshots/{self.run_id}/{entry['screen_after_id']}.png" if self.run_id else None,
                     "llm_analysis_json": {
+                        "reasoning": verdict.description,
                         "action": entry["action_type"],
                         "element": entry["element_label"],
                         "before": entry["screen_before_name"],
@@ -1495,6 +1602,18 @@ class ExplorationEngine:
         await self._emit({"type": "status_change", "new_status": new_status})
 
     async def _emit_screen(self, node: ScreenNode, *, step: int) -> None:
+        elements_payload = [
+            {
+                "type": el.element_type,
+                "kind": str(el.kind),
+                "label": el.label,
+                "value": el.value,
+                "test_id": el.test_id,
+                "enabled": el.enabled,
+                "frame": el.frame,
+            }
+            for el in node.elements
+        ]
         await self._emit(
             {
                 "type": "screen_discovered",
@@ -1504,6 +1623,7 @@ class ExplorationEngine:
                 "is_new": True,
                 "screenshot_path": None,
                 "screenshot_b64": node.screenshot_b64,
+                "elements_json": elements_payload,
             }
         )
 
@@ -1516,6 +1636,8 @@ class ExplorationEngine:
         action_type: ActionType,
         success: bool,
         element: ElementSnapshot | None = None,
+        input_value: str | None = None,
+        custom_label: str | None = None,
         llm_reasoning: str | None = None,
     ) -> None:
         before_node = self.graph.nodes.get(source)
@@ -1531,7 +1653,12 @@ class ExplorationEngine:
         if element is not None:
             payload["action_details"] = {
                 "element": element.label or element.test_id or None,
-                "value": None,
+                "value": input_value,
+            }
+        elif custom_label:
+            payload["action_details"] = {
+                "element": custom_label,
+                "value": input_value,
             }
         if llm_reasoning:
             payload["llm_reasoning"] = llm_reasoning
@@ -1608,7 +1735,8 @@ class ExplorationEngine:
         # The screen as it is just before the tap, to tell its outcome by:
         # read afresh after an idle tap, so an effect that came after its
         # outcome window is seen here and not blamed on this tap.
-        pre = await self._peek(fresh=self._last_outcome is not None)
+        need_fresh = self._last_outcome is not None and (_clock() - self._popup_checked_at > 0.15)
+        pre = await self._peek(fresh=need_fresh)
         before_fp = native_fingerprint(pre)
         if await self._late_effect_seen(before_fp, before_screen):
             self._late_effect_handled = True
@@ -1699,13 +1827,12 @@ class ExplorationEngine:
 
         if new_node.screen_id == before_screen:
             self._recent_idle = [r for r in self._recent_idle if r[0] == before_screen]
-            self._recent_idle.append((before_screen, aid, _clock(), edge))
-            self._last_outcome = (before_screen, self._last_poll_fp, action, _clock())
-            # A switch flipping in place is its normal behaviour, not a
-            # sign of being stuck. Counting it (testbed run 5) tripped
-            # MAX_STUCK_COUNT on Settings and wrote off «Выйти» and
-            # «Удалить аккаунт» untried.
+            # Switches flip in place by design and never launch external apps;
+            # excluding them prevents _unmark_swallowed_idle_taps from blaming a
+            # toggle instead of an app-switching button tapped right after it.
             if element.kind != ElementKind.SWITCH:
+                self._recent_idle.append((before_screen, aid, _clock(), edge))
+                self._last_outcome = (before_screen, self._last_poll_fp, action, _clock())
                 self._stuck_count += 1
             print(f"    -> Same screen (self-loop)")
         else:
@@ -1907,12 +2034,14 @@ class ExplorationEngine:
         # / search) stay verbatim — diagnosability matters for them.
         from explorer.form_filler import redact_value
         valid_value = self.form_filler.get_valid_value_for(trigger_field)
+        redacted_val = redact_value(trigger_field, valid_value)
+        self._last_input_value = redacted_val
         action = ActionDetail(
             action_type=ActionType.INPUT,
             target_label=trigger_field.label,
             target_test_id=trigger_field.test_id,
             target_frame=trigger_field.frame,
-            input_text=redact_value(trigger_field, valid_value),
+            input_text=redacted_val,
             input_category="valid",
         )
         self.graph.add_edge(GraphEdge(
@@ -1954,12 +2083,14 @@ class ExplorationEngine:
         # Redact stored input_text for sensitive fields — same policy
         # as _fill_form_happy_path above.
         from explorer.form_filler import redact_value
+        redacted_single = redact_value(element, value)
+        self._last_input_value = redacted_single
         action = ActionDetail(
             action_type=ActionType.INPUT,
             target_label=element.label,
             target_test_id=element.test_id,
             target_frame=element.frame,
-            input_text=redact_value(element, value),
+            input_text=redacted_single,
             input_category=category,
         )
         self.graph.add_edge(GraphEdge(
@@ -2148,9 +2279,12 @@ class ExplorationEngine:
         """If a system alert (Save Password, Allow Notifications, etc.) is
         on screen, tap the dismiss button and re-capture."""
         try:
+            did_fresh = bool(self._recent_idle)
             elements = await asyncio.wait_for(
-                self._peek(fresh=bool(self._recent_idle)), timeout=5
+                self._peek(fresh=did_fresh), timeout=5
             )
+            if did_fresh:
+                self._popup_checked_at = _clock()
         except Exception:
             return
 
@@ -2720,7 +2854,7 @@ class ExplorationEngine:
                         if expected.screen_id not in self._keypad_screens:
                             self._screens_seen_in_trip.add(expected.screen_id)
                         return (expected.screen_id, [])
-            node = await self._capture_screen(reuse=bool(transit_for))
+            node = await self._capture_screen(reuse=True)
             if node.screen_id != EMPTY_SCREEN_ID:
                 self.graph.add_node(node)
                 self.current_screen_id = node.screen_id

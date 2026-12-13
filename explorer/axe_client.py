@@ -586,7 +586,11 @@ async def start_serve(udid: str) -> AxeServe | None:
         # One start is one HID connection for the whole process.
         await _note_hid_connection(["serve", "--udid", udid], restart_serve=False)
 
-    server = AxeServe(AXE, udid, env=_axe_env(), on_spawn=counted)
+    serve_env = _axe_env()
+    # A persistent ``axe serve`` keeps one open HID session across commands, so
+    # subsequent key/type actions do not need the 600ms cold-subprocess delay.
+    serve_env["AXE_HID_STABILIZATION_MS"] = os.environ.get("TA_AXE_SERVE_HID_MS", "80")
+    server = AxeServe(AXE, udid, env=serve_env, on_spawn=counted)
     _servers[udid] = server
     return server
 
@@ -1078,20 +1082,14 @@ class AXeExplorerClient:
             if env_dim.isdigit() and int(env_dim) > 0:
                 max_dim = int(env_dim)
         with tempfile.NamedTemporaryFile(
-            prefix="axe_shot_", suffix=".png", delete=False
+            prefix="axe_shot_", suffix=".jpg", delete=False
         ) as tf:
             path = tf.name
         try:
             code, _, stderr = await _run([
-                "xcrun", "simctl", "io", self._udid, "screenshot", path
+                "xcrun", "simctl", "io", self._udid, "screenshot", "--type=jpeg", path
             ])
             if code != 0:
-                # PER-107: distinguish dead simulator from a transient
-                # simctl glitch (it's flaky under load). Worker outer
-                # loop catches SimulatorDownError and fails the run
-                # fast; empty-string return keeps the legacy soft path
-                # for everything else (screenshot loss is non-fatal —
-                # next step retries on its own).
                 if _is_simulator_down(stderr):
                     raise SimulatorDownError(
                         f"simulator {self._udid} is no longer booted "
@@ -1102,19 +1100,19 @@ class AXeExplorerClient:
             from io import BytesIO
             from PIL import Image
             img = Image.open(path)
-            if img.mode == "RGBA":
+            if img.mode != "RGB":
                 img = img.convert("RGB")
             if max_dim is None:
-                img = img.resize((self._width, self._height), Image.LANCZOS)
+                img = img.resize((self._width, self._height), Image.BILINEAR)
             else:
                 longest = max(img.width, img.height)
                 if longest > max_dim:
                     scale = max_dim / float(longest)
                     new_w = int(round(img.width * scale))
                     new_h = int(round(img.height * scale))
-                    img = img.resize((new_w, new_h), Image.LANCZOS)
+                    img = img.resize((new_w, new_h), Image.BILINEAR)
             buf = BytesIO()
-            img.save(buf, format="PNG")
+            img.save(buf, format="PNG", compress_level=1)
             return base64.b64encode(buf.getvalue()).decode("utf-8")
         finally:
             try:
