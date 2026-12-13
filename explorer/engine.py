@@ -63,6 +63,7 @@ from explorer.models import (
     ElementSnapshot,
     GraphEdge,
     EQUIVALENT_NOTE,
+    LOST_NOTE,
     ScreenNode,
     UNREACHABLE_NOTE,
     WRITTEN_OFF_NOTE,
@@ -117,13 +118,13 @@ SPARSE_SCREEN_RECHECK_DELAY_S = 1.5
 # within half a second, while external app switches («Открыть настройки iOS»)
 # land around ~1.8–2.0 s. Explicit in-app controls (tabs, switches, back)
 # use OUTCOME_FAST_IDLE_MAX_S when nothing moves so self-loops finish < 1 s.
-OUTCOME_POLL_S = 0.16
-STABLE_POLL_S = 0.16
+OUTCOME_POLL_S = 0.12
+STABLE_POLL_S = 0.12
 OUTCOME_MAX_S = 2.2
 # A tap that changed nothing and shows no spinner is a self-loop after this
 # long; a late effect is caught before the next tap (_late_effect_seen).
-OUTCOME_IDLE_S = 1.0
-OUTCOME_FAST_IDLE_MAX_S = 0.9
+OUTCOME_IDLE_S = 0.85
+OUTCOME_FAST_IDLE_MAX_S = 0.72
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.65
 ROLE_CALL_TIMEOUT_S = 3.5
@@ -409,7 +410,9 @@ class ExplorationEngine:
         # Late app switches (see _explore_tap): returns from another app so
         # far, the last tap that changed nothing, retries granted.
         self._left_app_count = 0
-        self._last_idle_tap: tuple[str, str, float] | None = None
+        # (screen, action id, time, edge) of recent taps here that changed
+        # nothing; see _lost_to_late_switch.
+        self._recent_idle: list[tuple[str, str, float, GraphEdge]] = []
         self._app_switch_retries: dict[tuple[str, str], int] = {}
         # (screen, final fingerprint, action, time) of the last tap that
         # changed nothing; see _late_effect_seen.
@@ -449,8 +452,8 @@ class ExplorationEngine:
         await self._emit_status("running")
 
         # App is already launched by Appium session. Just wait for UI to settle.
-        print(">>> Waiting for app to settle (2s)...")
-        await asyncio.sleep(2.0)
+        print(">>> Waiting for app to settle...")
+        await self._await_stable(max_s=1.5)
 
         await self._clear_system_ui_at_start()
 
@@ -1192,9 +1195,9 @@ class ExplorationEngine:
             y = int(frame.get("y", 0) + frame.get("height", 0) / 2)
 
         # The screen as it is just before the tap, to tell its outcome by:
-        # read afresh, so an effect of the previous tap that came after its
+        # read afresh after an idle tap, so an effect that came after its
         # outcome window is seen here and not blamed on this tap.
-        pre = await self._peek(fresh=True)
+        pre = await self._peek(fresh=self._last_outcome is not None)
         before_fp = native_fingerprint(pre)
         if await self._late_effect_seen(before_fp, before_screen):
             self._late_effect_handled = True
@@ -1260,23 +1263,7 @@ class ExplorationEngine:
         left_before = self._left_app_count
         new_node = await self._await_outcome(before_screen, before_fp, idle_max_s=idle_cap)
         aid = action_id_for(element)
-        late = self._last_idle_tap
-        if (
-            self._left_app_count > left_before
-            and late is not None and late[0] == before_screen and late[1] != aid
-            and _clock() - late[2] < LATE_APP_SWITCH_S
-            and self._app_switch_retries.get((before_screen, aid), 0) < 1
-        ):
-            # The previous action on this screen opened another app late
-            # (run-traps-10: «Открыть настройки iOS» switched ~2 s after its tap,
-            # past the outcome window); this tap landed in the switch, not in
-            # the app. Not recorded: it stays untried and is tapped again.
-            self._app_switch_retries[(before_screen, aid)] = self._app_switch_retries.get((before_screen, aid), 0) + 1
-            self._last_idle_tap = None
-            print(
-                f"    -> Another app opened late after {late[1]!r}; {element.label!r} did not reach the app, will retry",
-                flush=True,
-            )
+        if self._left_app_count > left_before and self._lost_to_late_switch(before_screen, aid, element):
             self.current_screen_id = new_node.screen_id
             return
         if self.coordinator is not None:
@@ -1300,7 +1287,8 @@ class ExplorationEngine:
             await self.coordinator.publish_edge(edge, self.worker_id)
 
         if new_node.screen_id == before_screen:
-            self._last_idle_tap = (before_screen, aid, _clock())
+            self._recent_idle = [r for r in self._recent_idle if r[0] == before_screen]
+            self._recent_idle.append((before_screen, aid, _clock(), edge))
             self._last_outcome = (before_screen, self._last_poll_fp, action, _clock())
             # A switch flipping in place is its normal behaviour, not a
             # sign of being stuck. Counting it (testbed run 5) tripped
@@ -1310,7 +1298,7 @@ class ExplorationEngine:
                 self._stuck_count += 1
             print(f"    -> Same screen (self-loop)")
         else:
-            self._last_idle_tap = None
+            self._recent_idle = []
             self._last_outcome = None
             self._stuck_count = 0
             print(
@@ -1868,6 +1856,36 @@ class ExplorationEngine:
                 return
             previous = fp
 
+    def _lost_to_late_switch(self, screen_id: str | None, aid: str, element: ElementSnapshot) -> bool:
+        """Another app came up during this tap's outcome, and earlier taps on
+        this screen changed nothing a moment ago: the earliest of them most
+        likely opened it late, and every tap made since went into the switch
+        animation, not into the app (run-traps-10/13: «Открыть настройки iOS»
+        switched ~2-3 s after its tap; «Выйти», tapped meanwhile, was recorded
+        as a self-loop and settings -> login was never found). The later taps
+        are marked lost (untried again) and this one is not recorded. Each
+        tap gets one such retry."""
+        now = _clock()
+        recent = [r for r in self._recent_idle if r[0] == screen_id and now - r[2] < LATE_APP_SWITCH_S]
+        self._recent_idle = []
+        if not recent or recent[0][1] == aid:
+            return False
+        if self._app_switch_retries.get((screen_id, aid), 0) >= 1:
+            return False
+        cause = recent[0]
+        for _s, lost_aid, _t, edge in recent[1:]:
+            if not edge.notes and self._app_switch_retries.get((screen_id, lost_aid), 0) < 1:
+                edge.notes = LOST_NOTE
+                self._app_switch_retries[(screen_id, lost_aid)] = 1
+        self._app_switch_retries[(screen_id, aid)] = 1
+        self._stuck_count = 0
+        print(
+            f"    -> Another app opened late after {cause[3].action.target_label!r}; "
+            f"{element.label!r} and taps since did not reach the app, will retry",
+            flush=True,
+        )
+        return True
+
     async def _late_effect_seen(self, before_fp: str, before_screen: str | None) -> bool:
         """The last tap here changed nothing in its window, and the screen has
         changed since: that tap's effect came late. It is recorded as the last
@@ -1887,7 +1905,16 @@ class ExplorationEngine:
         node = await self._capture_screen()
         if self._left_app_count > left_before:
             # Another app opened late and we came back: nothing to tap
-            # until the screen is read again on the next step.
+            # until the screen is read again on the next step. Taps made
+            # after the one that opened it went into the switch.
+            now = _clock()
+            recent = [r for r in self._recent_idle if r[0] == before_screen and now - r[2] < LATE_APP_SWITCH_S]
+            for _s, lost_aid, _t, edge in recent[1:]:
+                if not edge.notes and self._app_switch_retries.get((before_screen, lost_aid), 0) < 1:
+                    edge.notes = LOST_NOTE
+                    self._app_switch_retries[(before_screen, lost_aid)] = 1
+            self._recent_idle = []
+            self._stuck_count = 0
             print("    -> The last tap opened another app late; not tapping now", flush=True)
             self._last_outcome = None
             self.current_screen_id = node.screen_id
@@ -1896,7 +1923,7 @@ class ExplorationEngine:
         if not self._differs(node, before_screen):
             return False
         self._last_outcome = None
-        self._last_idle_tap = None
+        self._recent_idle = []
         self.graph.add_node(node)
         self.graph.add_edge(GraphEdge(
             source_screen_id=last[0], target_screen_id=node.screen_id, action=last[2], notes="late",
@@ -1971,7 +1998,8 @@ class ExplorationEngine:
             return await self._await_outcome_native(before, before_fp, idle_max_s=idle_max_s)
         window = OUTCOME_MAX_S if idle_max_s is None else idle_max_s
         deadline = _clock() + window
-        reads_left = max(2, round(window / OUTCOME_POLL_S))
+        import math
+        reads_left = max(2, math.ceil(window / OUTCOME_POLL_S))
 
         def over() -> bool:
             return _clock() >= deadline or reads_left <= 0

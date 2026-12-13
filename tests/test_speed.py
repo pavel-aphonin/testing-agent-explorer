@@ -840,3 +840,43 @@ async def test_a_tap_lost_to_a_late_app_switch_is_retried_not_recorded(tmp_path,
     assert "Открыть настройки iOS" in explored
     assert "Выйти" not in explored
     assert logout.label in {el.label for el in engine.graph.get_unexplored_actions(node.screen_id)}
+
+
+async def test_taps_made_during_a_late_app_switch_are_tried_again(tmp_path, monkeypatch):
+    # run-traps-13: with a 1 s idle window iOS Settings came up only during the
+    # third tap; «Выйти», tapped in between, was swallowed by the switch.
+    from explorer.controller import TapResult
+
+    _clocked(monkeypatch)
+    settings = _app("Testbed", _button("Открыть настройки iOS", 300), _button("Выйти", 400),
+                    _button("Удалить аккаунт", 460))
+    foreign = _app("Settings", _button("General", 120))
+
+    class _Later(_AxeLike):
+        n_taps = 0
+        launched = 0
+
+        async def get_ui_elements(self, reuse=False, web=True):
+            return foreign if self.n_taps == 3 and not self.launched else settings
+
+        async def tap_at(self, x, y):
+            self.n_taps += 1
+            return TapResult()
+
+        async def launch_app(self, bundle_id):
+            self.launched += 1
+            return True
+
+    controller = _Later(tree=settings, screens=[settings])
+    engine = _engine(tmp_path, controller)
+    node = await engine._capture_screen()
+    engine.graph.add_node(node)
+    engine.current_screen_id = node.screen_id
+    open_ios, logout, delete = node.interactive_elements
+
+    await engine._explore_tap(open_ios)
+    await engine._explore_tap(logout)
+    await engine._explore_tap(delete)
+
+    untried = {el.label for el in engine.graph.get_unexplored_actions(node.screen_id)}
+    assert untried == {"Выйти", "Удалить аккаунт"}

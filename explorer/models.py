@@ -120,6 +120,9 @@ class ActionDetail(BaseModel):
 WRITTEN_OFF_NOTE = "Written off untried"
 UNREACHABLE_NOTE = "Below the end of scrolling"
 EQUIVALENT_NOTE = "Covered by equivalence"
+# A tap that went into another app's late launch animation, not into the app:
+# it does not count as tried (see ExplorationEngine._lost_to_late_switch).
+LOST_NOTE = "Lost to an app switch"
 # Failed replays after which an edge is never used again (see GraphEdge.dead).
 MAX_EDGE_FAILURES = 2
 
@@ -270,13 +273,17 @@ class AppGraph(BaseModel):
         return sum(e.notes == EQUIVALENT_NOTE for e in self.edges)
 
     @property
+    def lost_count(self) -> int:
+        return sum(e.notes == LOST_NOTE for e in self.edges)
+
+    @property
     def transition_count(self) -> int:
         """Edges that stand for an action actually performed."""
-        return len(self.edges) - self.written_off_count - self.equivalent_count
+        return len(self.edges) - self.written_off_count - self.equivalent_count - self.lost_count
 
     def get_explored_action_signatures(self, screen_id: str) -> set[str]:
         """Return set of action signatures already explored from this screen."""
-        return {e.action.signature() for e in self.outgoing_edges(screen_id)}
+        return {e.action.signature() for e in self.outgoing_edges(screen_id) if e.notes != LOST_NOTE}
 
     def get_unexplored_actions(
         self, screen_id: str
@@ -294,6 +301,8 @@ class AppGraph(BaseModel):
         # on label + test id.
         explored: set[tuple[str, str, str]] = set()
         for e in self.outgoing_edges(screen_id):
+            if e.notes == LOST_NOTE:
+                continue
             a = e.action
             explored.add((a.target_label or "", a.target_test_id or "", _frame_key(a.target_frame)))
         unexplored = []

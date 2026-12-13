@@ -32,7 +32,7 @@ BACK_DELAY = 1.0
 # Instead of BACK_DELAY and SETTLE_DELAY the screen is polled until it has
 # changed and holds (see _await_change). Fixed waits on replayed steps and
 # back presses cost 386 of 3298 s on Wikipedia run 2.
-CHANGE_POLL_S = 0.16
+CHANGE_POLL_S = 0.12
 BACK_MAX_S = 1.1
 STEP_MAX_S = 2.5
 # Polls start every CHANGE_POLL_S and slow down by POLL_GROWTH up to
@@ -42,7 +42,7 @@ POLL_MAX_S = 0.7
 # Between replayed steps the next step's element is waited for (it is
 # looked up anyway) instead of the whole screen settling; only a short
 # pause lets the transition animation finish first.
-STEP_ANIMATION_S = 0.2
+STEP_ANIMATION_S = 0.13
 ELEMENT_WAIT_S = 3.5
 ELEMENT_TRIES = 6
 MAX_BACK_ATTEMPTS = 5
