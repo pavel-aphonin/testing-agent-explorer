@@ -2452,6 +2452,7 @@ class ExplorationEngine:
             self._leave_screen = None
         cause_label = cause[3].action.target_label or cause[1]
         if unmarked:
+            self._update_archive_for(screen_id)
             print(
                 f"    -> Another app opened late after {cause_label!r}; "
                 f"unmarked {unmarked} intermediate tap(s) to retry",

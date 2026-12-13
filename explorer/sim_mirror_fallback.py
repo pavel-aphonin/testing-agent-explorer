@@ -18,12 +18,13 @@ logger = logging.getLogger("explorer.sim_mirror_fallback")
 
 
 class HeadlessSimMirror:
-    def __init__(self, udid: str, host: str = "0.0.0.0", port: int = 9999, interval_s: float = 0.7) -> None:
+    def __init__(self, udid: str, host: str = "0.0.0.0", port: int = 9999, interval_s: float = 1.2) -> None:
         self.udid = udid
         self.host = host
         self.port = int(port)
         self.interval_s = interval_s
         self._latest_jpg: bytes | None = None
+        self._last_viewer_at: float = 0.0
         self._server: asyncio.AbstractServer | None = None
         self._capture_task: asyncio.Task | None = None
         self._running = False
@@ -80,14 +81,27 @@ class HeadlessSimMirror:
         return None
 
     async def _capture_loop(self) -> None:
+        import time
+
+        # Capture one initial frame so the first viewer probe gets HTTP 200 immediately,
+        # then only poll simctl io while an active viewer has requested frames recently.
+        first = await self._capture_once()
+        if first:
+            self._latest_jpg = first
         while self._running:
-            frame = await self._capture_once()
-            if frame:
-                self._latest_jpg = frame
-            await asyncio.sleep(self.interval_s)
+            if time.monotonic() - self._last_viewer_at <= 4.0:
+                frame = await self._capture_once()
+                if frame:
+                    self._latest_jpg = frame
+                await asyncio.sleep(self.interval_s)
+            else:
+                await asyncio.sleep(0.5)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        import time
+
         try:
+            self._last_viewer_at = time.monotonic()
             req_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
             if not req_line:
                 return
