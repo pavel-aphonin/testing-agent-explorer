@@ -111,18 +111,19 @@ SET_TEXT_TIMEOUT_S = 60
 # A screen not yet in the graph is re-captured after this delay and
 # accepted once two captures agree (see _capture_settled_screen).
 NEW_SCREEN_RECHECKS = 3
-NEW_SCREEN_RECHECK_DELAY_S = 0.40
-SPARSE_SCREEN_RECHECK_DELAY_S = 0.75
+NEW_SCREEN_RECHECK_DELAY_S = 0.30
+SPARSE_SCREEN_RECHECK_DELAY_S = 0.35
 
 # UIKit push/pop layout passes update the AX tree every ~140-160 ms; polling
 # at 0.16 s avoids reading the same mid-transition frame twice (0 duplicates).
-# Idle self-loops cut off after 1-2 polls (0.30-0.56 s) and rely on
-# _late_effect_seen / _lost_to_late_switch for delayed effects.
+# Non-Back idle self-loops cut off after 1 poll (~0.31 s after tap), while
+# _late_effect_seen settles via _await_stable if a late transition starts after.
 OUTCOME_POLL_S = 0.16
 STABLE_POLL_S = 0.16
 OUTCOME_MAX_S = 2.2
-OUTCOME_IDLE_S = 0.45
-OUTCOME_FAST_IDLE_MAX_S = 0.40
+OUTCOME_IDLE_S = 0.16
+OUTCOME_BACK_IDLE_S = 0.45
+OUTCOME_FAST_IDLE_MAX_S = 0.16
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.50
 ROLE_CALL_TIMEOUT_S = 3.5
@@ -370,6 +371,7 @@ class ExplorationEngine:
         self._ai_screen_plans: dict[str, list[tuple[str, str]]] = {}
         self._ai_plan_tasks: dict[str, asyncio.Task] = {}
         self._popup_checked_at: float = 0.0
+        self._popup_checked_last_read: object = None
         self._defect_queue: list[dict] = []
         # Skip actions that open system UI living outside the app's AX tree
         # (see opens_system_ui).
@@ -1747,9 +1749,16 @@ class ExplorationEngine:
             y = int(frame.get("y", 0) + frame.get("height", 0) / 2)
 
         # The screen as it is just before the tap, to tell its outcome by:
-        # read afresh after an idle tap, so an effect that came after its
-        # outcome window is seen here and not blamed on this tap.
-        need_fresh = self._last_outcome is not None and (_clock() - self._popup_checked_at > 0.15)
+        # read afresh after an idle tap unless _dismiss_system_popup already
+        # read this exact controller epoch moments ago.
+        cur_last_read = getattr(self.controller, "_last_read", None)
+        already_fresh = (
+            self._popup_checked_at > 0
+            and (_clock() - self._popup_checked_at < 1.5)
+            and cur_last_read is not None
+            and cur_last_read is self._popup_checked_last_read
+        )
+        need_fresh = self._last_outcome is not None and not already_fresh
         pre = await self._peek(fresh=need_fresh)
         before_fp = native_fingerprint(pre)
         if await self._late_effect_seen(before_fp, before_screen):
@@ -1807,12 +1816,12 @@ class ExplorationEngine:
             )
 
         print(f"    Watching for the outcome...")
-        fast_in_app = (
-            element.element_type in TAB_BAR_TYPES
-            or is_back_button(element)
-            or element.kind == ElementKind.SWITCH
-        )
-        idle_cap = OUTCOME_FAST_IDLE_MAX_S if fast_in_app else None
+        if is_back_button(element):
+            idle_cap = OUTCOME_BACK_IDLE_S
+        elif element.element_type in TAB_BAR_TYPES or element.kind == ElementKind.SWITCH:
+            idle_cap = OUTCOME_FAST_IDLE_MAX_S
+        else:
+            idle_cap = None
         left_before = self._left_app_count
         new_node = await self._await_outcome(before_screen, before_fp, idle_max_s=idle_cap)
         aid = action_id_for(element)
@@ -2298,6 +2307,7 @@ class ExplorationEngine:
             )
             if did_fresh:
                 self._popup_checked_at = _clock()
+                self._popup_checked_last_read = getattr(self.controller, "_last_read", None)
         except Exception:
             return
 
@@ -2500,7 +2510,8 @@ class ExplorationEngine:
         ):
             return False
         left_before = self._left_app_count
-        node = await self._capture_screen()
+        await self._await_stable(max_s=1.0)
+        node = await self._capture_screen(reuse=True)
         if self._left_app_count > left_before:
             # Another app opened late and we came back: nothing to tap
             # until the screen is read again on the next step. Taps made

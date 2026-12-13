@@ -18,7 +18,7 @@ def _at(x, y=300):
 
 
 def _swipes(calls):
-    return [c for c in calls if "swipe" in c]
+    return [c for c in calls if "swipe" in c or "drag" in c]
 
 
 def _xs(call):
@@ -131,7 +131,9 @@ async def test_sideways_swipes_are_slow_enough_not_to_fling(monkeypatch):
 
     await client.scroll_into_view("GenericElement", "Отели", "Отели", _at(540))
 
-    assert float(_duration(_swipes(calls)[0])) >= 2
+    move = _swipes(calls)[0]
+    # ``axe drag`` rests at both ends so it does not fling at 0.26s; ``swipe`` needed >=2s.
+    assert "drag" in move or float(_duration(move)) >= 2
 
 
 async def test_an_overshoot_is_corrected_in_shorter_steps(monkeypatch):
@@ -160,7 +162,7 @@ async def test_a_card_still_decelerating_is_tapped_only_once_at_rest(monkeypatch
     orig_run = axe_client._run
 
     async def run(args, timeout=15):
-        if "swipe" in args:
+        if "swipe" in args or "drag" in args:
             state["moving"] = True
         return await orig_run(args, timeout)
 

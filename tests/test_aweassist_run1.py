@@ -50,7 +50,7 @@ def _client(monkeypatch, trees: list[list[dict]]):
 
     async def fake_run(args, timeout=15):
         calls.append(args)
-        if "swipe" in args:
+        if "swipe" in args or "drag" in args:
             advance()
         return 0, "", ""
 

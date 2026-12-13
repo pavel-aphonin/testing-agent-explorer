@@ -393,24 +393,23 @@ def _as_typed(text: str) -> str:
 
 # Extra wait after the keyboard is up: when moving between fields the
 # keyboard is already visible, but focus has not moved yet.
-_FOCUS_SETTLE_S = 0.08
+_FOCUS_SETTLE_S = 0.05
 # Scrolling elements into view (see AXeExplorerClient.scroll_into_view).
-# Margins keep taps off the navigation bar and the tab bar; a slow swipe
-# avoids flinging the content past the target.
+# Margins keep taps off the navigation bar and the tab bar; ``axe drag``
+# rests the finger briefly at both ends so UIKit scroll views stop cleanly
+# without momentum fling even at 0.20–0.26 s duration.
 _SCROLL_TOP_MARGIN = 120
 _SCROLL_BOTTOM_MARGIN = 110
 _SCROLL_BOTTOM_MARGIN_NO_TAB_BAR = 40
 _MAX_SCROLL_SWIPES = 14
-# Horizontal swipes keep this far from the edges: an edge swipe means «back».
+# Horizontal drags keep this far from the edges: an edge swipe means «back».
 _CAROUSEL_EDGE_PT = 40
-# Sideways swipes stay below UIKit momentum-flick velocity (~150 pt/s): at 1.0 s
-# a 100–160 pt drag moves smoothly without flinging past the card, saving 1 s/swipe.
-_CAROUSEL_SWIPE_DURATION_S = "2.0"
-# After a swipe the target is read until two reads agree (see _read_until_still).
-_SWIPE_STILL_POLL_S = 0.12
-_SWIPE_STILL_MAX_S = 1.5
-_SCROLL_SWIPE_DURATION_S = "0.35"
-_SCROLL_SETTLE_S = 0.25
+_CAROUSEL_SWIPE_DURATION_S = "0.26"
+# After a drag/swipe the target is read until two reads agree (see _read_until_still).
+_SWIPE_STILL_POLL_S = 0.08
+_SWIPE_STILL_MAX_S = 1.2
+_SCROLL_SWIPE_DURATION_S = "0.25"
+_SCROLL_SETTLE_S = 0.15
 _MIN_SCROLL_SWIPE_PT = 60
 # A swipe that moves the element less than this hit the end of the content.
 _SCROLL_NO_MOVE_PT = 4
@@ -587,8 +586,8 @@ async def start_serve(udid: str) -> AxeServe | None:
 
     serve_env = _axe_env()
     # A persistent ``axe serve`` keeps one open HID session across commands, so
-    # subsequent key/type actions do not need the 600ms cold-subprocess delay.
-    serve_env["AXE_HID_STABILIZATION_MS"] = os.environ.get("TA_AXE_SERVE_HID_MS", "80")
+    # subsequent key/type/tap actions do not need the 600ms cold-subprocess delay.
+    serve_env["AXE_HID_STABILIZATION_MS"] = os.environ.get("TA_AXE_SERVE_HID_MS", "25")
     server = AxeServe(AXE, udid, env=serve_env, on_spawn=counted)
     _servers[udid] = server
     return server
@@ -623,6 +622,7 @@ class AXeExplorerClient:
         self._tab_bar_visible = True
         # The last scroll_into_view hit the end of the content going down.
         self.scroll_stuck = False
+        self.last_back_was_edge_swipe = False
         # Probe empty scroll views for web content (see web_content).
         self.scan_web_content = True
         # (epoch, time, elements) of the last tree read; see get_ui_elements.
@@ -992,8 +992,8 @@ class AXeExplorerClient:
         return False
 
     async def _field_holds_soon(self, test_id: str, text: str) -> bool:
-        """Read the field back until it holds ``text``, up to ~0.30 s."""
-        for delay in (0.04, 0.08, 0.16):
+        """Read the field back until it holds ``text``, up to ~0.27 s."""
+        for delay in (0.03, 0.08, 0.16):
             await asyncio.sleep(delay)
             if await self._field_holds(test_id, text):
                 return True
@@ -1618,7 +1618,7 @@ class AXeExplorerClient:
         end = start - dist if needed > 0 else start + dist
         y = str(int(frame.get("y", 0) + frame.get("height", 0) / 2))
         await _run([
-            AXE, "swipe", "--start-x", str(int(start)), "--start-y", y,
+            AXE, "drag", "--start-x", str(int(start)), "--start-y", y,
             "--end-x", str(int(end)), "--end-y", y,
             "--duration", _CAROUSEL_SWIPE_DURATION_S, "--udid", self._udid,
         ])
@@ -1691,7 +1691,9 @@ class AXeExplorerClient:
                     int(frame.get("x", 0) + frame.get("width", 0) / 2),
                     int(frame.get("y", 0) + frame.get("height", 0) / 2),
                 )
+                self.last_back_was_edge_swipe = False
                 return True
+        self.last_back_was_edge_swipe = True
         code, _, _ = await _run([
             AXE, "swipe",
             "--start-x", "0", "--start-y", str(self._height // 2),

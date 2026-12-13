@@ -42,7 +42,7 @@ POLL_MAX_S = 0.65
 # Between replayed steps the next step's element is waited for (it is
 # looked up anyway) instead of the whole screen settling; only a short
 # pause lets the transition animation finish first.
-STEP_ANIMATION_S = 0.20
+STEP_ANIMATION_S = 0.14
 ELEMENT_WAIT_S = 3.5
 ELEMENT_TRIES = 6
 MAX_BACK_ATTEMPTS = 5
@@ -78,11 +78,11 @@ async def go_back_to_screen(
     if current_screen_id == target_screen_id:
         return current_screen_id
 
-    # Strategy 0: Direct known short path from current screen (e.g. tab switch,
-    # child screen, or recorded Back edge) avoids futile Back stalls + relaunch.
+    # Strategy 0: Direct known path from current screen (e.g. tab switch,
+    # child screen, or recorded Back chain) avoids futile Back stalls + relaunch.
     if current_screen_id in graph.nodes:
         direct = graph.find_path(current_screen_id, target_screen_id)
-        if direct and len(direct) <= 3:
+        if direct and len(direct) <= 6:
             logger.info(
                 "Direct path from %s to %s (%d steps)",
                 current_screen_id[:8], target_screen_id[:8], len(direct),
@@ -107,18 +107,23 @@ async def go_back_to_screen(
         logger.info(f"Back attempt {attempt + 1}/{MAX_BACK_ATTEMPTS}")
         before = await _fingerprint(controller, fresh=False)
         try:
-            await controller.go_back()
+            moved = await controller.go_back()
+            if moved is False:
+                graph.back_futile.add(here)
+                break
         except Exception as e:
             logger.warning(f"go_back failed: {e}")
             break
-        await _await_change(controller, before, BACK_MAX_S, BACK_DELAY)
+        edge_only = getattr(controller, "last_back_was_edge_swipe", False)
+        await _await_change(controller, before, 0.45 if edge_only else BACK_MAX_S, BACK_DELAY)
 
         new_screen_id, _ = await capture_fn()
         # Back that does not move us will not start working on the next
         # try (aweassist run 1: five ~10 s attempts before every relaunch).
+        # An edge-swipe with no navbar Back button fails on the first stall.
         if new_screen_id == here:
             stalled += 1
-            if stalled >= MAX_BACK_STALLS:
+            if stalled >= (1 if edge_only else MAX_BACK_STALLS):
                 logger.info("Back does not leave this screen; relaunching")
                 graph.back_futile.add(here)
                 break

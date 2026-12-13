@@ -150,7 +150,9 @@ class AxeServe:
             return False
         # describe-ui --point runs 16-wide in web_content.scan; queueing 38
         # point queries behind one stdin lock took 9.6s vs 2.8s in parallel.
-        if sub == "describe-ui" and (not self.reads_ok or "--point" in args or "--agent" in args):
+        # --agent commands run 1 at a time and return raw JSON envelopes in ~320ms
+        # over serve vs ~2.2-3.7s cold subprocesses.
+        if sub == "describe-ui" and (not self.reads_ok or "--point" in args):
             return False
         if "--output" in args or "--udid" not in args:
             return False
@@ -215,6 +217,8 @@ class AxeServe:
             error = envelope.get("error") or {}
             message = error.get("message") if isinstance(error, dict) else str(error)
             return 1, "", f"Error: {message or 'axe serve command failed'}"
+        if "--agent" in args:
+            return 0, raw.decode("utf-8", errors="replace").strip(), ""
         if args[1] != "describe-ui":
             return 0, "", ""
         if "--point" in args:

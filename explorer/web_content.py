@@ -271,8 +271,18 @@ async def scan(
     found: list[dict] = []
     seen: set[tuple] = set()
     pending = grid(_frame(area), width, height)
+    first_batch = True
     while pending:
-        batch, pending = pending[:PARALLEL_PROBES], pending[PARALLEL_PROBES:]
+        # When AXe's agent snapshot lists only 1-2 web controls (e.g. a top link),
+        # probe the top band + upper left column (10 points) first instead of 16
+        # subprocesses at once; if not all found, continue at full 16-wide width.
+        width_now = (
+            min(10, PARALLEL_PROBES)
+            if first_batch and expected is not None and 0 < len(expected) <= 2
+            else PARALLEL_PROBES
+        )
+        first_batch = False
+        batch, pending = pending[:width_now], pending[width_now:]
         hits = await asyncio.gather(*(probe(x, y) for x, y in batch))
         for hit in hits:
             if not hit or hit.get("type") in _SKIP_TYPES:

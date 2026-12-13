@@ -336,11 +336,18 @@ async def test_another_page_behind_the_same_native_screen_is_scanned_again(monke
     assert len(calls) > first
 
 
-def test_agent_snapshots_never_go_over_serve():
+async def test_agent_snapshots_go_over_serve_returning_raw_envelope():
     from explorer.axe_serve import AxeServe
+    from tests.test_axe_serve import FakeServe, Spawner
 
-    s = AxeServe("/bin/axe", "SIM")
-    assert not s.eligible(["/bin/axe", "describe-ui", "--agent", "--web", "--view", "reading", "--udid", "SIM"])
+    raw_line = (AGENT_OK + "\n").encode()
+    proc = FakeServe({"describe-ui": raw_line})
+    s = AxeServe("/bin/axe", "SIM", spawn=Spawner(proc))
+    cmd = ["/bin/axe", "describe-ui", "--agent", "--web", "--view", "reading", "--udid", "SIM"]
+    assert s.eligible(cmd)
+    code, out, err = await s.run(cmd)
+    assert code == 0 and err == ""
+    assert web_content.parse_agent_snapshot(out) == ("b1335571e8e2b217", ["Открыть деталь"])
 
 
 async def test_truncated_or_unlabelled_page_still_caches_full_grid_by_screen_hash():
