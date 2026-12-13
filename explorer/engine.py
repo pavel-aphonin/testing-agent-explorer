@@ -118,13 +118,13 @@ SPARSE_SCREEN_RECHECK_DELAY_S = 1.5
 # within half a second, while external app switches («Открыть настройки iOS»)
 # land around ~1.8–2.0 s. Explicit in-app controls (tabs, switches, back)
 # use OUTCOME_FAST_IDLE_MAX_S when nothing moves so self-loops finish < 1 s.
-OUTCOME_POLL_S = 0.12
-STABLE_POLL_S = 0.12
+OUTCOME_POLL_S = 0.16
+STABLE_POLL_S = 0.16
 OUTCOME_MAX_S = 2.2
 # A tap that changed nothing and shows no spinner is a self-loop after this
 # long; a late effect is caught before the next tap (_late_effect_seen).
-OUTCOME_IDLE_S = 0.85
-OUTCOME_FAST_IDLE_MAX_S = 0.72
+OUTCOME_IDLE_S = 0.95
+OUTCOME_FAST_IDLE_MAX_S = 0.85
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.65
 ROLE_CALL_TIMEOUT_S = 3.5
@@ -413,6 +413,7 @@ class ExplorationEngine:
         # (screen, action id, time, edge) of recent taps here that changed
         # nothing; see _lost_to_late_switch.
         self._recent_idle: list[tuple[str, str, float, GraphEdge]] = []
+        self._last_switch_cause: tuple[str, str, str] | None = None
         self._app_switch_retries: dict[tuple[str, str], int] = {}
         # (screen, final fingerprint, action, time) of the last tap that
         # changed nothing; see _late_effect_seen.
@@ -1737,7 +1738,9 @@ class ExplorationEngine:
         """If a system alert (Save Password, Allow Notifications, etc.) is
         on screen, tap the dismiss button and re-capture."""
         try:
-            elements = await asyncio.wait_for(self._peek(fresh=False), timeout=5)
+            elements = await asyncio.wait_for(
+                self._peek(fresh=bool(self._recent_idle)), timeout=5
+            )
         except Exception:
             return
 
@@ -1750,10 +1753,13 @@ class ExplorationEngine:
             return
         if self._app_label and root_label:
             # Another app is in front. An app switch can land after the
-            # post-action capture (testbed run 4: «Открыть настройки iOS»
-            # looked like a self-loop, then «Выйти» was tapped inside iOS
-            # Settings), so check before acting, not only after.
+            # post-action capture (testbed run 4/14: «Открыть настройки iOS»
+            # looked like a self-loop, then «Выйти» and «Удалить аккаунт»
+            # were tapped during the switch and Settings appeared at step 18).
             print(f"    -> Another app in front ({root_label!r}); returning", flush=True)
+            self._left_app_count += 1
+            self._last_switch_cause = self._unmark_swallowed_idle_taps(self.current_screen_id)
+            self._last_outcome = None
             foreign_fp = native_fingerprint(elements)
             await self.controller.launch_app(self.app_bundle_id)
             await self._await_stable(max_s=3.0, before_fp=foreign_fp)
@@ -1856,31 +1862,54 @@ class ExplorationEngine:
                 return
             previous = fp
 
-    def _lost_to_late_switch(self, screen_id: str | None, aid: str, element: ElementSnapshot) -> bool:
-        """Another app came up during this tap's outcome, and earlier taps on
-        this screen changed nothing a moment ago: the earliest of them most
-        likely opened it late, and every tap made since went into the switch
-        animation, not into the app (run-traps-10/13: «Открыть настройки iOS»
-        switched ~2-3 s after its tap; «Выйти», tapped meanwhile, was recorded
-        as a self-loop and settings -> login was never found). The later taps
-        are marked lost (untried again) and this one is not recorded. Each
-        tap gets one such retry."""
+    def _unmark_swallowed_idle_taps(self, screen_id: str | None) -> tuple[str, str, str] | None:
+        """Unmark recent idle taps recorded after an earlier idle tap that
+        turned out to have opened another app late."""
+        if not screen_id:
+            return None
         now = _clock()
         recent = [r for r in self._recent_idle if r[0] == screen_id and now - r[2] < LATE_APP_SWITCH_S]
         self._recent_idle = []
-        if not recent or recent[0][1] == aid:
-            return False
-        if self._app_switch_retries.get((screen_id, aid), 0) >= 1:
-            return False
+        if not recent:
+            return None
         cause = recent[0]
+        unmarked = 0
         for _s, lost_aid, _t, edge in recent[1:]:
             if not edge.notes and self._app_switch_retries.get((screen_id, lost_aid), 0) < 1:
                 edge.notes = LOST_NOTE
                 self._app_switch_retries[(screen_id, lost_aid)] = 1
+                unmarked += 1
+        self._stuck_count = 0
+        if self._leave_screen == screen_id:
+            self._leave_screen = None
+        cause_label = cause[3].action.target_label or cause[1]
+        if unmarked:
+            print(
+                f"    -> Another app opened late after {cause_label!r}; "
+                f"unmarked {unmarked} intermediate tap(s) to retry",
+                flush=True,
+            )
+        return (screen_id, cause[1], cause_label)
+
+    def _lost_to_late_switch(self, screen_id: str | None, aid: str, element: ElementSnapshot) -> bool:
+        """Another app came up during this tap's outcome, and earlier taps on
+        this screen changed nothing a moment ago: the earliest of them most
+        likely opened it late, and every tap made since went into the switch
+        animation, not into the app (run-traps-10/13/14: «Открыть настройки iOS»
+        switched ~2-3 s after its tap; «Выйти», tapped meanwhile, was recorded
+        as a self-loop and settings -> login was never found). The later taps
+        are marked lost (untried again) and this one is not recorded. Each
+        tap gets one such retry."""
+        cause = self._unmark_swallowed_idle_taps(screen_id) or self._last_switch_cause
+        self._last_switch_cause = None
+        if not cause or cause[0] != screen_id or cause[1] == aid:
+            return False
+        if self._app_switch_retries.get((screen_id, aid), 0) >= 1:
+            return False
         self._app_switch_retries[(screen_id, aid)] = 1
         self._stuck_count = 0
         print(
-            f"    -> Another app opened late after {cause[3].action.target_label!r}; "
+            f"    -> Another app opened late after {cause[2]!r}; "
             f"{element.label!r} and taps since did not reach the app, will retry",
             flush=True,
         )
@@ -1906,15 +1935,10 @@ class ExplorationEngine:
         if self._left_app_count > left_before:
             # Another app opened late and we came back: nothing to tap
             # until the screen is read again on the next step. Taps made
-            # after the one that opened it went into the switch.
-            now = _clock()
-            recent = [r for r in self._recent_idle if r[0] == before_screen and now - r[2] < LATE_APP_SWITCH_S]
-            for _s, lost_aid, _t, edge in recent[1:]:
-                if not edge.notes and self._app_switch_retries.get((before_screen, lost_aid), 0) < 1:
-                    edge.notes = LOST_NOTE
-                    self._app_switch_retries[(before_screen, lost_aid)] = 1
-            self._recent_idle = []
-            self._stuck_count = 0
+            # after the one that opened it were already unmarked in
+            # _capture_screen().
+            self._unmark_swallowed_idle_taps(before_screen)
+            self._last_switch_cause = None
             print("    -> The last tap opened another app late; not tapping now", flush=True)
             self._last_outcome = None
             self.current_screen_id = node.screen_id
@@ -2154,6 +2178,7 @@ class ExplorationEngine:
         )
         logger.warning("Action left the app for %r; returning", label)
         self._left_app_count += 1
+        self._last_switch_cause = self._unmark_swallowed_idle_taps(self.current_screen_id)
         foreign_fp = native_fingerprint(await self._peek(fresh=False))
         await self.controller.launch_app(self.app_bundle_id)
         await self._await_stable(max_s=3.0, before_fp=foreign_fp)

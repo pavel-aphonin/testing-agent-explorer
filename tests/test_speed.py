@@ -880,3 +880,45 @@ async def test_taps_made_during_a_late_app_switch_are_tried_again(tmp_path, monk
 
     untried = {el.label for el in engine.graph.get_unexplored_actions(node.screen_id)}
     assert untried == {"Выйти", "Удалить аккаунт"}
+
+
+async def test_late_app_switch_seen_at_next_step_popup_check_unmarks_swallowed_taps(tmp_path, monkeypatch):
+    # run-traps-14 steps 15-18: all three buttons on Settings finished their
+    # 0.9s idle windows before iOS Settings came up on step 18's popup check.
+    from explorer.controller import TapResult
+
+    _clocked(monkeypatch)
+    settings = _app("Testbed", _button("Открыть настройки iOS", 300), _button("Выйти", 400),
+                    _button("Удалить аккаунт", 460))
+    foreign = _app("Settings", _button("General", 120))
+
+    class _AfterAllThree(_AxeLike):
+        show_foreign = False
+        launched = 0
+
+        async def get_ui_elements(self, reuse=False, web=True):
+            return foreign if self.show_foreign and not self.launched else settings
+
+        async def tap_at(self, x, y):
+            return TapResult()
+
+        async def launch_app(self, bundle_id):
+            self.launched += 1
+            return True
+
+    controller = _AfterAllThree(tree=settings, screens=[settings])
+    engine = _engine(tmp_path, controller)
+    node = await engine._capture_screen()
+    engine.graph.add_node(node)
+    engine.current_screen_id = node.screen_id
+    open_ios, logout, delete = node.interactive_elements
+
+    await engine._explore_tap(open_ios)
+    await engine._explore_tap(logout)
+    await engine._explore_tap(delete)
+    controller.show_foreign = True
+    await engine._dismiss_system_popup()
+
+    untried = {el.label for el in engine.graph.get_unexplored_actions(node.screen_id)}
+    assert untried == {"Выйти", "Удалить аккаунт"}
+    assert engine._stuck_count == 0
