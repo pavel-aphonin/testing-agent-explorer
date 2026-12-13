@@ -124,6 +124,11 @@ OUTCOME_FAST_IDLE_MAX_S = 0.9
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.65
 ROLE_CALL_TIMEOUT_S = 3.5
+# A tap that changed nothing may still open another app this long after it.
+LATE_APP_SWITCH_S = 6.0
+# The first screen is read until it offers actions (see _capture_initial_screen).
+INITIAL_SCREEN_MAX_S = 90.0
+INITIAL_SCREEN_POLL_S = 1.0
 
 
 def _clock() -> float:
@@ -382,6 +387,11 @@ class ExplorationEngine:
         # Consecutive redundant outcomes per (screen_id, collection_group);
         # see _note_collection_sample.
         self._collection_streaks: dict[tuple[str, tuple], tuple[str, int]] = {}
+        # Late app switches (see _explore_tap): returns from another app so
+        # far, the last tap that changed nothing, retries granted.
+        self._left_app_count = 0
+        self._last_idle_tap: tuple[str, str, float] | None = None
+        self._app_switch_retries: dict[tuple[str, str], int] = {}
 
         # PUCT selector and Go-Explore archive are the brains of the loop.
         # Both are stateful and live for the duration of one engine run.
@@ -423,7 +433,7 @@ class ExplorationEngine:
         print(">>> Capturing initial screen...")
         if self.coordinator is not None:
             await self._sync_coordinator()
-        initial_node = await self._capture_screen()
+        initial_node = await self._capture_initial_screen()
         if self.coordinator is not None:
             initial_node = await self.coordinator.publish_node(initial_node, self.worker_id)
         is_new = self.graph.add_node(initial_node)
@@ -1204,7 +1214,28 @@ class ExplorationEngine:
             or element.kind == ElementKind.SWITCH
         )
         idle_cap = OUTCOME_FAST_IDLE_MAX_S if fast_in_app else None
+        left_before = self._left_app_count
         new_node = await self._await_outcome(before_screen, before_fp, idle_max_s=idle_cap)
+        aid = action_id_for(element)
+        late = self._last_idle_tap
+        if (
+            self._left_app_count > left_before
+            and late is not None and late[0] == before_screen and late[1] != aid
+            and _clock() - late[2] < LATE_APP_SWITCH_S
+            and self._app_switch_retries.get((before_screen, aid), 0) < 1
+        ):
+            # The previous action on this screen opened another app late
+            # (run-traps-10: «Открыть настройки iOS» switched ~2 s after its tap,
+            # past the outcome window); this tap landed in the switch, not in
+            # the app. Not recorded: it stays untried and is tapped again.
+            self._app_switch_retries[(before_screen, aid)] = self._app_switch_retries.get((before_screen, aid), 0) + 1
+            self._last_idle_tap = None
+            print(
+                f"    -> Another app opened late after {late[1]!r}; {element.label!r} did not reach the app, will retry",
+                flush=True,
+            )
+            self.current_screen_id = new_node.screen_id
+            return
         if self.coordinator is not None:
             new_node = await self.coordinator.publish_node(new_node, self.worker_id)
         is_new = self.graph.add_node(new_node)
@@ -1226,6 +1257,7 @@ class ExplorationEngine:
             await self.coordinator.publish_edge(edge, self.worker_id)
 
         if new_node.screen_id == before_screen:
+            self._last_idle_tap = (before_screen, aid, _clock())
             # A switch flipping in place is its normal behaviour, not a
             # sign of being stuck. Counting it (testbed run 5) tripped
             # MAX_STUCK_COUNT on Settings and wrote off «Выйти» and
@@ -1234,6 +1266,7 @@ class ExplorationEngine:
                 self._stuck_count += 1
             print(f"    -> Same screen (self-loop)")
         else:
+            self._last_idle_tap = None
             self._stuck_count = 0
             print(
                 f"    -> {'NEW' if is_new else 'Known'} screen: "
@@ -1790,6 +1823,28 @@ class ExplorationEngine:
                 return
             previous = fp
 
+    async def _capture_initial_screen(self) -> ScreenNode:
+        """The app's first screen with something to act on.
+
+        A splash or a JS bundle still loading has no actions: RNTester was
+        captured 5 s after launch while Metro still built the bundle (~36 s
+        on a fresh simulator), and the run ended at once with «No frontier
+        remaining». The first screen is read until it offers actions, up to
+        INITIAL_SCREEN_MAX_S; a canvas-only app goes on after that.
+        """
+        node = await self._capture_screen()
+        reads = round(INITIAL_SCREEN_MAX_S / INITIAL_SCREEN_POLL_S)
+        deadline = _clock() + INITIAL_SCREEN_MAX_S
+        waited = False
+        while not node.interactive_elements and reads > 0 and _clock() < deadline:
+            if not waited:
+                print("    -> First screen has nothing to act on yet; waiting for the app to load", flush=True)
+                waited = True
+            reads -= 1
+            await asyncio.sleep(INITIAL_SCREEN_POLL_S)
+            node = await self._capture_screen()
+        return node
+
     async def _sync_coordinator(self) -> None:
         if self.coordinator is None:
             return
@@ -1978,6 +2033,7 @@ class ExplorationEngine:
             flush=True,
         )
         logger.warning("Action left the app for %r; returning", label)
+        self._left_app_count += 1
         foreign_fp = native_fingerprint(await self._peek(fresh=False))
         await self.controller.launch_app(self.app_bundle_id)
         await self._await_stable(max_s=3.0, before_fp=foreign_fp)

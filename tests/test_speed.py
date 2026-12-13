@@ -735,3 +735,58 @@ async def test_return_from_foreign_app_waits_past_foreign_frames(tmp_path, monke
     assert returned.app_label == "Testbed"
     assert returned.screen_id == home.screen_id
 
+
+
+async def test_a_loading_first_screen_is_waited_for(tmp_path, monkeypatch):
+    # RNTester: captured 5 s after launch while Metro still built the bundle;
+    # 0 actions, «No frontier remaining», 1 screen.
+    async def _fast(_s):
+        return None
+
+    monkeypatch.setattr("explorer.engine.asyncio.sleep", _fast)
+    splash = _app("Testbed")
+    controller = _Scripted(tree=splash, screens=[splash, splash, splash, HOME])
+    engine = _engine(tmp_path, controller)
+    node = await engine._capture_initial_screen()
+    assert node.interactive_elements
+
+
+async def test_a_tap_lost_to_a_late_app_switch_is_retried_not_recorded(tmp_path, monkeypatch):
+    # run-traps-10: «Открыть настройки iOS» opened iOS Settings ~2 s after its
+    # tap, past the outcome window; the next tap («Выйти») landed in the
+    # switch and was recorded as a self-loop, settings -> login never found.
+    from explorer.controller import TapResult
+
+    _clocked(monkeypatch)
+    settings = _app("Testbed", _button("Открыть настройки iOS", 300), _button("Выйти", 400))
+    foreign = _app("Settings", _button("General", 120))
+
+    class _Late(_AxeLike):
+        n_taps = 0
+        launched = 0
+
+        async def get_ui_elements(self, reuse=False, web=True):
+            return foreign if self.n_taps == 2 and not self.launched else settings
+
+        async def tap_at(self, x, y):
+            self.n_taps += 1
+            return TapResult()
+
+        async def launch_app(self, bundle_id):
+            self.launched += 1
+            return True
+
+    controller = _Late(tree=settings, screens=[settings])
+    engine = _engine(tmp_path, controller)
+    node = await engine._capture_screen()
+    engine.graph.add_node(node)
+    engine.current_screen_id = node.screen_id
+    open_ios, logout = node.interactive_elements
+
+    await engine._explore_tap(open_ios)   # nothing changes in the window
+    await engine._explore_tap(logout)     # iOS Settings appears now
+
+    explored = {e.action.target_label for e in engine.graph.edges}
+    assert "Открыть настройки iOS" in explored
+    assert "Выйти" not in explored
+    assert logout.label in {el.label for el in engine.graph.get_unexplored_actions(node.screen_id)}
