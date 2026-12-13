@@ -287,8 +287,9 @@ async def test_parallel_four_devices_discover_all_branches_without_duplicate_roo
 
     orig_sleep = _aio.sleep
 
-    async def fast_sleep(_s: float) -> None:
+    async def fast_sleep(_s: float, result=None):
         await orig_sleep(0)
+        return result
 
     monkeypatch.setattr("explorer.engine.asyncio.sleep", fast_sleep)
     monkeypatch.setattr("explorer.navigator.asyncio.sleep", fast_sleep)
@@ -424,8 +425,9 @@ async def test_real_executor_parallel_workers_fans_out_and_deduplicates_events(m
 
     orig_sleep = asyncio.sleep
 
-    async def fast_sleep(_s: float) -> None:
+    async def fast_sleep(_s: float, result=None):
         await orig_sleep(0)
+        return result
 
     monkeypatch.setattr("explorer.engine.asyncio.sleep", fast_sleep)
     monkeypatch.setattr("explorer.navigator.asyncio.sleep", fast_sleep)

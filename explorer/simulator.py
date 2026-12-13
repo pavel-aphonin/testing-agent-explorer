@@ -66,6 +66,7 @@ _WARMING_STANDBY_UDIDS: set[str] = set()
 _BG_SIM_TASKS: set[asyncio.Task] = set()
 _STANDBY_POOL_ACTIVE: bool = False
 _REFILL_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+_REFILL_PENDING: set[tuple[str, str]] = set()
 
 
 def _track_bg_task(coro) -> asyncio.Task:
@@ -264,10 +265,23 @@ class IOSSimulatorManager:
         pool_size: int,
     ) -> None:
         key = (device_identifier, runtime_identifier)
+        _REFILL_PENDING.add(key)
         lock = _REFILL_LOCKS.setdefault(key, asyncio.Lock())
         if lock.locked():
             return
         async with lock:
+            while key in _REFILL_PENDING:
+                _REFILL_PENDING.discard(key)
+                await cls._refill_standby_pool_once(device_identifier, runtime_identifier, pool_size)
+
+    @classmethod
+    async def _refill_standby_pool_once(
+        cls,
+        device_identifier: str,
+        runtime_identifier: str,
+        pool_size: int,
+    ) -> None:
+        if True:
             helper = cls(device_identifier, runtime_identifier)
             sb_prefix = helper.standby_prefix()
             want_tpl = helper.warm_template_name()
