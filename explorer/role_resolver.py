@@ -181,6 +181,8 @@ class RoleResolver:
         a NULL assignment. ``required=False`` returns ``None`` —
         useful for optional roles like GROUNDING_VERIFIER.
         """
+        if role in CODE_ONLY_ROLES:
+            return None
         now = time.time()
         cached = self._cache.get(role.value)
         if cached and cached[0] > now:
@@ -218,9 +220,12 @@ class RoleResolver:
 
 def format_inventory(inventory: dict[str, ModelEndpoint | None]) -> str:
     """Pretty one-liner per role for the startup log."""
+    code_only = {r.value for r in CODE_ONLY_ROLES}
     lines = []
     for role_value, endpoint in inventory.items():
-        if endpoint is None:
+        if role_value in code_only:
+            lines.append(f"  {role_value:22s} → (code-only module)")
+        elif endpoint is None:
             lines.append(f"  {role_value:22s} → (unset)")
         else:
             vis = " +vision" if endpoint.supports_vision else ""

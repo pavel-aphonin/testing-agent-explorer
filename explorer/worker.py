@@ -1072,12 +1072,13 @@ async def execute_one_run(
     # on first call — instantiation is free.
     from explorer.agents import (
         AmbiguityAgent, ContextIdentifierAgent, DynamicPerceiverAgent,
-        GrounderAgent, MemoryAgent, PlannerAgent, ReflectionAgent,
-        RewardCriticAgent, ScreenParserAgent, SafetyAgent,
+        GrounderAgent, GroundingVerifierAgent, MemoryAgent, PlannerAgent,
+        ReflectionAgent, RewardCriticAgent, ScreenParserAgent, SafetyAgent,
     )
     agents = {
         "planner": PlannerAgent(role_resolver),
         "grounder": GrounderAgent(role_resolver),
+        "grounding_verifier": GroundingVerifierAgent(role_resolver),
         "safety": SafetyAgent(role_resolver),
         "ambiguity": AmbiguityAgent(role_resolver),
         "memory": MemoryAgent(role_resolver),

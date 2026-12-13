@@ -546,23 +546,31 @@ class ModuleRunner:
             return handle
 
         if self.role is ModuleRole.GROUNDING_VERIFIER:
-            # Confidence gate on the grounder's coordinates. The grounder
-            # already attaches a confidence (logprob-derived, PER-199); here
-            # we flag low-confidence taps so the worker can choose to re-ground
-            # or skip. Passes through (ground.produced → ground.verified).
+            # Confidence gate on the grounder's coordinates + optional dedicated
+            # GroundingVerifierAgent model check when assigned.
+            from explorer.agents import GroundingVerifierAgent
+            verifier = GroundingVerifierAgent(resolver)
             _MIN_CONF = 0.4
 
             async def handle(payload: dict) -> dict | None:
                 out = dict(payload)
                 ga = payload.get("grounded_actions") or payload.get("actions") or []
+                ctx = payload.get("elements_block") or ""
                 verified = []
                 for a in ga:
                     conf = a.get("ground_confidence")
+                    desc = a.get("target_description") or ""
+                    if desc:
+                        v = await verifier.verify(str(desc), ctx)
+                        if v is not None:
+                            a = {**a, "verifier_confidence": v.confidence, "verifier_ok": v.verified}
+                            if not v.verified or v.confidence < _MIN_CONF:
+                                a = {**a, "low_confidence": True}
                     if conf is not None and conf < _MIN_CONF:
                         a = {**a, "low_confidence": True}
                         logger.info(
                             "VERIFIER: low grounding confidence %.2f for %r",
-                            conf, (a.get("target_description") or "")[:60],
+                            conf, desc[:60],
                         )
                     verified.append(a)
                 out["grounded_actions"] = verified
@@ -570,18 +578,15 @@ class ModuleRunner:
             return handle
 
         if self.role is ModuleRole.MEMORY:
-            # Side-consumer: record the resolved+grounded step into episodic
-            # memory so the next decision can recall it. Best-effort — a down
-            # memory backend never wedges the chain (PER-206 already gates it).
+            # Side-consumer: embed the resolved+grounded step via MemoryAgent
+            # and record into episodic memory.
             from explorer.agents import MemoryAgent
-            agent = MemoryAgent(resolver)  # noqa: F841 (reserved for embedding recall)
+            agent = MemoryAgent(resolver)
 
             async def handle(payload: dict) -> dict | None:
-                # Episodic write is owned by the worker (it holds the
-                # EpisodicMemory singleton + run/goal scope). The bus stage
-                # exists so MEMORY is a first-class pipeline citizen and can
-                # grow into embedding-based recall; for now it's a no-op
-                # side-consumer that keeps the chain shape complete.
+                text = (payload.get("goal_text") or "") + " " + (payload.get("context_label") or "")
+                if text.strip():
+                    await agent.embed(text.strip())
                 return None  # side-consumer
             return handle
 

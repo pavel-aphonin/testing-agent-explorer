@@ -32,6 +32,7 @@ from explorer.agents.perception import (
 )
 from explorer.agents.planner import PlannerAgent
 from explorer.agents.safety import SafetyAgent
+from explorer.agents.verifier import GroundingVerifierAgent, VerificationVerdict
 
 __all__ = [
     "AmbiguityAgent",
@@ -51,4 +52,6 @@ __all__ = [
     "ScreenParserAgent",
     "SafetyAgent",
     "SimilarityResult",
+    "GroundingVerifierAgent",
+    "VerificationVerdict",
 ]
