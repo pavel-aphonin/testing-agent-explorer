@@ -120,6 +120,9 @@ SPARSE_SCREEN_RECHECK_DELAY_S = 1.5
 OUTCOME_POLL_S = 0.16
 STABLE_POLL_S = 0.16
 OUTCOME_MAX_S = 2.2
+# A tap that changed nothing and shows no spinner is a self-loop after this
+# long; a late effect is caught before the next tap (_late_effect_seen).
+OUTCOME_IDLE_S = 1.0
 OUTCOME_FAST_IDLE_MAX_S = 0.9
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.65
@@ -133,6 +136,22 @@ INITIAL_SCREEN_POLL_S = 1.0
 
 def _clock() -> float:
     return _time.monotonic()
+
+
+_BUSY_TYPES = frozenset({"ActivityIndicator", "ProgressIndicator"})
+_BUSY_LABEL_RE = re.compile(r"^(?:загрузка|загружается|подождите|loading|please wait|in progress)", re.IGNORECASE)
+
+
+def _shows_busy(tree: list[dict]) -> bool:
+    """A spinner, progress bar or «Loading…» text on screen."""
+    for el in tree or ():
+        if el.get("obscured"):
+            continue
+        if el.get("type") in _BUSY_TYPES:
+            return True
+        if _BUSY_LABEL_RE.match((el.get("label") or el.get("value") or "").strip()):
+            return True
+    return False
 
 # PIN keypads: digits are never explored one by one — a few random codes
 # can lock a test account. The PIN from test data («pin») is entered as a
@@ -392,6 +411,11 @@ class ExplorationEngine:
         self._left_app_count = 0
         self._last_idle_tap: tuple[str, str, float] | None = None
         self._app_switch_retries: dict[tuple[str, str], int] = {}
+        # (screen, final fingerprint, action, time) of the last tap that
+        # changed nothing; see _late_effect_seen.
+        self._last_outcome: tuple | None = None
+        self._last_poll_fp: str | None = None
+        self._late_effect_handled = False
 
         # PUCT selector and Go-Explore archive are the brains of the loop.
         # Both are stateful and live for the duration of one engine run.
@@ -678,6 +702,19 @@ class ExplorationEngine:
                     await self._explore_text_field(element)
                 else:
                     await self._explore_tap(element)
+
+                if self._late_effect_handled:
+                    # The previous tap's effect showed up before this one
+                    # was made (see _late_effect_seen): this element stays
+                    # untried; only the screen we are on now is registered.
+                    self._late_effect_handled = False
+                    cur = self.current_screen_id
+                    if cur in self.graph.nodes:
+                        await self._on_screen_landed(
+                            self.graph.nodes[cur], is_new=cur not in known_before, step=step
+                        )
+                    self._update_archive_for(before_screen)
+                    continue
 
                 after_screen = self.current_screen_id
                 self._recent_history.append(
@@ -1154,8 +1191,14 @@ class ExplorationEngine:
             x = int(frame.get("x", 0) + frame.get("width", 0) / 2)
             y = int(frame.get("y", 0) + frame.get("height", 0) / 2)
 
-        # The screen as it is just before the tap, to tell its outcome by.
-        before_fp = native_fingerprint(await self._peek(fresh=False))
+        # The screen as it is just before the tap, to tell its outcome by:
+        # read afresh, so an effect of the previous tap that came after its
+        # outcome window is seen here and not blamed on this tap.
+        pre = await self._peek(fresh=True)
+        before_fp = native_fingerprint(pre)
+        if await self._late_effect_seen(before_fp, before_screen):
+            self._late_effect_handled = True
+            return
         print(f"    Tapping {element.label!r} at ({x}, {y})...", flush=True)
         try:
             result = None
@@ -1258,6 +1301,7 @@ class ExplorationEngine:
 
         if new_node.screen_id == before_screen:
             self._last_idle_tap = (before_screen, aid, _clock())
+            self._last_outcome = (before_screen, self._last_poll_fp, action, _clock())
             # A switch flipping in place is its normal behaviour, not a
             # sign of being stuck. Counting it (testbed run 5) tripped
             # MAX_STUCK_COUNT on Settings and wrote off «Выйти» and
@@ -1267,6 +1311,7 @@ class ExplorationEngine:
             print(f"    -> Same screen (self-loop)")
         else:
             self._last_idle_tap = None
+            self._last_outcome = None
             self._stuck_count = 0
             print(
                 f"    -> {'NEW' if is_new else 'Known'} screen: "
@@ -1823,6 +1868,46 @@ class ExplorationEngine:
                 return
             previous = fp
 
+    async def _late_effect_seen(self, before_fp: str, before_screen: str | None) -> bool:
+        """The last tap here changed nothing in its window, and the screen has
+        changed since: that tap's effect came late. It is recorded as the last
+        tap's transition, and the tap about to be made is not made.
+
+        Keeps the idle window short (OUTCOME_IDLE_S) without blaming a late
+        transition on the next tap: a fixed 2.2-3.5 s window cost ~2 s on
+        every self-loop, 28% of Wikipedia's steps.
+        """
+        last = self._last_outcome
+        if (
+            last is None or last[0] != before_screen or last[1] is None
+            or before_fp == last[1] or _clock() - last[3] > LATE_APP_SWITCH_S
+        ):
+            return False
+        left_before = self._left_app_count
+        node = await self._capture_screen()
+        if self._left_app_count > left_before:
+            # Another app opened late and we came back: nothing to tap
+            # until the screen is read again on the next step.
+            print("    -> The last tap opened another app late; not tapping now", flush=True)
+            self._last_outcome = None
+            self.current_screen_id = node.screen_id
+            self.graph.add_node(node)
+            return True
+        if not self._differs(node, before_screen):
+            return False
+        self._last_outcome = None
+        self._last_idle_tap = None
+        self.graph.add_node(node)
+        self.graph.add_edge(GraphEdge(
+            source_screen_id=last[0], target_screen_id=node.screen_id, action=last[2], notes="late",
+        ))
+        print(
+            f"    -> {last[2].target_label!r} led to {node.name!r} late; recorded, this tap waits",
+            flush=True,
+        )
+        self.current_screen_id = node.screen_id
+        return True
+
     async def _capture_initial_screen(self) -> ScreenNode:
         """The app's first screen with something to act on.
 
@@ -1917,29 +2002,36 @@ class ExplorationEngine:
         before_fp: str,
         idle_max_s: float | None = None,
     ) -> ScreenNode:
-        idle_window = OUTCOME_MAX_S if idle_max_s is None else idle_max_s
+        idle_window = OUTCOME_IDLE_S if idle_max_s is None else idle_max_s
         idle_deadline = _clock() + idle_window
         change_deadline = _clock() + OUTCOME_MAX_S
         reads_left = max(3, round(OUTCOME_MAX_S / OUTCOME_POLL_S) + 1)
 
         idle_delay = OUTCOME_POLL_S
         await asyncio.sleep(OUTCOME_POLL_S)
-        fp = native_fingerprint(await self._peek())
+        tree = await self._peek()
+        fp = native_fingerprint(tree)
         while True:
             reads_left -= 1
             if fp != before_fp:
                 await asyncio.sleep(OUTCOME_POLL_S)
-                again = native_fingerprint(await self._peek())
+                tree = await self._peek()
+                again = native_fingerprint(tree)
                 reads_left -= 1
                 if again == fp or _clock() >= change_deadline or reads_left <= 0:
                     break
                 fp = again
                 continue
+            if _clock() >= idle_deadline and _shows_busy(tree) and idle_deadline < change_deadline:
+                # A spinner or «Loading…»: the app is still answering.
+                idle_deadline = change_deadline
             if _clock() >= idle_deadline or reads_left <= 0:
                 break
             idle_delay = min(idle_delay * OUTCOME_POLL_GROWTH, OUTCOME_POLL_MAX_S)
             await asyncio.sleep(idle_delay)
-            fp = native_fingerprint(await self._peek())
+            tree = await self._peek()
+            fp = native_fingerprint(tree)
+        self._last_poll_fp = fp
         # The last poll has just read the settled screen: no second read
         # unless it left a web page out.
         node = await self._capture_screen(reuse=True)

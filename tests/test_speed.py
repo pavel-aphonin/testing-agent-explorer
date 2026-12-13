@@ -371,7 +371,7 @@ async def test_polls_skip_web_pages_and_the_screen_is_read_in_full_once(tmp_path
 
 
 async def test_a_native_poll_still_waits_out_a_tap_without_effect(tmp_path, monkeypatch):
-    from explorer.engine import OUTCOME_MAX_S, native_fingerprint
+    from explorer.engine import OUTCOME_IDLE_S, OUTCOME_MAX_S, native_fingerprint
 
     clock = _clocked(monkeypatch)
     controller = _AxeLike(tree=HOME, screens=[HOME])
@@ -382,7 +382,57 @@ async def test_a_native_poll_still_waits_out_a_tap_without_effect(tmp_path, monk
     node = await engine._await_outcome(home.screen_id, native_fingerprint(HOME))
 
     assert node.screen_id == home.screen_id
+    assert OUTCOME_IDLE_S <= clock["t"] < OUTCOME_MAX_S
+
+
+async def test_a_spinner_keeps_the_window_open(tmp_path, monkeypatch):
+    from explorer.engine import OUTCOME_MAX_S, native_fingerprint
+
+    clock = _clocked(monkeypatch)
+    busy = _app("Testbed", _button("Профиль", 200), _button("Счета", 260),
+                {"type": "ActivityIndicator", "label": "In progress", "test_id": "", "enabled": True,
+                 "frame": {"x": 180, "y": 400, "width": 40, "height": 40}})
+    controller = _AxeLike(tree=HOME, screens=[busy])
+    engine = _engine(tmp_path, controller)
+    engine.graph.add_node(await engine._capture_screen())
+    await engine._await_outcome("x", native_fingerprint(busy))
     assert clock["t"] >= OUTCOME_MAX_S
+
+
+async def test_a_late_transition_is_given_to_the_tap_that_caused_it(tmp_path, monkeypatch):
+    # The idle window is short now; a transition that shows up after it is
+    # seen just before the next tap and recorded for the previous one.
+    from explorer.controller import TapResult
+
+    _clocked(monkeypatch)
+
+    class _Slow(_AxeLike):
+        n_taps = 0
+        late = False
+
+        async def get_ui_elements(self, reuse=False, web=True):
+            return PROFILE if self.late else HOME
+
+        async def tap_at(self, x, y):
+            self.n_taps += 1
+            return TapResult()
+
+    controller = _Slow(tree=HOME, screens=[HOME])
+    engine = _engine(tmp_path, controller)
+    home = await engine._capture_screen()
+    engine.graph.add_node(home)
+    engine.current_screen_id = home.screen_id
+    profile_btn, accounts_btn = home.interactive_elements
+
+    await engine._explore_tap(profile_btn)
+    assert engine.current_screen_id == home.screen_id  # nothing in the window
+    controller.late = True  # the transition shows up now, after the window
+    await engine._explore_tap(accounts_btn)
+
+    assert controller.n_taps == 1  # the second tap was not made
+    late = [e for e in engine.graph.edges if e.notes == "late"]
+    assert [(e.action.target_label, e.target_screen_id != home.screen_id) for e in late] == [("Профиль", True)]
+    assert accounts_btn.label in {el.label for el in engine.graph.get_unexplored_actions(home.screen_id)}
 
 
 async def test_a_native_poll_waits_for_a_changed_screen_to_hold(tmp_path, monkeypatch):
