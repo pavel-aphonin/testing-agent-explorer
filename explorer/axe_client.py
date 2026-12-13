@@ -1162,8 +1162,7 @@ class AXeExplorerClient:
                 if web_content.hollow_areas(roots, self._width, self._height):
                     snap = await self._web_snapshot()
                     if snap is not None:
-                        page_hash, expected = snap
-                        page_key = (page_hash, tuple(expected))
+                        page_key, expected = snap
                 added = await web_content.fill_hollow_areas(
                     roots, self._probe_point, self._width, self._height,
                     expected=expected, page_key=page_key,
@@ -1192,15 +1191,15 @@ class AXeExplorerClient:
             logger.warning(f"AXe JSON parse error: {e}")
             return []
 
-    async def _web_snapshot(self) -> tuple[str, list[str]] | None:
-        """Labels of the web controls on screen from one AXe agent snapshot."""
+    async def _web_snapshot(self) -> tuple[tuple, list[str] | None] | None:
+        """Page cache key and optional web control labels from one AXe agent snapshot."""
         code, stdout, _ = await _run(
             [AXE, "describe-ui", "--agent", "--web", "--view", "reading", "--udid", self._udid],
             timeout=DESCRIBE_UI_TIMEOUT_S,
         )
         if code != 0:
             return None
-        return web_content.parse_agent_snapshot(stdout)
+        return web_content.parse_agent_snapshot_with_key(stdout)
 
     async def _probe_point(self, x: int, y: int) -> dict | None:
         """The element at a point; reaches into web pages, which the full

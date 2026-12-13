@@ -62,9 +62,16 @@ PAGE_CACHE_SECONDS = 120.0
 _page_cache: dict[tuple, tuple[float, list[dict]]] = {}
 
 
-def parse_agent_snapshot(stdout: str) -> tuple[str, list[str]] | None:
-    """(screen hash, web control labels) from ``axe describe-ui --agent --web``
-    output; None when it cannot be read."""
+def parse_agent_snapshot_with_key(stdout: str) -> tuple[tuple, list[str] | None] | None:
+    """((screenHash, len(rows), head_rows), expected_labels_or_None) from
+    ``axe describe-ui --agent --web`` output.
+
+    Even when the agent snapshot is truncated (long Wikipedia/NetNewsWire
+    articles) or has an unlabelled web icon button (Ionic schedule), its
+    ``screenHash`` + row prefix uniquely identifies the page for ``_page_cache``
+    while ``expected=None`` tells ``scan`` to probe the full grid once on the
+    first visit so nothing is missed.
+    """
     import json
 
     try:
@@ -76,16 +83,31 @@ def parse_agent_snapshot(stdout: str) -> tuple[str, list[str]] | None:
     if not isinstance(cap, dict):
         return None
     rows = cap.get("rows") or cap.get("targets")
-    if not isinstance(rows, list) or cap.get("truncated"):
+    if not isinstance(rows, list):
         return None
-    labels = []
+    screen_hash = str(cap.get("screenHash") or "")
+    complete = not bool(cap.get("truncated"))
+    labels: list[str] = []
     for row in rows:
         parts = str(row).split("|")
         if parts and parts[0].startswith("w") and len(parts) >= 4:
             if not parts[3].strip():
-                return None  # an unlabelled control can only be found by the full grid
-            labels.append(parts[3])
-    return str(cap.get("screenHash") or ""), labels
+                complete = False
+            else:
+                labels.append(parts[3])
+    if not complete and not screen_hash:
+        return None
+    page_key = (screen_hash, len(rows), tuple(str(r) for r in rows[:32]))
+    return page_key, (labels if complete else None)
+
+
+def parse_agent_snapshot(stdout: str) -> tuple[str, list[str]] | None:
+    """(screen hash, web control labels) from ``axe describe-ui --agent --web``
+    output; None when incomplete or unreadable."""
+    parsed = parse_agent_snapshot_with_key(stdout)
+    if parsed is None or parsed[1] is None:
+        return None
+    return str(parsed[0][0]), parsed[1]
 
 
 def forget() -> None:
@@ -109,6 +131,25 @@ def _has_content(node: dict) -> bool:
     return False
 
 
+_MODAL_CONTROL_TYPES = frozenset({
+    "Button", "TextField", "SecureTextField", "Switch", "CheckBox", "Link",
+})
+_KEYBOARD_IDS = frozenset({"SystemInputAssistantView", "inputView", "UIKeyboardLayoutStar Preview"})
+
+
+def _iter_desc(node: dict):
+    for ch in node.get("children", []):
+        if isinstance(ch, dict):
+            yield ch
+            yield from _iter_desc(ch)
+
+
+def _is_kb_window(node: dict) -> bool:
+    if node.get("AXUniqueId") in _KEYBOARD_IDS:
+        return True
+    return any(d.get("AXUniqueId") in _KEYBOARD_IDS for d in _iter_desc(node))
+
+
 def hollow_areas(roots: list, width: float, height: float) -> list[dict]:
     """Scroll views covering a fair part of the screen with no content."""
     found: list[dict] = []
@@ -130,7 +171,19 @@ def hollow_areas(roots: list, width: float, height: float) -> list[dict]:
     for root in roots:
         # SpringBoard (home screen, system alerts) has a blank root label;
         # outside the app there is no page of the app's to read.
-        if isinstance(root, dict) and (root.get("AXLabel") or "").strip():
+        if not (isinstance(root, dict) and (root.get("AXLabel") or "").strip()):
+            continue
+        if root.get("type") == "Application":
+            children = [c for c in root.get("children", []) if isinstance(c, dict) and not _is_kb_window(c)]
+            with_controls = [
+                i for i, c in enumerate(children)
+                if any(d.get("type") in _MODAL_CONTROL_TYPES for d in _iter_desc(c))
+            ]
+            covered = set(with_controls[:-1])
+            for i, c in enumerate(children):
+                if i not in covered:
+                    walk(c)
+        else:
             walk(root)
     return found
 
@@ -275,7 +328,7 @@ async def fill_hollow_areas(
             if elements:
                 confirmed = fresh and cached[1] == elements
                 _cache[key] = (time.monotonic(), elements, confirmed)
-                if page_key is not None and expected is not None and _labels_found(elements, expected):
+                if page_key is not None and (expected is None or _labels_found(elements, expected)):
                     _page_cache[(page_key, key)] = (time.monotonic(), elements)
         area.setdefault("children", []).extend(elements)
         added += len(elements)

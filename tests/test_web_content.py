@@ -341,3 +341,33 @@ def test_agent_snapshots_never_go_over_serve():
 
     s = AxeServe("/bin/axe", "SIM")
     assert not s.eligible(["/bin/axe", "describe-ui", "--agent", "--web", "--view", "reading", "--udid", "SIM"])
+
+
+async def test_truncated_or_unlabelled_page_still_caches_full_grid_by_screen_hash():
+    # Ionic schedule (unlabelled icon button) and Wikipedia articles (truncated):
+    # first read probes full grid (expected=None), subsequent reads reuse _page_cache.
+    unlabelled = json.loads(AGENT_OK)
+    unlabelled["data"]["capture"]["rows"].append("w2|tap|button||")
+    parsed = web_content.parse_agent_snapshot_with_key(json.dumps(unlabelled))
+    assert parsed is not None
+    page_key, expected = parsed
+    assert expected is None
+
+    calls = []
+
+    async def probe(x, y):
+        calls.append((x, y))
+        return LINK if 220 < y < 260 else _node("Group", frame=(0, 154, 402, 686))
+
+    await web_content.fill_hollow_areas(_app(_web_view()), probe, 402, 874, expected=expected, page_key=page_key)
+    first = len(calls)
+    web_content.forget()
+    added = await web_content.fill_hollow_areas(_app(_web_view()), probe, 402, 874, expected=expected, page_key=page_key)
+    assert first > 0 and len(calls) == first and added == 1
+
+
+def test_modal_sheet_covering_webview_skips_background_hollow_area():
+    bg_window = _node("Group", children=[_node("Button", "Next Article"), _web_view()])
+    modal_sheet = _node("Sheet", children=[_node("Button", "Done")])
+    roots = [_node("Application", "NetNewsWire", children=[bg_window, modal_sheet])]
+    assert web_content.hollow_areas(roots, 402, 874) == []
