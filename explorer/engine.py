@@ -2660,8 +2660,15 @@ class ExplorationEngine:
             self._differs(node, before) and node.screen_id not in self.graph.nodes
             and len(node.interactive_elements) <= 1
         ):
+            prev_shot = node.screenshot_b64
             await asyncio.sleep(SPARSE_SCREEN_RECHECK_DELAY_S)
-            node = await self._capture_screen()
+            again = await self._capture_screen_once(skip_screenshot=bool(prev_shot))
+            if again.screen_id == node.screen_id:
+                if prev_shot and not again.screenshot_b64:
+                    again.screenshot_b64 = prev_shot
+                node = again
+            else:
+                node = await self._capture_screen(reuse=True)
         return node
 
     async def _capture_settled_screen(self, before: str | None = None) -> ScreenNode:
