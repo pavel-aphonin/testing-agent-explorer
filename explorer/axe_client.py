@@ -1237,7 +1237,7 @@ class AXeExplorerClient:
         # at 3.0 s forced a 37-point uncached grid scan (~9.7 s) + rescan.
         code, stdout, _ = await _run(
             [AXE, "describe-ui", "--agent", "--web", "--view", "reading", "--udid", self._udid],
-            timeout=max(DESCRIBE_UI_TIMEOUT_S, 5.0),
+            timeout=max(DESCRIBE_UI_TIMEOUT_S, 7.5),
         )
         if code != 0:
             return None

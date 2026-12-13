@@ -2748,10 +2748,30 @@ class ExplorationEngine:
             return False
         self._last_outcome = None
         self._recent_idle = []
+        if self.coordinator is not None:
+            node = await self.coordinator.publish_node(node, self.worker_id)
         self.graph.add_node(node)
-        self.graph.add_edge(GraphEdge(
+        late_edge = GraphEdge(
             source_screen_id=last[0], target_screen_id=node.screen_id, action=last[2], notes="late",
-        ))
+        )
+        self.graph.add_edge(late_edge)
+        if self.coordinator is not None:
+            await self.coordinator.publish_edge(late_edge, self.worker_id)
+        try:
+            await self._emit_edge(
+                step=self.step_idx,
+                source=last[0],
+                target=node.screen_id,
+                action_type=last[2].action_type,
+                success=True,
+                custom_label=last[2].target_label,
+                llm_reasoning=(
+                    f"Зафиксирован отложенный переход по элементу «{last[2].target_label or '—'}» "
+                    f"на экран «{node.name or node.screen_id[:8]}»."
+                ),
+            )
+        except Exception:
+            pass
         print(
             f"    -> {last[2].target_label!r} led to {node.name!r} late; recorded, this tap waits",
             flush=True,
