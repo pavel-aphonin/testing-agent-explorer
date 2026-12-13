@@ -405,12 +405,12 @@ _MAX_SCROLL_SWIPES = 14
 _CAROUSEL_EDGE_PT = 40
 # Sideways swipes stay below UIKit momentum-flick velocity (~150 pt/s): at 1.0 s
 # a 100–160 pt drag moves smoothly without flinging past the card, saving 1 s/swipe.
-_CAROUSEL_SWIPE_DURATION_S = "1.0"
+_CAROUSEL_SWIPE_DURATION_S = "2.0"
 # After a swipe the target is read until two reads agree (see _read_until_still).
-_SWIPE_STILL_POLL_S = 0.06
-_SWIPE_STILL_MAX_S = 1.2
-_SCROLL_SWIPE_DURATION_S = "0.22"
-_SCROLL_SETTLE_S = 0.15
+_SWIPE_STILL_POLL_S = 0.12
+_SWIPE_STILL_MAX_S = 1.5
+_SCROLL_SWIPE_DURATION_S = "0.35"
+_SCROLL_SETTLE_S = 0.25
 _MIN_SCROLL_SWIPE_PT = 60
 # A swipe that moves the element less than this hit the end of the content.
 _SCROLL_NO_MOVE_PT = 4

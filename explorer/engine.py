@@ -111,21 +111,20 @@ SET_TEXT_TIMEOUT_S = 60
 # A screen not yet in the graph is re-captured after this delay and
 # accepted once two captures agree (see _capture_settled_screen).
 NEW_SCREEN_RECHECKS = 3
-NEW_SCREEN_RECHECK_DELAY_S = 0.18
-SPARSE_SCREEN_RECHECK_DELAY_S = 0.40
+NEW_SCREEN_RECHECK_DELAY_S = 0.40
+SPARSE_SCREEN_RECHECK_DELAY_S = 0.75
 
-# After a tap the screen is polled instead of waited for: most taps land
-# within 150-250 ms, while external app switches («Открыть настройки iOS»)
-# are caught across steps via _late_effect_seen / _lost_to_late_switch.
-OUTCOME_POLL_S = 0.07
-STABLE_POLL_S = 0.07
-OUTCOME_MAX_S = 2.0
-# A tap that changed nothing and shows no spinner is a self-loop after this
-# long; a late effect is caught before the next tap (_late_effect_seen).
-OUTCOME_IDLE_S = 0.34
-OUTCOME_FAST_IDLE_MAX_S = 0.20
+# UIKit push/pop layout passes update the AX tree every ~140-160 ms; polling
+# at 0.16 s avoids reading the same mid-transition frame twice (0 duplicates).
+# Idle self-loops cut off after 1-2 polls (0.30-0.56 s) and rely on
+# _late_effect_seen / _lost_to_late_switch for delayed effects.
+OUTCOME_POLL_S = 0.16
+STABLE_POLL_S = 0.16
+OUTCOME_MAX_S = 2.2
+OUTCOME_IDLE_S = 0.56
+OUTCOME_FAST_IDLE_MAX_S = 0.30
 OUTCOME_POLL_GROWTH = 1.35
-OUTCOME_POLL_MAX_S = 0.35
+OUTCOME_POLL_MAX_S = 0.50
 ROLE_CALL_TIMEOUT_S = 3.5
 # A tap that changed nothing may still open another app this long after it.
 LATE_APP_SWITCH_S = 12.0
@@ -2368,17 +2367,19 @@ class ExplorationEngine:
             y = int(frame.get("y", 0) + frame.get("height", 0) / 2)
             print(f"    [auto-dismiss] Tapping '{label}' at ({x}, {y})", flush=True)
             try:
+                alert_fp = native_fingerprint(elements)
                 await asyncio.wait_for(self.controller.tap_at(x, y), timeout=5)
-                await asyncio.sleep(0.30)
+                await self._await_stable(max_s=1.2, before_fp=alert_fp)
                 # This capture must not re-enter the handler if the alert
                 # is still up; the next step will try again.
                 outer, self._dismissing_popup = self._dismissing_popup, True
                 try:
-                    new_node = await self._capture_screen()
+                    new_node = await self._capture_screen(reuse=True)
                 finally:
                     self._dismissing_popup = outer
-                self.current_screen_id = new_node.screen_id
-                self.graph.add_node(new_node)
+                if not self._app_label or (new_node.app_label or "").strip() == self._app_label:
+                    self.current_screen_id = new_node.screen_id
+                    self.graph.add_node(new_node)
             except Exception as exc:
                 print(f"    [auto-dismiss] Failed: {exc}", flush=True)
             return
