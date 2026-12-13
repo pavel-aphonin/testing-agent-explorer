@@ -275,12 +275,21 @@ class RealExecutor:
                 from explorer.llm_client import LLMClient, LLMPriorProvider
 
                 llm = LLMClient(base_url=llm_url, model_name=llm_model)
+                # In HYBRID mode the AX tree already supplies structured labels
+                # and ScreenParser handles 0-element canvases on demand; skipping
+                # full-screen PNG attachments on every new screen avoids ~0.7s
+                # simctl screenshot overhead + 1000-token vision prefill stalls.
+                use_vision = (
+                    mode_config.vision_enabled
+                    if mode is ExplorationMode.AI
+                    else os.environ.get("TA_HYBRID_VISION", "0").strip().lower() in ("1", "true", "yes", "on")
+                )
                 prior_provider = LLMPriorProvider(
-                    llm, vision_enabled=mode_config.vision_enabled
+                    llm, vision_enabled=use_vision
                 )
                 logger.info(
                     "LLM prior provider enabled (mode=%s, vision=%s, url=%s, model=%s)",
-                    mode.value, mode_config.vision_enabled, llm_url, llm_model,
+                    mode.value, use_vision, llm_url, llm_model,
                 )
             except Exception:
                 logger.exception("LLM prior provider failed — uniform priors")
@@ -464,10 +473,7 @@ class RealExecutor:
                 mirror_log_path = Path("/tmp") / "ta-sim-mirror.log"
                 if Path(mirror_bin).exists():
                     # Wait for the simulator window to appear before binding.
-                    # ScreenCaptureKit needs an existing on-screen window;
-                    # SimMirror exits immediately if it can't find one. Two
-                    # seconds is enough on M2 — adjust if you see it racing.
-                    await asyncio.sleep(2.0)
+                    await asyncio.sleep(1.0)
                     try:
                         mirror_log = mirror_log_path.open("w")
                         # SimMirror defaults to binding 127.0.0.1
@@ -849,7 +855,10 @@ class RealExecutor:
 
             try:
                 result = await loop.run()
-                logger.info("Loop result: %s", result)
+                logger.info(
+                    "Loop result: %s",
+                    result.stats() if hasattr(result, "stats") else type(result).__name__,
+                )
                 if isinstance(result, AppGraph):
                     export_all(result, str(output_dir))
                     snap = timing.snapshot()

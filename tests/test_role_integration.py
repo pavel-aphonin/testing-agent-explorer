@@ -202,3 +202,69 @@ async def test_screen_parser_synthesizes_actions_on_canvas_screen(monkeypatch, t
     assert len(node.interactive_elements) == 1
     assert node.interactive_elements[0].label == "canvas_region_1"
     assert tapped == [(200, 440)]
+
+
+async def test_slow_priors_and_benign_safety_do_not_block_step_loop(monkeypatch, tmp_path: Path):
+    import asyncio
+    import time
+
+    real_sleep = asyncio.sleep
+
+    async def fast_engine_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr("explorer.engine.asyncio.sleep", fast_engine_sleep)
+
+    tapped: list[tuple[int, int]] = []
+    screen_els = [
+        {"type": "Application", "label": "FastApp", "frame": {"x": 0, "y": 0, "width": 400, "height": 850}},
+        _el("Button", "Delete Account", 160),
+        _el("Button", "Open Schedule", 220),
+    ]
+
+    class _Ctrl:
+        scan_web_content = False
+        scroll_stuck = False
+
+        async def get_ui_elements(self, reuse: bool = False, web: bool = True):
+            return screen_els
+
+        async def take_screenshot(self) -> str:
+            return ""
+
+        async def tap_at(self, x: int, y: int):
+            from explorer.controller import TapResult
+            tapped.append((x, y))
+            return TapResult()
+
+    class _SlowSafety:
+        async def check(self, action_description: str, screen_context: str = ""):
+            if "Delete Account" in action_description:
+                await real_sleep(0.05)
+                return _Verdict(safe=False, categories=["S1"])
+            await real_sleep(0.35)
+            return _Verdict(safe=True, categories=[])
+
+    async def slow_priors(node):
+        await real_sleep(0.35)
+        return {f"tap|{el.label}|{el.test_id}|20,{int(el.frame['y'])}": 0.8 for el in node.interactive_elements}
+
+    eng = ExplorationEngine(
+        controller=_Ctrl(),
+        app_bundle_id="org.fast",
+        output_dir=str(tmp_path),
+        mode=ExplorationMode.HYBRID,
+        max_steps=2,
+        prior_provider=slow_priors,
+        agents={"safety": _SlowSafety()},
+    )
+    t0 = time.monotonic()
+    graph = await eng.run()
+    elapsed = time.monotonic() - t0
+    # Risky "Delete Account" was still synchronously blocked before tap_at:
+    assert not any(155 <= y <= 205 for _, y in tapped)
+    assert any("blocked_by_safety:S1" == e.notes for e in graph.edges)
+    # Benign "Open Schedule" was tapped without waiting serially for priors + safety:
+    assert any(215 <= y <= 265 for _, y in tapped)
+    assert elapsed < 0.65
+

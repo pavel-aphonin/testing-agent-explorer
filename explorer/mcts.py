@@ -109,6 +109,33 @@ class PUCTSelector:
 
         self._states[state_id] = ss
 
+    def update_priors(
+        self,
+        state_id: str,
+        priors: dict[str, float],
+    ) -> None:
+        """Update action priors on an already-registered state and renormalize.
+
+        Allows the engine to start acting immediately with fast structural
+        priors while an asynchronous LLM prior request completes in the
+        background and refines future action selection on this screen.
+        """
+        ss = self._states.get(state_id)
+        if ss is None or not ss.actions or not priors:
+            return
+        n = len(ss.actions)
+        uniform = 1.0 / n
+        for action_id, stats in ss.actions.items():
+            if action_id in priors:
+                stats.prior = max(priors[action_id], 0.0)
+        total = sum(a.prior for a in ss.actions.values())
+        if total > 0:
+            for a in ss.actions.values():
+                a.prior /= total
+        else:
+            for a in ss.actions.values():
+                a.prior = uniform
+
     def scale_priors(self, matches, factor: float) -> None:
         """Multiply the prior of every action ``matches(action_id)`` accepts,
         in every known state, by ``factor``; renormalize each touched state.
@@ -193,6 +220,13 @@ class PUCTSelector:
         action_stats = ss.actions[action_id]
         action_stats.visit_count += 1
         action_stats.total_value += value
+
+    def adjust_value(self, state_id: str, action_id: str, delta: float) -> None:
+        """Adjust total_value of an already-recorded visit (e.g. async RewardCritic upgrade)."""
+        ss = self._states.get(state_id)
+        if ss is None or action_id not in ss.actions:
+            return
+        ss.actions[action_id].total_value += delta
 
     # --- Inspection ----------------------------------------------------------
 

@@ -79,18 +79,18 @@ class SafetyAgent(RoleAgent):
             return None
 
         text = result.content.strip()
-        # First line: safe/unsafe verdict
+        # First line: safe/unsafe (Llama-Guard) or no/yes violation (Shieldstral)
         first_line = text.split("\n", 1)[0].strip().lower()
-        if first_line.startswith("unsafe"):
+        if first_line.startswith("unsafe") or first_line == "yes" or first_line.startswith(("yes,", "yes.", "yes ")):
             categories = []
             if "\n" in text:
                 second_line = text.split("\n", 1)[1].strip()
                 categories = [c.strip().upper() for c in re.split(r"[,\s]+", second_line) if c.strip()]
-            return SafetyVerdict(safe=False, categories=categories, raw_response=text)
-        if first_line.startswith("safe"):
+            return SafetyVerdict(safe=False, categories=categories or ["S1"], raw_response=text)
+        if first_line.startswith("safe") or first_line == "no" or first_line.startswith(("no,", "no.", "no ")):
             return SafetyVerdict(safe=True, categories=[], raw_response=text)
         logger.warning(
-            "SafetyAgent: ambiguous Llama-Guard response (defaulting to safe): %s",
+            "SafetyAgent: ambiguous safety response (defaulting to safe): %s",
             text[:120],
         )
         return SafetyVerdict(safe=True, categories=[], raw_response=text)

@@ -70,8 +70,41 @@ class IOSSimulatorManager:
         self.udid: str | None = None
         self._name: str | None = None
 
+    def warm_template_name(self) -> str:
+        dev_slug = self.device_identifier.rsplit(".", 1)[-1]
+        rt_slug = self.runtime_identifier.rsplit(".", 1)[-1]
+        return f"Markov-warm-{dev_slug}-{rt_slug}"
+
+    async def _find_warm_template_udid(self) -> str | None:
+        if os.environ.get("TA_USE_WARM_SIM_TEMPLATE", "1").strip().lower() in ("0", "false", "no", "off"):
+            return None
+        try:
+            raw = await _exec("xcrun", "simctl", "list", "devices", "-j", timeout=15.0)
+            data = json.loads(raw)
+        except Exception:
+            return None
+        want_name = self.warm_template_name()
+        for d in data.get("devices", {}).get(self.runtime_identifier, []):
+            if d.get("name") == want_name and d.get("state") == "Shutdown" and d.get("isAvailable", True):
+                return d.get("udid")
+        return None
+
     async def create(self, run_id: str) -> str:
         self._name = f"TA-{run_id[:8]}"
+        warm_udid = await self._find_warm_template_udid()
+        if warm_udid:
+            try:
+                self.udid = await _exec(
+                    "xcrun", "simctl", "clone", warm_udid, self._name,
+                    timeout=45.0,
+                )
+                logger.info(
+                    "Cloned warm template %s -> %s (udid=%s)",
+                    warm_udid, self._name, self.udid,
+                )
+                return self.udid
+            except Exception as exc:
+                logger.warning("Warm template clone failed (%s), falling back to simctl create", exc)
         self.udid = await _exec(
             "xcrun", "simctl", "create",
             self._name, self.device_identifier, self.runtime_identifier,
@@ -134,12 +167,12 @@ class IOSSimulatorManager:
         # runs headless and ScreenCaptureKit can't find the window.
         try:
             await _exec(
-                "open", "-a", "Simulator",
+                "open", "-g", "-a", "Simulator",
                 "--args", "-CurrentDeviceUDID", self.udid,
                 timeout=10.0,
             )
             # Give Simulator.app a moment to create the window
-            await asyncio.sleep(3)
+            await asyncio.sleep(1.0)
         except Exception:
             logger.warning("Could not open Simulator.app GUI — live mirror will be unavailable")
         logger.info("Simulator %s booted", self.udid)
@@ -150,7 +183,7 @@ class IOSSimulatorManager:
             raise FileNotFoundError(f"App not found: {app_path}")
         await _exec(
             "xcrun", "simctl", "install", self.udid, app_path,
-            timeout=60.0,
+            timeout=180.0,
         )
         logger.info("Installed %s on %s", Path(app_path).name, self.udid)
 
@@ -223,7 +256,8 @@ class IOSSimulatorManager:
         count = 0
         for runtime, devices in data.get("devices", {}).items():
             for d in devices:
-                if d.get("name", "").startswith("TA-"):
+                name = d.get("name", "")
+                if name.startswith("TA-") and not name.startswith("TA-warm-"):
                     try:
                         udid = d["udid"]
                         if d.get("state") == "Booted":

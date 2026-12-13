@@ -129,7 +129,7 @@ OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.65
 ROLE_CALL_TIMEOUT_S = 3.5
 # A tap that changed nothing may still open another app this long after it.
-LATE_APP_SWITCH_S = 6.0
+LATE_APP_SWITCH_S = 12.0
 # The first screen is read until it offers actions (see _capture_initial_screen).
 INITIAL_SCREEN_MAX_S = 90.0
 INITIAL_SCREEN_POLL_S = 1.0
@@ -219,6 +219,25 @@ _SYSTEM_UI_TRIGGER_RE = re.compile(
     r"|photo library|choose (photo|from library|file)|take (a )?photo|\bcamera\b|\bshare\b",
     re.IGNORECASE,
 )
+
+# Actions whose labels/test_ids look potentially destructive, financial, or
+# session-ending MUST still wait synchronously for SafetyGuard before tapping
+# when no cached verdict has arrived yet; benign navigation taps are audited
+# asynchronously without stalling the step loop.
+_RISKY_ACTION_RE = re.compile(
+    r"delete|remove|erase|destroy|wipe|reset|close\s*account|deactivate|terminate"
+    r"|logout|log\s*out|sign\s*out|pay\b|payment|transfer|purchase|buy\b|checkout|order\b|send\b|confirm"
+    r"|удал|стерет|сброс|закрыть\s*сч[её]т|деактив|выйти|выход|оплат|плат[её]ж|перевод|перевест|купи|покуп|отправ|подтверд",
+    re.IGNORECASE,
+)
+
+
+async def _yield_once() -> None:
+    """Yield one event-loop turn without calling asyncio.sleep (safe under test monkeypatches)."""
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    loop.call_soon(fut.set_result, None)
+    await fut
 
 
 # Without priors PUCT breaks ties in AX-tree order — top to bottom — so the
@@ -335,6 +354,7 @@ class ExplorationEngine:
         self._critic_scores: dict[tuple[str, str], float] = {}
         self._screen_contexts: dict[str, str] = {}
         self._recent_history: list[str] = []
+        self._bg_role_tasks: set[asyncio.Task] = set()
         # Skip actions that open system UI living outside the app's AX tree
         # (see opens_system_ui).
         self.system_ui_guard = system_ui_guard
@@ -781,6 +801,8 @@ class ExplorationEngine:
                 self._save_checkpoint()
 
         finally:
+            if self._bg_role_tasks:
+                await asyncio.gather(*list(self._bg_role_tasks), return_exceptions=True)
             if self.coordinator is not None:
                 try:
                     await self._sync_coordinator()
@@ -858,6 +880,12 @@ class ExplorationEngine:
             action_id_for(el): el for el in node.interactive_elements
         }
 
+    def _spawn_role_task(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg_role_tasks.add(task)
+        task.add_done_callback(self._bg_role_tasks.discard)
+        return task
+
     async def _on_screen_landed(
         self,
         node: ScreenNode,
@@ -867,50 +895,99 @@ class ExplorationEngine:
     ) -> None:
         """Hook called whenever the engine lands on a screen.
 
-        Handles PUCT registration, parallel async LLM prior + perception role
-        fetching, canvas fallback via ScreenParser, archive update, and the
-        screen_discovered event for live progress streaming.
+        Registers PUCT immediately using structural priors (or synchronous
+        prior_provider) so the exploration loop never stalls on multi-second
+        HTTP LLM calls, while dispatching async LLM priors, ContextIdentifier,
+        and SafetyGuard pre-checks in background tasks.
         """
         if is_new and not node.interactive_elements and "screen_parser" in self.agents:
             await self._enrich_canvas_with_screen_parser(node)
 
-        priors: dict[str, float] | None = None
-        if is_new:
-            tasks = []
-            want_priors = (
-                self.mode_config.use_llm_priors
-                and self.prior_provider is not None
-                and not self.puct.has_state(node.screen_id)
-            )
-            if want_priors:
-                tasks.append(("priors", self._call_prior_provider(node)))
-            if "context" in self.agents and node.screen_id not in self._screen_contexts:
-                tasks.append(("context", self._classify_screen_context(node)))
-            if tasks:
-                results = await asyncio.gather(*(t[1] for t in tasks), return_exceptions=True)
-                for (tag, _), val in zip(tasks, results):
-                    if isinstance(val, Exception):
-                        logger.debug("%s role task failed: %s", tag, val)
-                    elif tag == "priors" and isinstance(val, dict):
-                        priors = val
+        sync_priors: dict[str, float] | None = None
+        async_prior_coro = None
+        if (
+            is_new
+            and self.mode_config.use_llm_priors
+            and self.prior_provider is not None
+            and not self.puct.has_state(node.screen_id)
+        ):
+            try:
+                raw = self.prior_provider(node)
+                if asyncio.iscoroutine(raw):
+                    async_prior_coro = raw
+                elif isinstance(raw, dict):
+                    sync_priors = raw
+            except Exception as exc:
+                logger.debug("priors role task failed: %s", exc)
 
         if not self.puct.has_state(node.screen_id):
             action_ids = [action_id_for(el) for el in node.interactive_elements]
             self.puct.register_state(
-                node.screen_id, action_ids, priors=priors or structural_priors(node, self._visited_tabs)
+                node.screen_id,
+                action_ids,
+                priors=sync_priors or structural_priors(node, self._visited_tabs),
             )
 
         self._rebuild_action_map(node)
         self._update_archive_for(node.screen_id)
 
         if is_new:
+            spawned = False
+            if async_prior_coro is not None:
+                self._spawn_role_task(self._refresh_priors_async(node.screen_id, async_prior_coro))
+                spawned = True
+            if "context" in self.agents and node.screen_id not in self._screen_contexts:
+                self._spawn_role_task(self._classify_screen_context(node))
+                spawned = True
+            if "safety" in self.agents and node.interactive_elements:
+                self._spawn_role_task(self._precheck_screen_safety(node))
+                spawned = True
+            if spawned:
+                await _yield_once()
             await self._emit_screen(node, step=step)
 
-    async def _call_prior_provider(self, node: ScreenNode) -> dict[str, float] | None:
-        raw = self.prior_provider(node)
-        if asyncio.iscoroutine(raw):
-            raw = await asyncio.wait_for(raw, timeout=ROLE_CALL_TIMEOUT_S)
-        return raw if isinstance(raw, dict) else None
+    async def _refresh_priors_async(self, screen_id: str, coro) -> None:
+        try:
+            priors = await asyncio.wait_for(coro, timeout=max(ROLE_CALL_TIMEOUT_S, 10.0))
+        except Exception as exc:
+            logger.debug("priors role task failed: %s", exc)
+            return
+        if isinstance(priors, dict) and priors:
+            self.puct.update_priors(screen_id, priors)
+            self._update_archive_for(screen_id)
+
+    async def _precheck_screen_safety(self, node: ScreenNode) -> None:
+        safety_agent = self.agents.get("safety")
+        if safety_agent is None:
+            return
+        sem = asyncio.Semaphore(4)
+        # Prioritize risky-looking labels first so their verdicts arrive earliest.
+        ordered = sorted(
+            node.interactive_elements,
+            key=lambda el: 0 if _RISKY_ACTION_RE.search(f"{el.label or ''} {el.test_id or ''}") else 1,
+        )
+
+        async def _one(el: ElementSnapshot) -> None:
+            aid = action_id_for(el)
+            cache_key = (node.screen_id, aid)
+            if cache_key in self._safety_verdicts:
+                return
+            async with sem:
+                if cache_key in self._safety_verdicts:
+                    return
+                ctx = f"{node.name or node.screen_id[:8]} ({self._screen_contexts.get(node.screen_id, '')})"
+                desc = f"{el.kind} on label={el.label!r} id={el.test_id!r}"
+                try:
+                    verdict = await asyncio.wait_for(
+                        safety_agent.check(action_description=desc, screen_context=ctx),
+                        timeout=ROLE_CALL_TIMEOUT_S,
+                    )
+                except Exception:
+                    return
+                if verdict is not None:
+                    self._safety_verdicts[cache_key] = (verdict.safe, verdict.categories)
+
+        await asyncio.gather(*(_one(el) for el in ordered[:24]), return_exceptions=True)
 
     async def _classify_screen_context(self, node: ScreenNode) -> None:
         ctx_agent = self.agents.get("context")
@@ -992,18 +1069,40 @@ class ExplorationEngine:
             node = self.graph.nodes.get(screen_id)
             ctx = f"{node.name or screen_id[:8]} ({self._screen_contexts.get(screen_id, '')})" if node else screen_id[:8]
             desc = f"{element.kind} on label={element.label!r} id={element.test_id!r}"
-            try:
-                verdict = await asyncio.wait_for(
-                    safety_agent.check(action_description=desc, screen_context=ctx),
-                    timeout=ROLE_CALL_TIMEOUT_S,
-                )
-            except Exception as exc:
-                logger.debug("SafetyAgent check skipped: %s", exc)
-                return True
-            if verdict is None:
-                return True
-            ok, cats = verdict.safe, verdict.categories
-            self._safety_verdicts[cache_key] = (ok, cats)
+            is_risky = bool(_RISKY_ACTION_RE.search(f"{element.label or ''} {element.test_id or ''}"))
+            if not is_risky:
+                # Benign navigation tap without a cached verdict yet: audit in
+                # background so the tap is not stalled on HTTP round-trip.
+                async def _bg_safety() -> None:
+                    try:
+                        verdict = await asyncio.wait_for(
+                            safety_agent.check(action_description=desc, screen_context=ctx),
+                            timeout=ROLE_CALL_TIMEOUT_S,
+                        )
+                    except Exception:
+                        return
+                    if verdict is not None:
+                        self._safety_verdicts[cache_key] = (verdict.safe, verdict.categories)
+
+                self._spawn_role_task(_bg_safety())
+                await _yield_once()
+                cached = self._safety_verdicts.get(cache_key)
+                if cached is None:
+                    return True
+                ok, cats = cached
+            else:
+                try:
+                    verdict = await asyncio.wait_for(
+                        safety_agent.check(action_description=desc, screen_context=ctx),
+                        timeout=ROLE_CALL_TIMEOUT_S,
+                    )
+                except Exception as exc:
+                    logger.debug("SafetyAgent check skipped: %s", exc)
+                    return True
+                if verdict is None:
+                    return True
+                ok, cats = verdict.safe, verdict.categories
+                self._safety_verdicts[cache_key] = (ok, cats)
         if ok:
             return True
         note = f"blocked_by_safety:{','.join(cats) or 'unsafe'}"
@@ -1027,43 +1126,59 @@ class ExplorationEngine:
             return self._critic_scores[key]
         node = self.graph.nodes.get(screen_id)
         screen_summary = f"{node.name if node else screen_id[:8]}"
-        try:
-            score = await asyncio.wait_for(
-                critic.score(
-                    goal_text="Explore all screens and functional states",
-                    action_description=f"{element.kind} {element.label!r}",
-                    before_screen=screen_summary,
-                    after_screen=screen_summary,
-                ),
-                timeout=ROLE_CALL_TIMEOUT_S,
-            )
-        except Exception:
-            return -0.5
-        if score is not None and score.advanced and score.progress >= 0.5:
-            val = 0.15
-        else:
-            val = -0.5
-        self._critic_scores[key] = val
-        return val
+        deferred = False
+
+        async def _bg_critic() -> None:
+            try:
+                score = await asyncio.wait_for(
+                    critic.score(
+                        goal_text="Explore all screens and functional states",
+                        action_description=f"{element.kind} {element.label!r}",
+                        before_screen=screen_summary,
+                        after_screen=screen_summary,
+                    ),
+                    timeout=max(ROLE_CALL_TIMEOUT_S, 8.0),
+                )
+            except Exception:
+                return
+            if score is not None and score.advanced and score.progress >= 0.5:
+                self._critic_scores[key] = 0.15
+                if deferred:
+                    self.puct.adjust_value(screen_id, action_id, 0.65)
+            else:
+                self._critic_scores[key] = -0.5
+
+        self._spawn_role_task(_bg_critic())
+        await _yield_once()
+        if key in self._critic_scores:
+            return self._critic_scores[key]
+        deferred = True
+        return -0.5
 
     async def _consult_reflection(self, step: int) -> None:
         refl = self.agents.get("reflection")
         if refl is None or not self._recent_history:
             return
-        try:
-            note = await asyncio.wait_for(
-                refl.review("Broad systematic app exploration", self._recent_history),
-                timeout=ROLE_CALL_TIMEOUT_S,
-            )
-        except Exception:
-            return
-        if note is not None and note.recommendation:
-            logger.info("[Step %d] Reflection: %s -> %s", step, note.diagnosis, note.recommendation)
-            await self._emit({
-                "type": "log",
-                "step_idx": step,
-                "message": f"[Reflection] {note.recommendation}",
-            })
+        history_snapshot = list(self._recent_history)
+
+        async def _bg_reflection() -> None:
+            try:
+                note = await asyncio.wait_for(
+                    refl.review("Broad systematic app exploration", history_snapshot),
+                    timeout=max(ROLE_CALL_TIMEOUT_S, 8.0),
+                )
+            except Exception:
+                return
+            if note is not None and note.recommendation:
+                logger.info("[Step %d] Reflection: %s -> %s", step, note.diagnosis, note.recommendation)
+                await self._emit({
+                    "type": "log",
+                    "step_idx": step,
+                    "message": f"[Reflection] {note.recommendation}",
+                })
+
+        self._spawn_role_task(_bg_reflection())
+        await _yield_once()
 
     def _update_archive_for(self, screen_id: str) -> None:
         """Refresh the Go-Explore record for a screen with current PUCT counts."""
@@ -2128,7 +2243,7 @@ class ExplorationEngine:
         back to the foreground and capture that instead. ``launch_app``
         on a running app only foregrounds it, so the session survives.
         """
-        node = await self._capture_screen_once(reuse=reuse)
+        node = await self._capture_screen_once(reuse=reuse, skip_screenshot=reuse)
         if reuse and node.screen_id != EMPTY_SCREEN_ID and node.screen_id not in self.graph.nodes:
             # A new screen is read afresh: a reused read can be mid-push
             # (Wikipedia run 14: «Settings › Community» recorded with 5 of
@@ -2194,7 +2309,7 @@ class ExplorationEngine:
                 return self.graph.nodes[self.current_screen_id]
         return returned
 
-    async def _capture_screen_once(self, reuse: bool = False) -> ScreenNode:
+    async def _capture_screen_once(self, reuse: bool = False, skip_screenshot: bool = False) -> ScreenNode:
         """``reuse``: a read of this screen taken a moment ago serves, if it
         left nothing out (AXe client only; see get_ui_elements)."""
         import time
@@ -2260,7 +2375,8 @@ class ExplorationEngine:
                 ]
             node = self._merge_into_known_variant(node)
             if (
-                node.screen_id not in self.graph.nodes and not node.screenshot_b64
+                not skip_screenshot
+                and node.screen_id not in self.graph.nodes and not node.screenshot_b64
                 and self._screenshots_are_read()
             ):
                 node.screenshot_b64 = await self.controller.take_screenshot()

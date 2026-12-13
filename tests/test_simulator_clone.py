@@ -101,3 +101,33 @@ async def test_clone_from_propagates_real_clone_failure() -> None:
                 "BASELINE0-0000-0000-0000-000000000000",
                 "abcdef1234567890",
             )
+
+
+@pytest.mark.asyncio
+async def test_create_uses_warm_template_clone_when_available() -> None:
+    manager = IOSSimulatorManager(
+        device_identifier="com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+        runtime_identifier="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+    )
+    devices_json = (
+        '{"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": ['
+        '{"name": "Markov-warm-iPhone-17-Pro-iOS-27-2", "udid": "WARM-UDID-1", '
+        '"state": "Shutdown", "isAvailable": true}]}}'
+    )
+
+    calls: list[tuple] = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append(args)
+        if args[:4] == ("xcrun", "simctl", "list", "devices"):
+            return devices_json
+        if args[:3] == ("xcrun", "simctl", "clone"):
+            return "CLONED-UDID-99"
+        raise AssertionError(f"Unexpected call: {args}")
+
+    with patch("explorer.simulator._exec", new=fake_exec):
+        udid = await manager.create("99887766-5544")
+
+    assert udid == "CLONED-UDID-99"
+    assert calls[1] == ("xcrun", "simctl", "clone", "WARM-UDID-1", "TA-99887766")
+

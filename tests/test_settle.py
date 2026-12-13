@@ -249,6 +249,19 @@ async def test_priors_with_vision_still_get_the_screenshot(tmp_path, slept):
     assert node.screenshot_b64 == "<png>"
 
 
+async def test_reuse_capture_on_new_screen_takes_screenshot_once_not_twice(tmp_path, slept):
+    device = _ShotDevice(script=[_app("A"), _app("A")])
+    eng = ExplorationEngine(
+        controller=device, app_bundle_id="com.markov.testbed", output_dir=str(tmp_path),
+        mode=ExplorationMode.HYBRID, prior_provider=_Prior(vision_enabled=True),
+    )
+    eng._app_label = "Testbed"
+    node = await eng._capture_screen(reuse=True)
+
+    assert device.shots == 1
+    assert node.screenshot_b64 == "<png>"
+
+
 # --- reads the decision does not need (PER-904) ---------------------------------------------
 
 
