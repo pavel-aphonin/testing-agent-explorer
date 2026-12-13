@@ -404,11 +404,13 @@ _SCROLL_BOTTOM_MARGIN_NO_TAB_BAR = 40
 _MAX_SCROLL_SWIPES = 14
 # Horizontal drags keep this far from the edges: an edge swipe means «back».
 _CAROUSEL_EDGE_PT = 40
-_CAROUSEL_SWIPE_DURATION_S = "0.26"
+_CAROUSEL_SWIPE_DURATION_S = "0.28"
+_DRAG_STEPS = "20"
+_DRAG_HOLD_S = "0.01"
 # After a drag/swipe the target is read until two reads agree (see _read_until_still).
-_SWIPE_STILL_POLL_S = 0.08
-_SWIPE_STILL_MAX_S = 1.2
-_SCROLL_SWIPE_DURATION_S = "0.20"
+_SWIPE_STILL_POLL_S = 0.10
+_SWIPE_STILL_MAX_S = 1.0
+_SCROLL_SWIPE_DURATION_S = "0.22"
 _SCROLL_SETTLE_S = 0.15
 _MIN_SCROLL_SWIPE_PT = 60
 # A swipe that moves the element less than this hit the end of the content.
@@ -623,6 +625,7 @@ class AXeExplorerClient:
         # The last scroll_into_view hit the end of the content going down.
         self.scroll_stuck = False
         self.last_back_was_edge_swipe = False
+        self.last_back_element: tuple[str | None, str | None, dict] | None = None
         # Probe empty scroll views for web content (see web_content).
         self.scan_web_content = True
         # (epoch, time, elements) of the last tree read; see get_ui_elements.
@@ -707,7 +710,7 @@ class AXeExplorerClient:
 
     async def tap_at(self, x: int, y: int) -> TapResult:
         code, out, err = await _run([
-            AXE, "tap", "-x", str(x), "-y", str(y), "--udid", self._udid
+            AXE, "tap", "-x", str(x), "-y", str(y), "--tap-style", "simulator", "--udid", self._udid
         ])
         if code != 0:
             return TapResult(error=err.strip()[:200])
@@ -978,19 +981,31 @@ class AXeExplorerClient:
             )
         return False
 
-    async def _field_is_empty(self, test_id: str) -> bool:
-        """True when the field shows no user-entered value of its own."""
+    _PLACEHOLDER_VALUES = frozenset({
+        "email", "e-mail", "пароль", "password", "имя", "name",
+        "запрос", "поиск", "search", "телефон", "phone", "логин", "login",
+    })
+
+    async def _field_empty_and_frame(self, test_id: str) -> tuple[bool, dict | None]:
+        """(is_empty, frame) from the cached native tree before focusing ``test_id``."""
         for el in await self.get_ui_elements(reuse=True, web=False):
             if el.get("test_id") == test_id:
+                frame = el.get("frame") or None
                 val = (el.get("value") or "").strip()
-                if not val:
-                    return True
+                lbl = (el.get("label") or "").strip()
+                if not val or (lbl and val == lbl) or val.casefold() in self._PLACEHOLDER_VALUES:
+                    return True, frame
                 if el.get("type") == "SecureTextField" and set(val) != {"•"}:
-                    return True
+                    return True, frame
                 if "email" in test_id.lower() and "@" not in val:
-                    return True
-                return False
-        return False
+                    return True, frame
+                return False, frame
+        return False, None
+
+    async def _field_is_empty(self, test_id: str) -> bool:
+        """True when the field shows no user-entered value of its own."""
+        empty, _ = await self._field_empty_and_frame(test_id)
+        return empty
 
     async def _field_holds_soon(self, test_id: str, text: str) -> bool:
         """Read the field back until it holds ``text``, up to ~0.27 s."""
@@ -1021,32 +1036,8 @@ class AXeExplorerClient:
         return False
 
     async def _device_logical_size(self, udid: str) -> tuple[int, int] | tuple[None, None]:
-        """Return (width_pt, height_pt) for the device, or (None, None) if
-        simctl can't tell us. Used to derive screen scale at connect-time
-        instead of assuming 3x for every device.
-        """
-        import json
-        code, out, _ = await _run([
-            "xcrun", "simctl", "list", "devices", "--json"
-        ])
-        if code != 0:
-            return None, None
-        try:
-            data = json.loads(out)
-        except json.JSONDecodeError:
-            return None, None
-        # Walk the {runtime: [{udid, deviceTypeIdentifier}]} structure.
-        for _runtime, devices in (data.get("devices") or {}).items():
-            for d in devices:
-                if d.get("udid") == udid:
-                    # simctl exposes the device-type id like
-                    # "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro".
-                    # The actual point size lives in
-                    # `xcrun simctl list devicetypes --json` keyed by the
-                    # same id, but parsing that table is heavyweight.
-                    # For the common case we hit the screenshot ratio
-                    # check in connect(); this method is a safety net.
-                    return None, None
+        """Placeholder safety net; connect() derives logical size directly from
+        the screenshot's pixel ratio without paying ~2.5 s for ``simctl list``."""
         return None, None
 
     async def take_screenshot(self, max_dim: int | None = None) -> str:
@@ -1143,7 +1134,7 @@ class AXeExplorerClient:
         timing.record_caller("read by", sys._getframe(1))
         epoch = _screen_epoch
         code, stdout, stderr = await _run([
-            AXE, "describe-ui", "--udid", self._udid
+            AXE, "describe-ui", "--minimal-keys", "--udid", self._udid
         ], timeout=DESCRIBE_UI_TIMEOUT_S)
         if code != 0:
             if _is_simulator_down(stderr):
@@ -1212,7 +1203,7 @@ class AXeExplorerClient:
         """The element at a point; reaches into web pages, which the full
         tree leaves out."""
         code, stdout, _ = await _run(
-            [AXE, "describe-ui", "--point", f"{x},{y}", "--udid", self._udid],
+            [AXE, "describe-ui", "--point", f"{x},{y}", "--minimal-keys", "--udid", self._udid],
             timeout=DESCRIBE_UI_TIMEOUT_S,
         )
         if code != 0:
@@ -1545,7 +1536,9 @@ class AXeExplorerClient:
                     row_scale /= 2  # overshot: come back in shorter steps
                 last_side = side
                 await self._swipe_row(current, row_scale)
-                tree = await self._read_until_still(same, ordinal, "x", need_web, accepts_web)
+                tree = await self._read_until_still(
+                    same, ordinal, "x", need_web, accepts_web, before_pos=current.get("x"),
+                )
                 elements = sorted((el for el in tree if same(el)), key=_reading_order)
                 moved = (elements[ordinal].get("frame") or {}) if ordinal < len(elements) else None
                 if moved is None:
@@ -1578,9 +1571,13 @@ class AXeExplorerClient:
             await _run([
                 AXE, "drag", "--start-x", str(x), "--start-y", str(int(start)),
                 "--end-x", str(x), "--end-y", str(int(end)),
-                "--duration", _SCROLL_SWIPE_DURATION_S, "--udid", self._udid,
+                "--duration", _SCROLL_SWIPE_DURATION_S,
+                "--steps", _DRAG_STEPS, "--hold", _DRAG_HOLD_S,
+                "--udid", self._udid,
             ])
-            tree = await self._read_until_still(same, ordinal, "y", need_web, accepts_web)
+            tree = await self._read_until_still(
+                same, ordinal, "y", need_web, accepts_web, before_pos=current.get("y"),
+            )
             elements = sorted((el for el in tree if same(el)), key=_reading_order)
             moved = (elements[ordinal].get("frame") or {}) if ordinal < len(elements) else None
             if moved is None:
@@ -1621,10 +1618,15 @@ class AXeExplorerClient:
         await _run([
             AXE, "drag", "--start-x", str(int(start)), "--start-y", y,
             "--end-x", str(int(end)), "--end-y", y,
-            "--duration", _CAROUSEL_SWIPE_DURATION_S, "--udid", self._udid,
+            "--duration", _CAROUSEL_SWIPE_DURATION_S,
+            "--steps", _DRAG_STEPS, "--hold", _DRAG_HOLD_S,
+            "--udid", self._udid,
         ])
 
-    async def _read_until_still(self, same, ordinal: int, axis: str, need_web: bool, accepts_web: bool) -> list[dict]:
+    async def _read_until_still(
+        self, same, ordinal: int, axis: str, need_web: bool, accepts_web: bool,
+        before_pos: float | None = None,
+    ) -> list[dict]:
         """Read the tree after a swipe until the target stops moving.
 
         A fixed pause either wastes time or, if too short, returns a frame of
@@ -1646,16 +1648,31 @@ class AXeExplorerClient:
         await asyncio.sleep(_SWIPE_STILL_POLL_S)
         tree = await read()
         prev = pos(tree)
+        # If an inertia-free drag moved the target < 1 pt (locked panel or end
+        # of scroll range), it is already still — no second read needed.
+        if before_pos is not None and prev is not None and abs(prev - before_pos) < 1:
+            return tree
         deadline = time.monotonic() + _SWIPE_STILL_MAX_S
         while time.monotonic() < deadline:
             await asyncio.sleep(_SWIPE_STILL_POLL_S)
             nxt = await read()
             cur = pos(nxt)
             tree = nxt
-            if cur == prev or (cur is not None and prev is not None and abs(cur - prev) < 1):
+            if cur == prev or (cur is not None and prev is not None and abs(cur - prev) < 2.5):
                 break
             prev = cur
         return tree
+
+    async def visible_text_frame(self, label: str | None) -> dict | None:
+        """Uncovered on-screen StaticText frame matching ``label`` from cached tree."""
+        if not label:
+            return None
+        accepts_web = "web" in inspect.signature(self.get_ui_elements).parameters
+        tree = await (
+            self.get_ui_elements(reuse=True, web=False)
+            if accepts_web else self.get_ui_elements(reuse=True)
+        )
+        return self._visible_text(tree, label)
 
     def _visible_text(self, tree: list[dict], label: str | None) -> dict | None:
         """Frame of an uncovered on-screen text reading ``label``."""
@@ -1692,8 +1709,36 @@ class AXeExplorerClient:
                     int(frame.get("x", 0) + frame.get("width", 0) / 2),
                     int(frame.get("y", 0) + frame.get("height", 0) / 2),
                 )
+                lbl = (el.get("label") or "").strip() or None
+                tid = (el.get("test_id") or "").strip() or lbl
+                self.last_back_element = (lbl, tid, dict(frame))
                 self.last_back_was_edge_swipe = False
                 return True
+        # SwiftUI iOS 27 NavigationStack labels the top-left navbar back button
+        # with the parent screen's title without setting AXUniqueId=BackButton.
+        # Match narrow top-left navbar buttons while skipping full-width headers.
+        for el in els:
+            frame = el.get("frame") or {}
+            w = frame.get("width", 999)
+            if (
+                el.get("type") == "Button"
+                and not el.get("obscured")
+                and el.get("enabled", True)
+                and bool((el.get("label") or "").strip())
+                and 0 <= frame.get("y", -1) < 110
+                and 0 <= frame.get("x", 999) < 55
+                and 0 < w <= 150
+            ):
+                await self.tap_at(
+                    int(frame.get("x", 0) + w / 2),
+                    int(frame.get("y", 0) + frame.get("height", 0) / 2),
+                )
+                lbl = (el.get("label") or "").strip() or None
+                tid = (el.get("test_id") or "").strip() or lbl
+                self.last_back_element = (lbl, tid, dict(frame))
+                self.last_back_was_edge_swipe = False
+                return True
+        self.last_back_element = None
         self.last_back_was_edge_swipe = True
         code, _, _ = await _run([
             AXE, "swipe",

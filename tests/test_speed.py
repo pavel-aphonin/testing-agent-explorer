@@ -922,3 +922,44 @@ async def test_late_app_switch_seen_at_next_step_popup_check_unmarks_swallowed_t
     untried = {el.label for el in engine.graph.get_unexplored_actions(node.screen_id)}
     assert untried == {"Выйти", "Удалить аккаунт"}
     assert engine._stuck_count == 0
+
+
+async def test_go_back_taps_swiftui_top_left_breadcrumb_back_button(monkeypatch):
+    from tests.test_aweassist_run1 import _client, _el
+
+    client, calls, taps = _client(monkeypatch, [[
+        _el("Button", "Testbed", 62, x=16, width=76, height=44),
+        _el("Button", "Первая", 220, x=24, width=180, height=120),
+    ]])
+
+    await client.go_back()
+
+    assert taps == [(54, 84)]
+    assert not any("swipe" in c for c in calls)
+
+
+def test_structural_priors_defer_narrow_nav_back_and_logout():
+    from explorer.analyzer import analyze_screen
+    from explorer.engine import (
+        BACK_PRIOR_WEIGHT, LOGOUT_PRIOR_WEIGHT, SYSTEM_UI_PRIOR_WEIGHT,
+        action_id_for, structural_priors,
+    )
+
+    node = analyze_screen([
+        {"type": "Button", "label": "Testbed", "test_id": "Testbed", "enabled": True,
+         "frame": {"x": 16, "y": 62, "width": 76, "height": 44}},
+        {"type": "Button", "label": "Открыть настройки iOS", "test_id": "settings.open_system",
+         "enabled": True, "frame": {"x": 16, "y": 300, "width": 370, "height": 44}},
+        {"type": "Button", "label": "Выйти", "test_id": "settings.logout",
+         "enabled": True, "frame": {"x": 16, "y": 385, "width": 370, "height": 44}},
+        {"type": "Button", "label": "Удалить аккаунт", "test_id": "settings.delete",
+         "enabled": True, "frame": {"x": 16, "y": 437, "width": 370, "height": 44}},
+    ])
+    priors = structural_priors(node)
+    assert priors is not None
+    by_label = {el.label: priors[action_id_for(el)] for el in node.interactive_elements}
+    assert by_label["Удалить аккаунт"] == 1.0
+    assert by_label["Открыть настройки iOS"] == SYSTEM_UI_PRIOR_WEIGHT
+    assert by_label["Выйти"] == LOGOUT_PRIOR_WEIGHT
+    assert by_label["Testbed"] == BACK_PRIOR_WEIGHT
+

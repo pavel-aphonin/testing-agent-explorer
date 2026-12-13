@@ -88,16 +88,24 @@ def parse_agent_snapshot_with_key(stdout: str) -> tuple[tuple, list[str] | None]
     screen_hash = str(cap.get("screenHash") or "")
     complete = not bool(cap.get("truncated"))
     labels: list[str] = []
+    w_rows: list[str] = []
     for row in rows:
-        parts = str(row).split("|")
+        row_s = str(row)
+        parts = row_s.split("|")
         if parts and parts[0].startswith("w") and len(parts) >= 4:
+            w_rows.append(row_s)
             if not parts[3].strip():
                 complete = False
             else:
                 labels.append(parts[3])
     if not complete and not screen_hash:
         return None
-    page_key = (screen_hash, len(rows), tuple(str(r) for r in rows[:32]))
+    page_key = (
+        screen_hash,
+        len(rows),
+        tuple(str(r) for r in rows[:32]),
+        tuple(w_rows) if complete and w_rows else (),
+    )
     return page_key, (labels if complete else None)
 
 
@@ -318,7 +326,14 @@ async def fill_hollow_areas(
     for area in hollow_areas(roots, width, height):
         key = tuple(round(_frame(area).get(k, 0)) for k in ("x", "y", "width", "height"))
         if page_key is not None:
-            hit = _page_cache.get((page_key, key))
+            w_only_key = (
+                (("w_rows", page_key[3]), key)
+                if isinstance(page_key, tuple) and len(page_key) >= 4 and page_key[3]
+                else None
+            )
+            hit = _page_cache.get((page_key, key)) or (
+                _page_cache.get(w_only_key) if w_only_key is not None else None
+            )
             if hit is not None and time.monotonic() - hit[0] < PAGE_CACHE_SECONDS:
                 elements = [dict(e, children=[]) for e in hit[1]]
                 area.setdefault("children", []).extend(elements)
@@ -339,7 +354,10 @@ async def fill_hollow_areas(
                 confirmed = fresh and cached[1] == elements
                 _cache[key] = (time.monotonic(), elements, confirmed)
                 if page_key is not None and (expected is None or _labels_found(elements, expected)):
-                    _page_cache[(page_key, key)] = (time.monotonic(), elements)
+                    now_ts = time.monotonic()
+                    _page_cache[(page_key, key)] = (now_ts, elements)
+                    if isinstance(page_key, tuple) and len(page_key) >= 4 and page_key[3]:
+                        _page_cache[(("w_rows", page_key[3]), key)] = (now_ts, elements)
         area.setdefault("children", []).extend(elements)
         added += len(elements)
     return added

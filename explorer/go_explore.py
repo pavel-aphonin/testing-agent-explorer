@@ -39,6 +39,7 @@ class FrontierRecord:
     total_actions: int
     explored_actions: int
     visit_count: int
+    session_drop_only: bool = False
 
     @property
     def unexplored_count(self) -> int:
@@ -62,6 +63,7 @@ class GoExploreArchive:
         total_actions: int,
         explored_actions: int,
         visit_count: int,
+        session_drop_only: bool = False,
     ) -> None:
         """Replace the snapshot for one state.
 
@@ -73,6 +75,7 @@ class GoExploreArchive:
             total_actions=total_actions,
             explored_actions=explored_actions,
             visit_count=max(visit_count, 1),
+            session_drop_only=session_drop_only,
         )
 
     def remove(self, state_id: str) -> None:
@@ -105,8 +108,10 @@ class GoExploreArchive:
             if record.unexplored_count == 0:
                 continue
             score = record.unexplored_count * (1.0 / (record.visit_count**self.alpha))
+            if record.session_drop_only:
+                score *= 0.15
             if distances is not None:
-                hops = distances.get(record.state_id, 8)
+                hops = distances.get(record.state_id, 28)
                 score /= 1.0 + 0.35 * max(0, hops)
             if score > best_score:
                 best_score = score

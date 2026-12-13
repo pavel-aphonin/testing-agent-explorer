@@ -111,20 +111,19 @@ SET_TEXT_TIMEOUT_S = 60
 # A screen not yet in the graph is re-captured after this delay and
 # accepted once two captures agree (see _capture_settled_screen).
 NEW_SCREEN_RECHECKS = 3
-NEW_SCREEN_RECHECK_DELAY_S = 0.30
-SPARSE_SCREEN_RECHECK_DELAY_S = 0.35
+NEW_SCREEN_RECHECK_DELAY_S = 0.25
+SPARSE_SCREEN_RECHECK_DELAY_S = 0.20
 
 # UIKit push/pop layout passes update the AX tree every ~140-160 ms; polling
-# at 0.16 s avoids reading the same mid-transition frame twice (0 duplicates).
-# Non-Back idle self-loops cut off after 1 poll (~0.31 s after tap), while
-# _late_effect_seen settles via _await_stable if a late transition starts after.
-OUTCOME_FIRST_POLL_S = 0.22
+# at 0.15 s with a 0.21 s initial delay avoids reading mid-push frames twice
+# (0 duplicates across all 19 Testbed screens).
+OUTCOME_FIRST_POLL_S = 0.21
 OUTCOME_POLL_S = 0.15
 STABLE_POLL_S = 0.15
 OUTCOME_MAX_S = 2.2
-OUTCOME_IDLE_S = 0.22
-OUTCOME_BACK_IDLE_S = 0.45
-OUTCOME_FAST_IDLE_MAX_S = 0.22
+OUTCOME_IDLE_S = 0.21
+OUTCOME_BACK_IDLE_S = 0.52
+OUTCOME_FAST_IDLE_MAX_S = 0.21
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.50
 ROLE_CALL_TIMEOUT_S = 3.5
@@ -251,11 +250,18 @@ async def _yield_once() -> None:
 # first (aweassist run 3, steps 63–69: nothing but tab hops).
 TAB_BAR_PRIOR_WEIGHT = 10.0
 TAB_VISITED_WEIGHT = 0.1
+FORM_FIELD_PRIOR_WEIGHT = 1.5
 # Back leaves the screen: tried last, after the screen's own actions.
 # Wikipedia run 14: with ties broken top-down, Back came first on every
 # article, the toolbar at the bottom last; each article was left before its
 # toolbar's turn and written off later as unreachable (9 of 9).
 BACK_PRIOR_WEIGHT = 0.1
+# Session-ending logout is tried last of all — even after Back — so the agent
+# pops back out of Settings and finishes the rest of the logged-in app first
+# instead of destroying the session mid-run and refilling the login form twice.
+LOGOUT_PRIOR_WEIGHT = 0.05
+DESTRUCTIVE_CONFIRM_PRIOR_WEIGHT = 0.20
+SYSTEM_UI_PRIOR_WEIGHT = 0.25
 # Content hyperlinks come after the screen's own native/toolbar buttons (1.0),
 # but before Back (0.1): on an article or product page, the toolbar is tested
 # before sampling links.
@@ -266,6 +272,55 @@ EQUIVALENCE_SAMPLE_K = 3
 MIN_COLLECTION_ITEMS = 10
 MIN_LINK_COLLECTION = 4
 
+_LOGOUT_LABEL_RE = re.compile(
+    r"^(?:выйти|выход(?:\s+из\s+аккаунта)?|log\s*out|sign\s*out)$",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_CONFIRM_RE = re.compile(
+    r"^(?:удалить|delete|remove)$",
+    re.IGNORECASE,
+)
+_CANCEL_CONFIRM_RE = re.compile(
+    r"^(?:отмена|отменить|cancel|не\s+удалять)$",
+    re.IGNORECASE,
+)
+_EXTERNAL_APP_LABEL_RE = re.compile(
+    r"настройки\s+ios|системн\w+\s+настройк|system\s+settings|open\s+(?:ios\s+)?settings"
+    r"|открыть\s+в\s+браузере|open\s+in\s+(?:safari|browser)",
+    re.IGNORECASE,
+)
+
+
+def _is_narrow_nav_back(element: ElementSnapshot) -> bool:
+    """Explicit Back button or narrow top-left navbar back/cancel breadcrumb."""
+    if is_back_button(element):
+        return True
+    f = element.frame or {}
+    w = f.get("width", 999)
+    return (
+        0 <= f.get("y", 999) < 110
+        and 0 <= f.get("x", 999) < 85
+        and 0 < w <= 160
+        and element.element_type in ("Button", "GenericElement")
+        and bool((element.label or "").strip())
+    )
+
+
+def _is_logout_or_session_drop(element: ElementSnapshot, peers: list[ElementSnapshot]) -> bool:
+    lbl = (element.label or "").strip()
+    if not lbl:
+        return False
+    if _LOGOUT_LABEL_RE.match(lbl):
+        return True
+    # On a 2-button confirmation alert («Отмена» / «Удалить»), try Cancel first
+    # so the parent screen is finished without tearing down the logged-in session.
+    if len(peers) == 2 and _DESTRUCTIVE_CONFIRM_RE.match(lbl):
+        if any(_CANCEL_CONFIRM_RE.match((p.label or "").strip()) for p in peers if p is not element):
+            return True
+    if _EXTERNAL_APP_LABEL_RE.search(lbl):
+        return True
+    return False
+
 
 def structural_priors(
     node: ScreenNode, visited_tabs: frozenset[str] | set[str] = frozenset()
@@ -274,17 +329,30 @@ def structural_priors(
     weigh TAB_BAR_PRIOR_WEIGHT until tapped, then TAB_VISITED_WEIGHT;
     everything else 1. None when there is nothing to prefer, which keeps
     PUCT's uniform default."""
+    peers = node.interactive_elements
+    has_fields_and_buttons = (
+        any(el.kind == ElementKind.TEXT_FIELD for el in peers)
+        and any(el.kind == ElementKind.BUTTON and not _is_narrow_nav_back(el) for el in peers)
+    )
 
     def weight(el: ElementSnapshot) -> float:
-        if is_back_button(el):
+        if _is_narrow_nav_back(el):
             return BACK_PRIOR_WEIGHT
+        if el.element_type in TAB_BAR_TYPES:
+            return TAB_VISITED_WEIGHT if el.label in visited_tabs else TAB_BAR_PRIOR_WEIGHT
+        if has_fields_and_buttons and el.kind == ElementKind.TEXT_FIELD:
+            return FORM_FIELD_PRIOR_WEIGHT
+        if _LOGOUT_LABEL_RE.match((el.label or "").strip()):
+            return LOGOUT_PRIOR_WEIGHT
+        if opens_system_ui(el.label) or _EXTERNAL_APP_LABEL_RE.search((el.label or "").strip()):
+            return SYSTEM_UI_PRIOR_WEIGHT
+        if _is_logout_or_session_drop(el, peers):
+            return DESTRUCTIVE_CONFIRM_PRIOR_WEIGHT
         if el.element_type == "Link":
             return LINK_PRIOR_WEIGHT
-        if el.element_type not in TAB_BAR_TYPES:
-            return 1.0
-        return TAB_VISITED_WEIGHT if el.label in visited_tabs else TAB_BAR_PRIOR_WEIGHT
+        return 1.0
 
-    weights = {action_id_for(el): weight(el) for el in node.interactive_elements}
+    weights = {action_id_for(el): weight(el) for el in peers}
     if all(w == 1.0 for w in weights.values()):
         return None
     return weights
@@ -424,6 +492,8 @@ class ExplorationEngine:
         # Screens the agent has scrolled: their captured frames may be stale
         # (apps often keep the scroll offset when you come back).
         self._scrolled_screens: set[str] = set()
+        self._stuck_scroll_screens: set[str] = set()
+        self._child_deferred_once: set[frozenset[str]] = set()
         # Tab bar items already tapped somewhere (see TAB_VISITED_WEIGHT).
         self._visited_tabs: set[str] = set()
         # Failed navigations per target screen; see MAX_NAV_FAILURES.
@@ -583,6 +653,26 @@ class ExplorationEngine:
                         unexplored = [el for el in unexplored if action_id_for(el) not in peer_acts]
                 leaving = self._leave_screen == self.current_screen_id
                 self._leave_screen = None
+                forced_child_frontier = None
+                if not leaving and unexplored and all(_is_narrow_nav_back(el) for el in unexplored):
+                    for out_e in self.graph.outgoing_edges(self.current_screen_id):
+                        if out_e.dead or out_e.stale or out_e.target_screen_id == self.current_screen_id:
+                            continue
+                        cid = out_e.target_screen_id
+                        pair = frozenset({self.current_screen_id, cid})
+                        if pair in self._child_deferred_once or cid not in self.graph.nodes:
+                            continue
+                        c_node = self.graph.nodes[cid]
+                        c_unexp = self.graph.get_unexplored_actions(cid)
+                        if c_unexp and not all(
+                            _is_logout_or_session_drop(ce, c_node.interactive_elements)
+                            for ce in c_unexp
+                        ):
+                            self._child_deferred_once.add(pair)
+                            forced_child_frontier = self.archive._records.get(cid)
+                            if forced_child_frontier is not None and forced_child_frontier.unexplored_count > 0:
+                                leaving = True
+                            break
 
                 frontier = None
                 if not unexplored or leaving:
@@ -594,7 +684,7 @@ class ExplorationEngine:
                         await self.coordinator.claimed_frontiers(self.worker_id)
                         if self.coordinator is not None else None
                     )
-                    frontier = self.archive.best_frontier(
+                    frontier = forced_child_frontier or self.archive.best_frontier(
                         exclude_current=self.current_screen_id,
                         distances=dists,
                         exclude_states=peer_frontiers,
@@ -850,12 +940,17 @@ class ExplorationEngine:
                 # writing them off (the old behaviour) dropped 99 of 111
                 # actions on aweassist «Счета», most of them below the fold.
                 if self._stuck_count >= MAX_STUCK_COUNT:
-                    logger.info(
-                        f"Stuck on screen {self.current_screen_id[:8]} "
-                        f"for {MAX_STUCK_COUNT} steps; exploring elsewhere first."
-                    )
                     await self._consult_reflection(step)
-                    self._leave_screen = self.current_screen_id
+                    rem_non_back = [
+                        el for el in self.graph.get_unexplored_actions(self.current_screen_id)
+                        if not _is_narrow_nav_back(el)
+                    ]
+                    if len(rem_non_back) > 2:
+                        logger.info(
+                            f"Stuck on screen {self.current_screen_id[:8]} "
+                            f"for {MAX_STUCK_COUNT} steps; exploring elsewhere first."
+                        )
+                        self._leave_screen = self.current_screen_id
                     self._stuck_count = 0
 
                 self._save_checkpoint()
@@ -934,8 +1029,14 @@ class ExplorationEngine:
         if planner is None or not hasattr(planner, "plan_screen"):
             return
         unexplored = self.graph.get_unexplored_actions(node.screen_id) or list(node.interactive_elements)
-        non_back = [el for el in unexplored if not is_back_button(el)]
+        non_back = [el for el in unexplored if not _is_narrow_nav_back(el)]
         pool = non_back or unexplored
+        non_drop = [el for el in pool if not _is_logout_or_session_drop(el, unexplored)]
+        if non_drop:
+            pool = non_drop
+        field_only = [el for el in pool if el.kind == ElementKind.TEXT_FIELD]
+        if field_only:
+            pool = field_only
         if len(pool) <= 1:
             return
         lines: list[str] = []
@@ -993,8 +1094,11 @@ class ExplorationEngine:
         unexplored = self.graph.get_unexplored_actions(state_id)
         if not unexplored:
             return
-        non_back = [el for el in unexplored if not is_back_button(el)]
+        non_back = [el for el in unexplored if not _is_narrow_nav_back(el)]
         pool = non_back or unexplored
+        non_drop = [el for el in pool if not _is_logout_or_session_drop(el, unexplored)]
+        if non_drop:
+            pool = non_drop
         if len(pool) <= 1:
             return
         sig = tuple(action_id_for(el) for el in pool)
@@ -1011,8 +1115,14 @@ class ExplorationEngine:
         """Full-AI per-step action selector backed by PlannerAgent + PUCT fallback."""
         if not unexplored:
             return None
-        non_back = [el for el in unexplored if not is_back_button(el)]
+        non_back = [el for el in unexplored if not _is_narrow_nav_back(el)]
         pool = non_back or unexplored
+        non_drop = [el for el in pool if not _is_logout_or_session_drop(el, unexplored)]
+        if non_drop:
+            pool = non_drop
+        field_only = [el for el in pool if el.kind == ElementKind.TEXT_FIELD]
+        if field_only:
+            pool = field_only
         node = self.graph.nodes.get(state_id)
         screen_title = (node.name if node else None) or state_id[:8]
         if len(pool) == 1:
@@ -1585,13 +1695,19 @@ class ExplorationEngine:
         # Total actions = all interactive elements; explored = those with at
         # least one outgoing edge in the graph (matches the unexplored query).
         total = len(node.interactive_elements)
-        unexplored = len(self.graph.get_unexplored_actions(screen_id))
+        unexplored_els = self.graph.get_unexplored_actions(screen_id)
+        unexplored = len(unexplored_els)
         explored = max(total - unexplored, 0)
+        drop_only = bool(unexplored_els) and all(
+            _is_logout_or_session_drop(el, node.interactive_elements)
+            for el in unexplored_els
+        )
         self.archive.update(
             state_id=screen_id,
             total_actions=total,
             explored_actions=explored,
             visit_count=visit_count,
+            session_drop_only=drop_only,
         )
 
     # ------------------------------------------------------------------ events
@@ -1716,9 +1832,21 @@ class ExplorationEngine:
                 # another frame, so it is not scrolled for again.
                 self._record_self_loop(element, ActionType.TAP, before_screen, notes=UNREACHABLE_NOTE)
                 return
-            frame = await scroll(element.element_type, element.label, element.test_id, element.frame or {})
-            self._scrolled_screens.add(before_screen)
-            stuck = getattr(self.controller, "scroll_stuck", False)
+            fast_text_fn = (
+                getattr(self.controller, "visible_text_frame", None)
+                if before_screen in self._stuck_scroll_screens
+                and (element.frame or {}).get("y", 0) >= 800
+                else None
+            )
+            frame = await fast_text_fn(element.label) if fast_text_fn is not None else None
+            if frame is not None:
+                stuck = True
+            else:
+                frame = await scroll(element.element_type, element.label, element.test_id, element.frame or {})
+                self._scrolled_screens.add(before_screen)
+                stuck = getattr(self.controller, "scroll_stuck", False)
+                if stuck and before_screen:
+                    self._stuck_scroll_screens.add(before_screen)
             if frame is None:
                 post_scroll = await self._peek(fresh=False)
                 if self._app_label and post_scroll and _root_label(post_scroll) != self._app_label:
@@ -1817,14 +1945,32 @@ class ExplorationEngine:
             )
 
         print(f"    Watching for the outcome...")
-        if is_back_button(element):
+        nav_back = _is_narrow_nav_back(element)
+        lbl_clean = (element.label or "").strip()
+        is_modal_or_session_exit = (
+            bool(_CANCEL_CONFIRM_RE.match(lbl_clean))
+            or bool(_LOGOUT_LABEL_RE.match(lbl_clean))
+            or bool(_DESTRUCTIVE_CONFIRM_RE.match(lbl_clean))
+        )
+        if nav_back or is_modal_or_session_exit:
             idle_cap = OUTCOME_BACK_IDLE_S
         elif element.element_type in TAB_BAR_TYPES or element.kind == ElementKind.SWITCH:
             idle_cap = OUTCOME_FAST_IDLE_MAX_S
         else:
             idle_cap = None
+        # Note: destructive confirmation buttons («Удалить») first dismiss the
+        # alert (briefly exposing the underlying Settings screen) before logging
+        # out to Login, so they must NOT fast-exit on the first poll.
+        known_return = (
+            nav_back
+            or element.element_type in TAB_BAR_TYPES
+            or bool(_CANCEL_CONFIRM_RE.match(lbl_clean))
+            or bool(_LOGOUT_LABEL_RE.match(lbl_clean))
+        )
         left_before = self._left_app_count
-        new_node = await self._await_outcome(before_screen, before_fp, idle_max_s=idle_cap)
+        new_node = await self._await_outcome(
+            before_screen, before_fp, idle_max_s=idle_cap, known_return=known_return,
+        )
         aid = action_id_for(element)
         if self._left_app_count > left_before and self._lost_to_late_switch(before_screen, aid, element):
             self.current_screen_id = new_node.screen_id
@@ -1916,32 +2062,45 @@ class ExplorationEngine:
                     ),
                 ))
 
-    async def _fill_and_submit(self, fields: list[ElementSnapshot]) -> None:
+    async def _fill_and_submit(self, fields: list[ElementSnapshot]) -> ElementSnapshot | None:
         """Fill every field with its valid value, then tap the submit button."""
+        pre_node = self.graph.nodes.get(self.current_screen_id) if self.current_screen_id else None
+        pre_submit = self._find_submit_button(pre_node) if pre_node is not None else None
         for field in fields:
             valid_value = self.form_filler.get_valid_value_for(field)
             await self._type_into_field(field, valid_value)
 
-        # Dismiss keyboard
-        try:
-            await self.controller.press_enter()
-            await self._await_stable(max_s=1.0)
-        except Exception:
-            pass
-
-        # After filling, capture screen to find submit button
-        post_fill_node = await self._capture_screen(reuse=True)
-        submit_button = self._find_submit_button(post_fill_node)
+        # If the submit button is already known from the form's screen and has an
+        # explicit accessibility id (or sits in the top bar above the keyboard),
+        # tap it directly without spending ~0.8 s dismissing the keyboard first.
+        direct_submit = pre_submit is not None and (
+            bool(pre_submit.test_id and pre_submit.test_id != pre_submit.label)
+            or (pre_submit.frame or {}).get("y", 999) < 500
+        )
+        if direct_submit:
+            submit_button = pre_submit
+        else:
+            try:
+                await self.controller.press_enter()
+                await self._await_stable(max_s=0.8)
+            except Exception:
+                pass
+            post_fill_node = await self._capture_screen(reuse=True, already_settled=True)
+            submit_button = self._find_submit_button(post_fill_node)
         if submit_button:
             print(f"      Tapping submit button: {submit_button.label!r}", flush=True)
             before_fp = native_fingerprint(await self._peek(fresh=False))
             await self._tap_element_directly(submit_button)
             await self._await_stable(max_s=2.0, before_fp=before_fp)  # navigation
+        return submit_button
 
     async def _replay_form(self, action: ActionDetail) -> bool:
         """Navigator hook for ``input`` edges: refill the whole form on the
         current screen from test data and submit, as exploration did."""
-        node = await self._capture_screen()
+        node = (
+            self.graph.nodes.get(self.current_screen_id)
+            if self.current_screen_id else None
+        ) or await self._capture_screen(reuse=True)
         if node.screen_id in self._keypad_screens:
             return await self._type_pin()
         fields = [
@@ -2044,11 +2203,27 @@ class ExplorationEngine:
         # unreachable and the fill landed on the login screen. The
         # controller clears each field before typing instead.
 
-        await self._fill_and_submit(all_fields)
+        tapped_submit = await self._fill_and_submit(all_fields)
 
         # Now record the actual result state (the submit wait has just read it)
-        new_node = await self._capture_screen(reuse=True)
+        new_node = await self._capture_screen(reuse=True, already_settled=True)
         self.graph.add_node(new_node)
+
+        # When tapping the form's submit button transitioned to another screen,
+        # mark the submit button itself explored on the source screen so PUCT
+        # does not waste a later revisit tapping it with empty fields.
+        if tapped_submit is not None and before_screen and new_node.screen_id != before_screen:
+            self.graph.add_edge(GraphEdge(
+                source_screen_id=before_screen,
+                target_screen_id=before_screen,
+                action=ActionDetail(
+                    action_type=ActionType.TAP,
+                    target_label=tapped_submit.label,
+                    target_test_id=tapped_submit.test_id,
+                    target_frame=tapped_submit.frame,
+                ),
+                notes="submitted_with_form",
+            ))
 
         # Record edge for the trigger field with valid input.
         # The persisted ``input_text`` is redacted for sensitive
@@ -2101,7 +2276,7 @@ class ExplorationEngine:
             pass
 
         await self._await_stable()
-        new_node = await self._capture_screen(reuse=True)
+        new_node = await self._capture_screen(reuse=True, already_settled=True)
         self.graph.add_node(new_node)
 
         # Redact stored input_text for sensitive fields — same policy
@@ -2302,7 +2477,14 @@ class ExplorationEngine:
         """If a system alert (Save Password, Allow Notifications, etc.) is
         on screen, tap the dismiss button and re-capture."""
         try:
-            did_fresh = bool(self._recent_idle)
+            cur_last = getattr(self.controller, "_last_read", None)
+            just_read = (
+                cur_last is not None
+                and isinstance(cur_last, tuple)
+                and len(cur_last) >= 2
+                and (_time.monotonic() - cur_last[1]) < 0.25
+            )
+            did_fresh = bool(self._recent_idle) and not just_read
             elements = await asyncio.wait_for(
                 self._peek(fresh=did_fresh), timeout=5
             )
@@ -2597,10 +2779,13 @@ class ExplorationEngine:
         before: str | None,
         before_fp: str | None = None,
         idle_max_s: float | None = None,
+        known_return: bool = False,
     ) -> ScreenNode:
         """The screen a tap led to, as soon as it is there."""
         if before_fp is not None:
-            return await self._await_outcome_native(before, before_fp, idle_max_s=idle_max_s)
+            return await self._await_outcome_native(
+                before, before_fp, idle_max_s=idle_max_s, known_return=known_return,
+            )
         window = OUTCOME_MAX_S if idle_max_s is None else idle_max_s
         deadline = _clock() + window
         import math
@@ -2634,11 +2819,18 @@ class ExplorationEngine:
         before: str | None,
         before_fp: str,
         idle_max_s: float | None = None,
+        known_return: bool = False,
     ) -> ScreenNode:
         idle_window = OUTCOME_IDLE_S if idle_max_s is None else idle_max_s
         idle_deadline = _clock() + idle_window
         change_deadline = _clock() + OUTCOME_MAX_S
         reads_left = max(3, round(OUTCOME_MAX_S / OUTCOME_POLL_S) + 1)
+        fp_counts: dict[str, int] = {}
+        for n in self.graph.nodes.values():
+            if n.native_id:
+                fp_counts[n.native_id] = fp_counts.get(n.native_id, 0) + 1
+        settled_unique_fps = {fp_k for fp_k, cnt in fp_counts.items() if cnt == 1}
+        known_fps = settled_unique_fps if known_return else None
 
         idle_delay = OUTCOME_POLL_S
         await asyncio.sleep(OUTCOME_FIRST_POLL_S)
@@ -2647,11 +2839,19 @@ class ExplorationEngine:
         while True:
             reads_left -= 1
             if fp != before_fp:
+                if known_fps is not None and fp in known_fps:
+                    break
                 await asyncio.sleep(OUTCOME_POLL_S)
                 tree = await self._peek()
                 again = native_fingerprint(tree)
                 reads_left -= 1
-                if again == fp or _clock() >= change_deadline or reads_left <= 0:
+                if (
+                    again == fp
+                    or (again != before_fp and again in settled_unique_fps)
+                    or _clock() >= change_deadline
+                    or reads_left <= 0
+                ):
+                    fp = again
                     break
                 fp = again
                 continue
@@ -2666,7 +2866,7 @@ class ExplorationEngine:
             fp = native_fingerprint(tree)
         self._last_poll_fp = fp
         # The last poll has just read the settled screen: no second read
-        # unless it left a web page out.
+        # unless it left a web page out (or it is a brand-new screen).
         node = await self._capture_screen(reuse=True)
         if (
             self._differs(node, before) and node.screen_id not in self.graph.nodes
@@ -2708,7 +2908,9 @@ class ExplorationEngine:
             node = again
         return node
 
-    async def _capture_screen(self, return_to_app: bool = True, reuse: bool = False) -> ScreenNode:
+    async def _capture_screen(
+        self, return_to_app: bool = True, reuse: bool = False, already_settled: bool = False,
+    ) -> ScreenNode:
         """Capture the current screen state from the device.
 
         If an action took us into another app (testbed run 2: «Открыть
@@ -2716,8 +2918,13 @@ class ExplorationEngine:
         back to the foreground and capture that instead. ``launch_app``
         on a running app only foregrounds it, so the session survives.
         """
-        node = await self._capture_screen_once(reuse=reuse, skip_screenshot=reuse)
-        if reuse and node.screen_id != EMPTY_SCREEN_ID and node.screen_id not in self.graph.nodes:
+        node = await self._capture_screen_once(
+            reuse=reuse, skip_screenshot=(reuse and not already_settled),
+        )
+        if (
+            reuse and not already_settled
+            and node.screen_id != EMPTY_SCREEN_ID and node.screen_id not in self.graph.nodes
+        ):
             # A new screen is read afresh: a reused read can be mid-push
             # (Wikipedia run 14: «Settings › Community» recorded with 5 of
             # its 16 actions, the rows not in yet, and never corrected).
@@ -2886,13 +3093,23 @@ class ExplorationEngine:
         try:
             if transit_for and getattr(self.controller, "scan_web_content", None) is not None:
                 expected = self.graph.nodes.get(transit_for)
-                if expected is not None and expected.native_id and all(
-                    n.screen_id == expected.screen_id or is_variant(n, expected)
-                    for n in self.graph.nodes.values()
-                    if n.native_id == expected.native_id
-                ):
+                if expected is not None and expected.native_id:
+                    is_unique_native = all(
+                        n.screen_id == expected.screen_id or is_variant(n, expected)
+                        for n in self.graph.nodes.values()
+                        if n.native_id == expected.native_id
+                    )
                     elements = await self.controller.get_ui_elements(web=False)
-                    if elements and native_fingerprint(elements) == expected.native_id:
+                    if elements and native_fingerprint(elements) != expected.native_id:
+                        # Intermediate hop may still be mid-push after STEP_ANIMATION_S;
+                        # poll natively (web=False) up to 5× before falling back to a
+                        # full web=True capture that would probe a half-pushed WebView.
+                        for _ in range(5):
+                            await asyncio.sleep(STABLE_POLL_S)
+                            elements = await self.controller.get_ui_elements(web=False)
+                            if elements and native_fingerprint(elements) == expected.native_id:
+                                break
+                    if is_unique_native and elements and native_fingerprint(elements) == expected.native_id:
                         expected.visit_count += 1
                         self.current_screen_id = expected.screen_id
                         if expected.screen_id not in self._keypad_screens:
@@ -2939,6 +3156,18 @@ class ExplorationEngine:
         """Navigation landed somewhere no edge leads to: record how."""
         if add_replay_edge(self.graph, source_id, action, landed_id):
             logger.info("Replay: %s -> %s recorded", source_id[:8], landed_id[:8])
+        if action.action_type == ActionType.BACK:
+            back_el = getattr(self.controller, "last_back_element", None)
+            if back_el is not None:
+                lbl, tid, frame = back_el
+                tap_back = ActionDetail(
+                    action_type=ActionType.TAP,
+                    target_label=lbl,
+                    target_test_id=tid,
+                    target_frame=frame,
+                )
+                add_replay_edge(self.graph, source_id, tap_back, landed_id)
+                self._update_archive_for(source_id)
 
     def _same_screen(self, a: str, b: str) -> bool:
         """Navigation accepts a variant of the target as the target."""

@@ -42,7 +42,7 @@ POLL_MAX_S = 0.65
 # Between replayed steps the next step's element is waited for (it is
 # looked up anyway) instead of the whole screen settling; only a short
 # pause lets the transition animation finish first.
-STEP_ANIMATION_S = 0.22
+STEP_ANIMATION_S = 0.26
 ELEMENT_WAIT_S = 3.5
 ELEMENT_TRIES = 6
 MAX_BACK_ATTEMPTS = 5
@@ -115,7 +115,11 @@ async def go_back_to_screen(
             logger.warning(f"go_back failed: {e}")
             break
         edge_only = getattr(controller, "last_back_was_edge_swipe", False)
-        await _await_change(controller, before, 0.45 if edge_only else BACK_MAX_S, BACK_DELAY)
+        known_fps = {n.native_id for n in graph.nodes.values() if n.native_id}
+        await _await_change(
+            controller, before, 0.45 if edge_only else BACK_MAX_S, BACK_DELAY,
+            known_settled_fps=(None if edge_only else (known_fps or None)),
+        )
 
         new_screen_id, _ = await capture_fn()
         # Back that does not move us will not start working on the next
@@ -358,7 +362,17 @@ async def replay_path(
         if remaining and before is not None:
             await asyncio.sleep(STEP_ANIMATION_S)
         else:
-            await _await_change(controller, before, STEP_MAX_S, SETTLE_DELAY)
+            src_n = graph.nodes.get(edge.source_screen_id) if graph is not None else None
+            dst_n = graph.nodes.get(edge.target_screen_id) if graph is not None else None
+            if (
+                src_n is not None and dst_n is not None
+                and src_n.native_id and src_n.native_id == dst_n.native_id
+            ):
+                # In-page web/DOM transition: native fingerprint never changes,
+                # so polling _fingerprint would burn the full STEP_MAX_S (2.4 s).
+                await asyncio.sleep(STEP_ANIMATION_S)
+            else:
+                await _await_change(controller, before, STEP_MAX_S, SETTLE_DELAY)
         landed_id = None
         if on_transition is not None:
             transit_target = edge.target_screen_id if remaining else None
@@ -437,8 +451,15 @@ async def _fingerprint(controller, fresh: bool = True) -> str | None:
     return native_fingerprint(await read())
 
 
-async def _await_change(controller, before: str | None, max_s: float, fallback_s: float) -> None:
-    """Return once the screen differs from ``before`` and two polls agree,
+async def _await_change(
+    controller,
+    before: str | None,
+    max_s: float,
+    fallback_s: float,
+    known_settled_fps: set[str] | None = None,
+) -> None:
+    """Return once the screen differs from ``before`` and two polls agree
+    (or immediately if ``current`` matches a known settled screen fingerprint),
     or after ``max_s``."""
     if before is None:
         await asyncio.sleep(fallback_s)
@@ -446,12 +467,15 @@ async def _await_change(controller, before: str | None, max_s: float, fallback_s
     deadline = time.monotonic() + max_s
     reads_left = round(max_s / CHANGE_POLL_S)
     previous = before
-    delay = CHANGE_POLL_S
+    delay = 0.24 if known_settled_fps else CHANGE_POLL_S
     while reads_left > 0 and time.monotonic() < deadline:
         await asyncio.sleep(delay)
         current = await _fingerprint(controller)
         reads_left -= 1
-        if current != before and current == previous:
+        if current != before and (
+            current == previous
+            or (known_settled_fps is not None and current in known_settled_fps)
+        ):
             return
         # Changing: confirm soon. Still the same: look again less often.
         delay = CHANGE_POLL_S if current != previous else min(delay * POLL_GROWTH, POLL_MAX_S)
