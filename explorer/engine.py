@@ -111,22 +111,21 @@ SET_TEXT_TIMEOUT_S = 60
 # A screen not yet in the graph is re-captured after this delay and
 # accepted once two captures agree (see _capture_settled_screen).
 NEW_SCREEN_RECHECKS = 3
-NEW_SCREEN_RECHECK_DELAY_S = 0.45
-SPARSE_SCREEN_RECHECK_DELAY_S = 1.5
+NEW_SCREEN_RECHECK_DELAY_S = 0.18
+SPARSE_SCREEN_RECHECK_DELAY_S = 0.40
 
 # After a tap the screen is polled instead of waited for: most taps land
-# within half a second, while external app switches («Открыть настройки iOS»)
-# land around ~1.8–2.0 s. Explicit in-app controls (tabs, switches, back)
-# use OUTCOME_FAST_IDLE_MAX_S when nothing moves so self-loops finish < 1 s.
-OUTCOME_POLL_S = 0.16
-STABLE_POLL_S = 0.16
-OUTCOME_MAX_S = 2.2
+# within 150-250 ms, while external app switches («Открыть настройки iOS»)
+# are caught across steps via _late_effect_seen / _lost_to_late_switch.
+OUTCOME_POLL_S = 0.07
+STABLE_POLL_S = 0.07
+OUTCOME_MAX_S = 2.0
 # A tap that changed nothing and shows no spinner is a self-loop after this
 # long; a late effect is caught before the next tap (_late_effect_seen).
-OUTCOME_IDLE_S = 0.95
-OUTCOME_FAST_IDLE_MAX_S = 0.85
+OUTCOME_IDLE_S = 0.34
+OUTCOME_FAST_IDLE_MAX_S = 0.20
 OUTCOME_POLL_GROWTH = 1.35
-OUTCOME_POLL_MAX_S = 0.65
+OUTCOME_POLL_MAX_S = 0.35
 ROLE_CALL_TIMEOUT_S = 3.5
 # A tap that changed nothing may still open another app this long after it.
 LATE_APP_SWITCH_S = 12.0
@@ -960,10 +959,18 @@ class ExplorationEngine:
         if not ranked:
             return
         plan_entries: list[tuple[str, str]] = []
+        screen_title = node.name or node.screen_id[:8]
         for idx, reason in ranked:
             if 0 <= idx < len(pool):
                 el = pool[idx]
-                plan_entries.append((action_id_for(el), reason))
+                lbl = el.label or el.test_id or el.element_type or "элемент"
+                if reason and lbl.lower() not in reason.lower():
+                    formatted = f"{reason.rstrip('.')} — проверяем «{lbl}»."
+                elif reason:
+                    formatted = reason
+                else:
+                    formatted = f"Проверяем элемент «{lbl}» на экране «{screen_title}»."
+                plan_entries.append((action_id_for(el), formatted))
         if plan_entries:
             self._ai_screen_plans[node.screen_id] = plan_entries
 
@@ -1016,7 +1023,7 @@ class ExplorationEngine:
         plan_task = self._ai_plan_tasks.get(state_id)
         if state_id not in self._ai_screen_plans and plan_task is not None and not plan_task.done():
             try:
-                await asyncio.wait_for(asyncio.shield(plan_task), timeout=0.55)
+                await asyncio.wait_for(asyncio.shield(plan_task), timeout=0.16)
             except Exception:
                 pass
         cached_plan = self._ai_screen_plans.get(state_id)
@@ -1034,7 +1041,7 @@ class ExplorationEngine:
             t = self._spawn_role_task(self._build_ai_screen_plan(node))
             self._ai_plan_tasks[state_id] = t
             try:
-                await asyncio.wait_for(asyncio.shield(t), timeout=0.65)
+                await asyncio.wait_for(asyncio.shield(t), timeout=0.22)
             except Exception:
                 pass
             cached_plan = self._ai_screen_plans.get(state_id)
@@ -2175,7 +2182,6 @@ class ExplorationEngine:
                     timeout=SET_TEXT_TIMEOUT_S,
                 )
                 if ok:
-                    await asyncio.sleep(0.2)
                     return
                 if element.test_id:
                     # The controller already retried with read-back; typing
@@ -2363,7 +2369,7 @@ class ExplorationEngine:
             print(f"    [auto-dismiss] Tapping '{label}' at ({x}, {y})", flush=True)
             try:
                 await asyncio.wait_for(self.controller.tap_at(x, y), timeout=5)
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(0.30)
                 # This capture must not re-enter the handler if the alert
                 # is still up; the next step will try again.
                 outer, self._dismissing_popup = self._dismissing_popup, True

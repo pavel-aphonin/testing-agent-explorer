@@ -124,33 +124,33 @@ class PlannerAgent(RoleAgent):
         candidates_lines: list[str],
         recent_history: list[str],
     ) -> list[tuple[int, str]] | None:
-        """Batch-rank unexplored elements on a screen with Russian reasons in ONE call.
+        """Batch-rank unexplored elements on a screen in ONE ultra-compact call.
 
-        Eliminates synchronous per-step network wait on multi-action screens while
-        giving every step an authentic PlannerAgent ranking and Russian rationale.
+        Emits ~25–40 tokens (`{"order": [0, 2, 1], "goal": "..."}`) so gemma-4-e4b
+        finishes in ~0.35 s inside background prefetch instead of timing out at 3.5 s.
         """
         ctx_suffix = f" ({screen_context})" if screen_context else ""
-        hist_block = "\n".join(recent_history[-4:]) if recent_history else "(начало обхода)"
-        elems_block = "\n".join(candidates_lines[:24])
+        hist_block = "\n".join(recent_history[-3:]) if recent_history else "(начало)"
+        elems_block = "\n".join(candidates_lines[:20])
         sys_prompt = (
             "Ты — ИИ-планировщик обхода мобильного приложения. "
-            "Упорядочи индексы доступных НЕИССЛЕДОВАННЫХ элементов от наиболее приоритетных "
-            "(ключевые вкладки, формы входа, разделы, карточки) к второстепенным "
-            "и дай краткое обоснование в 1 предложении на русском языке для каждого. "
-            'Отвечай строго JSON: {"plan": [{"index": 0, "reason": "..."}]}'
+            "Упорядочи индексы доступных НЕИССЛЕДОВАННЫХ элементов от наиболее важных "
+            "(формы входа, основные разделы, вкладки, карточки) к второстепенным "
+            "и укажи краткую цель экрана (4-8 слов на русском языке). "
+            'Отвечай строго компактным JSON: {"order": [0, 1, 2], "goal": "..."}'
         )
         user_msg = (
             f"Экран: «{screen_name}»{ctx_suffix}\n"
-            f"Доступные элементы:\n{elems_block}\n"
-            f"Контекст последних шагов:\n{hist_block}"
+            f"Элементы:\n{elems_block}\n"
+            f"История:\n{hist_block}"
         )
         result = await self.call(
             messages=[
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_msg},
             ],
-            temperature=0.2,
-            max_tokens=384,
+            temperature=0.1,
+            max_tokens=96,
             response_format={"type": "json_object"},
         )
         if result is None:
@@ -158,6 +158,22 @@ class PlannerAgent(RoleAgent):
         parsed = _safe_json_parse(result)
         if not parsed:
             return None
+        order = parsed.get("order")
+        if isinstance(order, list):
+            goal = str(parsed.get("goal") or parsed.get("reason") or "").strip()
+            out_compact: list[tuple[int, str]] = []
+            seen_compact: set[int] = set()
+            for raw in order:
+                try:
+                    idx = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if idx in seen_compact:
+                    continue
+                seen_compact.add(idx)
+                out_compact.append((idx, goal))
+            if out_compact:
+                return out_compact
         items = parsed.get("plan")
         if not isinstance(items, list):
             return None

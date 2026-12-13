@@ -169,10 +169,9 @@ class IOSSimulatorManager:
             await _exec(
                 "open", "-g", "-a", "Simulator",
                 "--args", "-CurrentDeviceUDID", self.udid,
-                timeout=10.0,
+                timeout=2.5,
             )
-            # Give Simulator.app a moment to create the window
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.3)
         except Exception:
             logger.warning("Could not open Simulator.app GUI — live mirror will be unavailable")
         logger.info("Simulator %s booted", self.udid)

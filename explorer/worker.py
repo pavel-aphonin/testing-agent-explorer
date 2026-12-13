@@ -518,11 +518,31 @@ class RealExecutor:
                             "SimMirror started (pid=%s, port=%s, log=%s)",
                             mirror_proc.pid, mirror_port, mirror_log_path,
                         )
-                        # Sanity check: did it actually stay alive?
-                        await asyncio.sleep(1.0)
-                        if mirror_proc.returncode is not None:
+                        # Sanity check: did SimMirror bind AND capture a real window?
+                        # Scanning 200+ macOS windows via ScreenCaptureKit can take ~1.5s
+                        # before SimMirror exits with Code=1 ("No matching window found").
+                        mirror_ok = False
+                        for _ in range(5):
+                            await asyncio.sleep(0.4)
+                            if mirror_proc.returncode is not None:
+                                break
+                            try:
+                                async with httpx.AsyncClient(timeout=0.5, trust_env=False) as hc:
+                                    r = await hc.get(f"http://127.0.0.1:{mirror_port}/snapshot.jpg")
+                                    if r.status_code == 200 and len(r.content) > 100:
+                                        mirror_ok = True
+                                        break
+                            except Exception:
+                                pass
+                        if not mirror_ok:
+                            if mirror_proc.returncode is None:
+                                mirror_proc.terminate()
+                                try:
+                                    await asyncio.wait_for(mirror_proc.wait(), timeout=1.5)
+                                except Exception:
+                                    mirror_proc.kill()
                             logger.warning(
-                                "SimMirror died immediately (exit=%s). See %s",
+                                "SimMirror did not capture window (exit=%s); switching to HeadlessSimMirror. See %s",
                                 mirror_proc.returncode, mirror_log_path,
                             )
                             mirror_proc = None
@@ -567,6 +587,28 @@ class RealExecutor:
                         app_bundle_id=bundle_id,
                         journal_path=self._output_root / f"shared_{config['shared_group_id']}.jsonl",
                     )
+
+            event_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+            async def _drain_events() -> None:
+                while True:
+                    ev = await event_queue.get()
+                    if ev is None:
+                        event_queue.task_done()
+                        break
+                    try:
+                        await event_sink(ev)
+                    except RunCancelled:
+                        event_queue.task_done()
+                        raise
+                    except Exception:
+                        logger.debug("Non-fatal background event_sink error", exc_info=True)
+                    event_queue.task_done()
+
+            event_drainer = asyncio.create_task(_drain_events())
+
+            async def fast_event_sink(ev: dict[str, Any]) -> None:
+                event_queue.put_nowait(ev)
 
             if mode is ExplorationMode.AI and os.environ.get("TA_LEGACY_LLM_LOOP") == "1":
                 from explorer.llm_loop import LLMExplorationLoop
@@ -633,7 +675,7 @@ class RealExecutor:
                     mode=mode,
                     max_steps=max_steps,
                     prior_provider=prior_provider,
-                    event_callback=event_sink,
+                    event_callback=fast_event_sink,
                     test_data=config.get("test_data") or {},
                     forbidden=config.get("forbidden") or [],
                     coordinator=shared_coord,
@@ -664,7 +706,7 @@ class RealExecutor:
                     mode=mode,
                     max_steps=max_steps,
                     prior_provider=None,
-                    event_callback=event_sink,
+                    event_callback=fast_event_sink,
                     test_data=config.get("test_data") or {},
                     forbidden=config.get("forbidden") or [],
                     coordinator=shared_coord,
@@ -877,6 +919,8 @@ class RealExecutor:
 
             try:
                 result = await loop.run()
+                await event_queue.put(None)
+                await event_drainer
                 logger.info(
                     "Loop result: %s",
                     result.stats() if hasattr(result, "stats") else type(result).__name__,
@@ -900,6 +944,12 @@ class RealExecutor:
                 # User deleted or cancelled the run — stop cleanly, don't mark failed.
                 logger.info("Run %s cancelled by user, stopping loop", exc.run_id)
         finally:
+            if "event_drainer" in locals() and not event_drainer.done():
+                try:
+                    event_queue.put_nowait(None)
+                    await asyncio.wait_for(event_drainer, timeout=5.0)
+                except Exception:
+                    event_drainer.cancel()
             resources.stop()
             try:
                 timing.save(output_dir / "timing.json")

@@ -20,29 +20,29 @@ LAUNCH_DELAY = 3.0
 # A relaunch waited 1 + 3 s every time: 63 relaunches, 4.2 of 57.7 min on
 # Wikipedia run 10. Now the app's first screen is polled for (_await_launch):
 # its own tree with something to tap, the same in two reads in a row.
-TERMINATE_DELAY = 0.25
-LAUNCH_MIN_S = 0.25
-LAUNCH_POLL_S = 0.25
+TERMINATE_DELAY = 0.08
+LAUNCH_MIN_S = 0.10
+LAUNCH_POLL_S = 0.10
 LAUNCH_MAX_S = 6.0
 # What a first screen offers; a launch storyboard (splash) offers none.
 _LAUNCH_ACTION_TYPES = frozenset({
     "Button", "Cell", "Link", "TextField", "SecureTextField", "Switch", "RadioButton", "Tab",
 })
-BACK_DELAY = 1.0
+BACK_DELAY = 0.6
 # Instead of BACK_DELAY and SETTLE_DELAY the screen is polled until it has
 # changed and holds (see _await_change). Fixed waits on replayed steps and
 # back presses cost 386 of 3298 s on Wikipedia run 2.
-CHANGE_POLL_S = 0.16
-BACK_MAX_S = 1.1
-STEP_MAX_S = 2.5
+CHANGE_POLL_S = 0.07
+BACK_MAX_S = 0.55
+STEP_MAX_S = 2.0
 # Polls start every CHANGE_POLL_S and slow down by POLL_GROWTH up to
 # POLL_MAX_S: a screen that does not change is not read 11 times in 3.5 s.
 POLL_GROWTH = 1.4
-POLL_MAX_S = 0.7
+POLL_MAX_S = 0.45
 # Between replayed steps the next step's element is waited for (it is
 # looked up anyway) instead of the whole screen settling; only a short
 # pause lets the transition animation finish first.
-STEP_ANIMATION_S = 0.2
+STEP_ANIMATION_S = 0.08
 ELEMENT_WAIT_S = 3.5
 ELEMENT_TRIES = 6
 MAX_BACK_ATTEMPTS = 5

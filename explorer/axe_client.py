@@ -393,7 +393,7 @@ def _as_typed(text: str) -> str:
 
 # Extra wait after the keyboard is up: when moving between fields the
 # keyboard is already visible, but focus has not moved yet.
-_FOCUS_SETTLE_S = 0.35
+_FOCUS_SETTLE_S = 0.08
 # Scrolling elements into view (see AXeExplorerClient.scroll_into_view).
 # Margins keep taps off the navigation bar and the tab bar; a slow swipe
 # avoids flinging the content past the target.
@@ -403,15 +403,14 @@ _SCROLL_BOTTOM_MARGIN_NO_TAB_BAR = 40
 _MAX_SCROLL_SWIPES = 14
 # Horizontal swipes keep this far from the edges: an edge swipe means «back».
 _CAROUSEL_EDGE_PT = 40
-# Sideways swipes are slow: at 0.6 s a carousel flings on, 250 pt for a
-# 100 pt swipe (testbed), and the card bounced past the screen both ways.
-# At 2 s the content moves as far as the finger.
-_CAROUSEL_SWIPE_DURATION_S = "2.0"
+# Sideways swipes stay below UIKit momentum-flick velocity (~150 pt/s): at 1.0 s
+# a 100–160 pt drag moves smoothly without flinging past the card, saving 1 s/swipe.
+_CAROUSEL_SWIPE_DURATION_S = "1.0"
 # After a swipe the target is read until two reads agree (see _read_until_still).
-_SWIPE_STILL_POLL_S = 0.12
-_SWIPE_STILL_MAX_S = 1.5
-_SCROLL_SWIPE_DURATION_S = "0.35"
-_SCROLL_SETTLE_S = 0.25
+_SWIPE_STILL_POLL_S = 0.06
+_SWIPE_STILL_MAX_S = 1.2
+_SCROLL_SWIPE_DURATION_S = "0.22"
+_SCROLL_SETTLE_S = 0.15
 _MIN_SCROLL_SWIPE_PT = 60
 # A swipe that moves the element less than this hit the end of the content.
 _SCROLL_NO_MOVE_PT = 4
@@ -426,7 +425,7 @@ _BACK_BUTTON_MAX_Y = 200
 # Verified switch taps (see AXeExplorerClient.tap_switch). A permission
 # prompt can take ~1 s to replace the app in the AX tree.
 _SWITCH_ATTEMPTS = 3
-_SWITCH_SETTLE_S = 0.6
+_SWITCH_SETTLE_S = 0.28
 # USB HID usage ids for ``axe key`` / ``axe key-combo``.
 _HID_LEFT_GUI = "227"
 _HID_KEY_A = "4"
@@ -628,6 +627,7 @@ class AXeExplorerClient:
         self.scan_web_content = True
         # (epoch, time, elements) of the last tree read; see get_ui_elements.
         self._last_read: tuple | None = None
+        self._last_web_snap: tuple[int, float, tuple | None] | None = None
 
     async def connect(self, udid: str) -> None:
         self._udid = udid
@@ -959,8 +959,8 @@ class AXeExplorerClient:
             # With a hardware/HID keyboard connected, iOS hides the on-screen
             # software keyboard so wait_for_keyboard(5000) used to burn 5 s
             # and ~20 describe-ui polls per field before typing anyway.
-            await self.wait_for_keyboard(700 if attempt == 1 else 2000)
-            await asyncio.sleep(_FOCUS_SETTLE_S)
+            await self.wait_for_keyboard(100 if attempt == 1 else 1200)
+            await asyncio.sleep(_FOCUS_SETTLE_S if attempt == 1 else 0.28)
             # Clearing costs two HID commands, 1.5 s (testbed: half of a
             # 3.4 s field). Most fields are empty when first filled, so the
             # first attempt types straight away; the read-back below catches
@@ -991,8 +991,8 @@ class AXeExplorerClient:
         return False
 
     async def _field_holds_soon(self, test_id: str, text: str) -> bool:
-        """Read the field back until it holds ``text``, up to ~0.45 s."""
-        for delay in (0.1, 0.15, 0.2):
+        """Read the field back until it holds ``text``, up to ~0.30 s."""
+        for delay in (0.04, 0.08, 0.16):
             await asyncio.sleep(delay)
             if await self._field_holds(test_id, text):
                 return True
@@ -1191,6 +1191,9 @@ class AXeExplorerClient:
 
     async def _web_snapshot(self) -> tuple[tuple, list[str] | None] | None:
         """Page cache key and optional web control labels from one AXe agent snapshot."""
+        cached = self._last_web_snap
+        if cached is not None and cached[0] == _screen_epoch and time.monotonic() - cached[1] < 2.0:
+            return cached[2]
         # First WKWebView open cold-boots WebKit XPC (~3.2–4.0 s); cutting off
         # at 3.0 s forced a 37-point uncached grid scan (~9.7 s) + rescan.
         code, stdout, _ = await _run(
@@ -1199,7 +1202,9 @@ class AXeExplorerClient:
         )
         if code != 0:
             return None
-        return web_content.parse_agent_snapshot_with_key(stdout)
+        parsed = web_content.parse_agent_snapshot_with_key(stdout)
+        self._last_web_snap = (_screen_epoch, time.monotonic(), parsed)
+        return parsed
 
     async def _probe_point(self, x: int, y: int) -> dict | None:
         """The element at a point; reaches into web pages, which the full
