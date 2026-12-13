@@ -38,22 +38,28 @@ def test_tab_bar_radio_buttons_are_actions():
 # ------------------------------------------------------------ AXe client
 
 def _client(monkeypatch, trees: list[list[dict]]):
-    """AXe client reading ``trees`` in turn (the last repeats); records calls."""
+    """AXe client showing ``trees`` in turn: each swipe or tap moves to the
+    next one (the last repeats), reads in between see the same screen, as a
+    real screen at rest does; records calls."""
     calls: list[list[str]] = []
     taps: list[tuple[int, int]] = []
-    reads = iter(trees)
-    last = {"tree": trees[0]}
+    state = {"i": 0}
+
+    def advance():
+        state["i"] = min(state["i"] + 1, len(trees) - 1)
 
     async def fake_run(args, timeout=15):
         calls.append(args)
+        if "swipe" in args:
+            advance()
         return 0, "", ""
 
     async def get_ui_elements(self, reuse=False):
-        last["tree"] = next(reads, last["tree"])
-        return last["tree"]
+        return trees[state["i"]]
 
     async def tap_at(self, x, y):
         taps.append((x, y))
+        advance()
         return axe_client.TapResult()
 
     monkeypatch.setattr(axe_client, "_run", fake_run)

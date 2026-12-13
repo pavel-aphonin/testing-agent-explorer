@@ -150,7 +150,7 @@ class AxeServe:
             return False
         # describe-ui --point runs 16-wide in web_content.scan; queueing 38
         # point queries behind one stdin lock took 9.6s vs 2.8s in parallel.
-        if sub == "describe-ui" and (not self.reads_ok or "--point" in args):
+        if sub == "describe-ui" and (not self.reads_ok or "--point" in args or "--agent" in args):
             return False
         if "--output" in args or "--udid" not in args:
             return False

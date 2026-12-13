@@ -145,3 +145,34 @@ async def test_an_overshoot_is_corrected_in_shorter_steps(monkeypatch):
     first, back, again = _swipes(calls)
     assert _length(back) < _length(first)
     assert _length(again) < _length(back) or _length(again) == 60
+
+
+async def test_a_card_still_decelerating_is_tapped_only_once_at_rest(monkeypatch):
+    # run-traps-9: «Дальняя карта» was read 0.25 s after the swipe while the
+    # carousel still moved; the tap only stopped the scroll and
+    # carousel_detail was never opened. Reads continue until two agree.
+    from explorer import axe_client
+    from explorer.axe_client import AXeExplorerClient
+
+    client, calls, _ = _client(monkeypatch, [[_card(540)]])
+    after_swipe = iter([[_card(300)], [_card(190)], [_card(150)], [_card(150)]])
+    state = {"moving": False, "tree": [_card(540)]}
+    orig_run = axe_client._run
+
+    async def run(args, timeout=15):
+        if "swipe" in args:
+            state["moving"] = True
+        return await orig_run(args, timeout)
+
+    async def read(self, reuse=False, web=True):
+        if state["moving"]:
+            state["tree"] = next(after_swipe, state["tree"])
+        return state["tree"]
+
+    monkeypatch.setattr(axe_client, "_run", run)
+    monkeypatch.setattr(AXeExplorerClient, "get_ui_elements", read)
+
+    frame = await client.scroll_into_view("GenericElement", "Отели", "Отели", _at(540))
+
+    assert frame["x"] == 150
+    assert len(_swipes(calls)) == 1

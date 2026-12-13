@@ -409,7 +409,7 @@ def _web_client(monkeypatch):
     from explorer import axe_client
     from explorer.axe_client import AXeExplorerClient
 
-    calls = {"tree": 0, "point": 0}
+    calls = {"tree": 0, "point": 0, "agent": 0}
     tree = _json.dumps([{"type": "Application", "AXLabel": "Testbed", "frame": {"x": 0, "y": 0, "width": 402, "height": 874},
         "children": [{"type": "ScrollArea", "AXLabel": "", "frame": {"x": 0, "y": 154, "width": 402, "height": 686},
                       "children": []}]}]).encode()
@@ -427,6 +427,9 @@ def _web_client(monkeypatch):
         if "--point" in args:
             calls["point"] += 1
             return _Proc(link)
+        if "--agent" in args:
+            calls["agent"] += 1
+            return _Proc(b"{}")
         calls["tree"] += 1
         return _Proc(tree)
 
@@ -677,7 +680,7 @@ async def test_scroll_into_view_looks_in_native_tree_before_probing_web_pages(mo
     from explorer import axe_client
     from explorer.axe_client import AXeExplorerClient
 
-    calls = {"tree": 0, "point": 0}
+    calls = {"tree": 0, "point": 0, "agent": 0}
     tree = _json.dumps([{
         "type": "Application", "AXLabel": "Wikipedia",
         "frame": {"x": 0, "y": 0, "width": 402, "height": 874},

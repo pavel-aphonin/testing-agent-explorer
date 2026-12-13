@@ -407,7 +407,9 @@ _CAROUSEL_EDGE_PT = 40
 # 100 pt swipe (testbed), and the card bounced past the screen both ways.
 # At 2 s the content moves as far as the finger.
 _CAROUSEL_SWIPE_DURATION_S = "2.0"
-_CAROUSEL_SETTLE_S = 0.8
+# After a swipe the target is read until two reads agree (see _read_until_still).
+_SWIPE_STILL_POLL_S = 0.12
+_SWIPE_STILL_MAX_S = 1.5
 _SCROLL_SWIPE_DURATION_S = "0.35"
 _SCROLL_SETTLE_S = 0.25
 _MIN_SCROLL_SWIPE_PT = 60
@@ -1127,7 +1129,16 @@ class AXeExplorerClient:
             raw = json.loads(stdout)
             roots = raw if isinstance(raw, list) else [raw]
             if web and self.scan_web_content and self._width:
-                added = await web_content.fill_hollow_areas(roots, self._probe_point, self._width, self._height)
+                expected, page_key = None, None
+                if web_content.hollow_areas(roots, self._width, self._height):
+                    snap = await self._web_snapshot()
+                    if snap is not None:
+                        page_hash, expected = snap
+                        page_key = (page_hash, tuple(expected))
+                added = await web_content.fill_hollow_areas(
+                    roots, self._probe_point, self._width, self._height,
+                    expected=expected, page_key=page_key,
+                )
                 if added:
                     logger.info("Web content: %d elements found by point queries", added)
             # A read is complete when nothing is left out: the web scan ran,
@@ -1151,6 +1162,16 @@ class AXeExplorerClient:
         except json.JSONDecodeError as e:
             logger.warning(f"AXe JSON parse error: {e}")
             return []
+
+    async def _web_snapshot(self) -> tuple[str, list[str]] | None:
+        """Labels of the web controls on screen from one AXe agent snapshot."""
+        code, stdout, _ = await _run(
+            [AXE, "describe-ui", "--agent", "--web", "--view", "reading", "--udid", self._udid],
+            timeout=DESCRIBE_UI_TIMEOUT_S,
+        )
+        if code != 0:
+            return None
+        return web_content.parse_agent_snapshot(stdout)
 
     async def _probe_point(self, x: int, y: int) -> dict | None:
         """The element at a point; reaches into web pages, which the full
@@ -1489,7 +1510,7 @@ class AXeExplorerClient:
                     row_scale /= 2  # overshot: come back in shorter steps
                 last_side = side
                 await self._swipe_row(current, row_scale)
-                tree = await (self.get_ui_elements(web=need_web) if accepts_web else self.get_ui_elements())
+                tree = await self._read_until_still(same, ordinal, "x", need_web, accepts_web)
                 elements = sorted((el for el in tree if same(el)), key=_reading_order)
                 moved = (elements[ordinal].get("frame") or {}) if ordinal < len(elements) else None
                 if moved is None:
@@ -1524,8 +1545,7 @@ class AXeExplorerClient:
                 "--end-x", str(x), "--end-y", str(int(end)),
                 "--duration", _SCROLL_SWIPE_DURATION_S, "--udid", self._udid,
             ])
-            await asyncio.sleep(_SCROLL_SETTLE_S)
-            tree = await (self.get_ui_elements(web=need_web) if accepts_web else self.get_ui_elements())
+            tree = await self._read_until_still(same, ordinal, "y", need_web, accepts_web)
             elements = sorted((el for el in tree if same(el)), key=_reading_order)
             moved = (elements[ordinal].get("frame") or {}) if ordinal < len(elements) else None
             if moved is None:
@@ -1568,7 +1588,39 @@ class AXeExplorerClient:
             "--end-x", str(int(end)), "--end-y", y,
             "--duration", _CAROUSEL_SWIPE_DURATION_S, "--udid", self._udid,
         ])
-        await asyncio.sleep(_CAROUSEL_SETTLE_S)
+
+    async def _read_until_still(self, same, ordinal: int, axis: str, need_web: bool, accepts_web: bool) -> list[dict]:
+        """Read the tree after a swipe until the target stops moving.
+
+        A fixed pause either wastes time or, if too short, returns a frame of
+        content still decelerating: run-traps-9 tapped «Дальняя карта» 0.25 s
+        after a carousel swipe, the tap only stopped the scroll and
+        carousel_detail was never found. Two reads in a row agreeing on the
+        target's position (or on its absence) mean the content is at rest.
+        """
+
+        async def read() -> list[dict]:
+            return await (self.get_ui_elements(web=need_web) if accepts_web else self.get_ui_elements())
+
+        def pos(tree: list[dict]) -> float | None:
+            found = sorted((el for el in tree if same(el)), key=_reading_order)
+            if ordinal >= len(found):
+                return None
+            return (found[ordinal].get("frame") or {}).get(axis)
+
+        await asyncio.sleep(_SWIPE_STILL_POLL_S)
+        tree = await read()
+        prev = pos(tree)
+        deadline = time.monotonic() + _SWIPE_STILL_MAX_S
+        while time.monotonic() < deadline:
+            await asyncio.sleep(_SWIPE_STILL_POLL_S)
+            nxt = await read()
+            cur = pos(nxt)
+            tree = nxt
+            if cur == prev or (cur is not None and prev is not None and abs(cur - prev) < 1):
+                break
+            prev = cur
+        return tree
 
     def _visible_text(self, tree: list[dict], label: str | None) -> dict | None:
         """Frame of an uncovered on-screen text reading ``label``."""

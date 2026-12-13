@@ -57,6 +57,35 @@ Probe = Callable[[int, int], Awaitable["dict | None"]]
 # it would make the next read «agree» with a half-loaded page.
 CACHE_SECONDS = 10.0
 _cache: dict[tuple, tuple[float, list[dict], bool]] = {}
+# Scans keyed by page content (see fill_hollow_areas): valid across inputs.
+PAGE_CACHE_SECONDS = 120.0
+_page_cache: dict[tuple, tuple[float, list[dict]]] = {}
+
+
+def parse_agent_snapshot(stdout: str) -> tuple[str, list[str]] | None:
+    """(screen hash, web control labels) from ``axe describe-ui --agent --web``
+    output; None when it cannot be read."""
+    import json
+
+    try:
+        data = json.loads(stdout)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    cap = ((data if isinstance(data, dict) else {}).get("data") or {})
+    cap = cap.get("capture") if isinstance(cap, dict) else None
+    if not isinstance(cap, dict):
+        return None
+    rows = cap.get("rows") or cap.get("targets")
+    if not isinstance(rows, list) or cap.get("truncated"):
+        return None
+    labels = []
+    for row in rows:
+        parts = str(row).split("|")
+        if parts and parts[0].startswith("w") and len(parts) >= 4:
+            if not parts[3].strip():
+                return None  # an unlabelled control can only be found by the full grid
+            labels.append(parts[3])
+    return str(cap.get("screenHash") or ""), labels
 
 
 def forget() -> None:
@@ -169,8 +198,23 @@ def _as_node(hit: dict) -> dict:
     }
 
 
-async def scan(area: dict, probe: Probe, width: float, height: float) -> list[dict]:
-    """Elements a grid of point queries finds inside ``area``."""
+def _labels_found(found: list[dict], expected: list[str]) -> bool:
+    seen = {(n.get("AXLabel") or "").strip() for n in found} | {
+        (n.get("AXValue") or "").strip() for n in found
+    }
+    return all(lbl.strip() in seen for lbl in expected if lbl.strip())
+
+
+async def scan(
+    area: dict, probe: Probe, width: float, height: float, expected: list[str] | None = None,
+) -> list[dict]:
+    """Elements a grid of point queries finds inside ``area``.
+
+    ``expected``: labels of the page's controls as AXe's agent snapshot lists
+    them (one 0.35 s call). Probing stops once every one of them is found,
+    after the first batch at least (it covers the top of the page: titles,
+    error banners). ``None``: unknown, the whole grid is probed.
+    """
     found: list[dict] = []
     seen: set[tuple] = set()
     pending = grid(_frame(area), width, height)
@@ -188,24 +232,42 @@ async def scan(area: dict, probe: Probe, width: float, height: float) -> list[di
                 continue
             seen.add(key)
             found.append(_as_node(hit))
+        if expected is not None and _labels_found(found, expected):
+            break
         pending = [p for p in pending if not any(_inside(p, n["frame"]) for n in found)]
     found.sort(key=lambda n: (_frame(n).get("y", 0), _frame(n).get("x", 0)))
     return found
 
 
-async def fill_hollow_areas(roots: list, probe: Probe, width: float, height: float) -> int:
+async def fill_hollow_areas(
+    roots: list, probe: Probe, width: float, height: float,
+    expected: list[str] | None = None, page_key: tuple | None = None,
+) -> int:
     """Put what the probes find into each hollow scroll view; returns the
-    number of elements added."""
+    number of elements added.
+
+    ``page_key`` identifies the page content (AXe's screen hash plus the web
+    control labels): a scan made for the same key is reused as is, with no
+    second confirming scan and across inputs that did not change the page
+    (testbed run-traps-9: the same web screen scanned 2-4 times per step).
+    """
     added = 0
     for area in hollow_areas(roots, width, height):
         key = tuple(round(_frame(area).get(k, 0)) for k in ("x", "y", "width", "height"))
+        if page_key is not None:
+            hit = _page_cache.get((page_key, key))
+            if hit is not None and time.monotonic() - hit[0] < PAGE_CACHE_SECONDS:
+                elements = [dict(e, children=[]) for e in hit[1]]
+                area.setdefault("children", []).extend(elements)
+                added += len(elements)
+                continue
         cached = _cache.get(key)
         fresh = cached is not None and time.monotonic() - cached[0] < CACHE_SECONDS
-        if fresh and cached[2]:
+        if page_key is None and fresh and cached[2]:
             elements = cached[1]
         else:
             started = time.monotonic()
-            elements = await scan(area, probe, width, height)
+            elements = await scan(area, probe, width, height, expected)
             # Point queries run in parallel: their summed time overstates
             # what a scan costs; this is the wall time.
             timing.record("web scan (wall)", time.monotonic() - started)
@@ -213,6 +275,8 @@ async def fill_hollow_areas(roots: list, probe: Probe, width: float, height: flo
             if elements:
                 confirmed = fresh and cached[1] == elements
                 _cache[key] = (time.monotonic(), elements, confirmed)
+                if page_key is not None and expected is not None and _labels_found(elements, expected):
+                    _page_cache[(page_key, key)] = (time.monotonic(), elements)
         area.setdefault("children", []).extend(elements)
         added += len(elements)
     return added

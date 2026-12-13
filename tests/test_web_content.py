@@ -14,8 +14,10 @@ import pytest
 @pytest.fixture(autouse=True)
 def _fresh_cache():
     web_content.forget()
+    web_content._page_cache.clear()
     yield
     web_content.forget()
+    web_content._page_cache.clear()
 
 
 def _node(type_, label="", children=(), frame=(0, 0, 402, 874), value=""):
@@ -257,3 +259,85 @@ def test_the_grid_reads_the_page_down_a_column_and_across_its_bars():
 
 def test_an_area_too_small_for_a_grid_gets_none():
     assert web_content.grid({"x": 0, "y": 900, "width": 402, "height": 40}, 402, 874) == []
+
+
+# --- agent snapshot oracle (testbed run-traps-9: 3.4-4.4 s per web read) ---------
+
+AGENT_OK = json.dumps({"data": {"capture": {
+    "screenHash": "b1335571e8e2b217", "truncated": False,
+    "rows": ["e9|tap|button|Testbed|", "w1|tap|link|Открыть деталь|", "e17|swipe|scroll-view||"],
+}}})
+
+
+def test_agent_snapshot_gives_web_labels_and_hash():
+    assert web_content.parse_agent_snapshot(AGENT_OK) == ("b1335571e8e2b217", ["Открыть деталь"])
+
+
+def test_an_unreadable_truncated_or_unlabelled_snapshot_means_unknown():
+    assert web_content.parse_agent_snapshot("not json") is None
+    assert web_content.parse_agent_snapshot(json.dumps([{"type": "Application"}])) is None
+    truncated = json.loads(AGENT_OK)
+    truncated["data"]["capture"]["truncated"] = True
+    assert web_content.parse_agent_snapshot(json.dumps(truncated)) is None
+    unlabelled = json.loads(AGENT_OK)
+    unlabelled["data"]["capture"]["rows"].append("w2|tap|button||")
+    assert web_content.parse_agent_snapshot(json.dumps(unlabelled)) is None
+
+
+async def test_scan_stops_once_every_listed_control_is_found(monkeypatch):
+    monkeypatch.setattr(web_content, "PARALLEL_PROBES", 4)
+    calls = []
+
+    async def probe(x, y):
+        calls.append((x, y))
+        return LINK if 220 < y < 260 else TEXT if y < 220 else _node("Group", frame=(0, 154, 402, 686))
+
+    full = await web_content.scan(_web_view(), probe, 402, 874)
+    n_full = len(calls)
+    calls.clear()
+    early = await web_content.scan(_web_view(), probe, 402, 874, expected=["Открыть деталь"])
+
+    assert ("Link", "Открыть деталь") in [(n["type"], n["AXLabel"]) for n in early]
+    assert len(calls) < n_full
+    assert [n["AXLabel"] for n in full if n["type"] == "Link"] == ["Открыть деталь"]
+
+
+async def test_a_page_seen_before_is_reused_across_inputs_without_probing(monkeypatch):
+    calls = []
+
+    async def probe(x, y):
+        calls.append((x, y))
+        return LINK if 220 < y < 260 else _node("Group", frame=(0, 154, 402, 686))
+
+    key = ("hash", ("Открыть деталь",))
+    roots = _app(_web_view())
+    await web_content.fill_hollow_areas(roots, probe, 402, 874, expected=["Открыть деталь"], page_key=key)
+    first = len(calls)
+    web_content.forget()  # a tap happened
+    again = _app(_web_view())
+    added = await web_content.fill_hollow_areas(again, probe, 402, 874, expected=["Открыть деталь"], page_key=key)
+
+    assert first > 0 and len(calls) == first
+    assert added == 1
+
+
+async def test_another_page_behind_the_same_native_screen_is_scanned_again(monkeypatch):
+    calls = []
+
+    async def probe(x, y):
+        calls.append((x, y))
+        return LINK if 220 < y < 260 else _node("Group", frame=(0, 154, 402, 686))
+
+    await web_content.fill_hollow_areas(_app(_web_view()), probe, 402, 874,
+                                        expected=["Открыть деталь"], page_key=("h", ("Открыть деталь",)))
+    first = len(calls)
+    await web_content.fill_hollow_areas(_app(_web_view()), probe, 402, 874,
+                                        expected=["К списку"], page_key=("h", ("К списку",)))
+    assert len(calls) > first
+
+
+def test_agent_snapshots_never_go_over_serve():
+    from explorer.axe_serve import AxeServe
+
+    s = AxeServe("/bin/axe", "SIM")
+    assert not s.eligible(["/bin/axe", "describe-ui", "--agent", "--web", "--view", "reading", "--udid", "SIM"])
