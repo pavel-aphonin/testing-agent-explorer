@@ -20,6 +20,7 @@ _TEST_DATA_ALIASES: dict[str, tuple[str, ...]] = {
     "email":    ("email", "login", "username"),
     "password": ("password", "pass", "pwd"),
     "phone":    ("phone", "tel", "mobile"),
+    "otp":      ("sms_code", "otp", "sms", "verification_code"),
     "name":     ("name", "fullname", "user"),
     "search":   ("search", "query", "q"),
     "number":   ("number", "amount", "value"),
@@ -33,6 +34,7 @@ _TEST_DATA_ALIASES: dict[str, tuple[str, ...]] = {
 FIELD_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("email", re.compile(r"email|mail|e-mail|почта", re.IGNORECASE)),
     ("password", re.compile(r"password|pass|пароль", re.IGNORECASE)),
+    ("otp", re.compile(r"sms|смс|код\s+(?:из|подтвержд)|otp|verif\w*\s*code|одноразов", re.IGNORECASE)),
     ("phone", re.compile(r"phone|tel\b|тел\b|телефон|мобильный", re.IGNORECASE)),
     ("name", re.compile(r"name|имя|фамилия|фио|lastname|firstname|user.?name", re.IGNORECASE)),
     ("search", re.compile(r"search|поиск|найти|query", re.IGNORECASE)),
@@ -45,7 +47,7 @@ FIELD_PATTERNS: list[tuple[str, re.Pattern]] = [
 # logs or persisted run events. Audit (PER-104 #6) flagged the prior
 # behaviour where input values were logged verbatim — exposing the
 # workspace's password / API token to anyone with log access.
-SENSITIVE_FIELD_TYPES: frozenset[str] = frozenset({"password"})
+SENSITIVE_FIELD_TYPES: frozenset[str] = frozenset({"password", "otp"})
 
 # Substring tokens (case-insensitive) that mark a field as sensitive
 # even when its classification is "generic". Catches custom labels
@@ -163,6 +165,11 @@ BUILTIN_VARIANTS: dict[str, list[tuple[str, str]]] = {
         ("abc", "non_numeric"),
         ("12", "too_short"),
         ("+7 900 000-00-0" * 20, "overflow"),
+    ],
+    "otp": [
+        ("0000", "valid"),
+        ("", "empty"),
+        ("12", "too_short"),
     ],
     "name": [
         ("Test User", "valid"),

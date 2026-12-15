@@ -2128,7 +2128,8 @@ class ExplorationEngine:
     # ------------------------------------------------------------------ PIN
 
     def _pin(self) -> str | None:
-        return self.form_filler.test_data.get("pin")
+        td = self.form_filler.test_data
+        return td.get("pin") or td.get("pin_code") or td.get("pincode")
 
     async def _type_pin(self) -> bool:
         """Tap the PIN digits from test data on the current keypad screen."""
