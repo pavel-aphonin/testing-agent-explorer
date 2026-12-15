@@ -344,6 +344,8 @@ class FormFiller:
         for value, category in variants:
             if category not in self._tried_variants[uid]:
                 self._tried_variants[uid].add(category)
+                if category == "valid":
+                    return (self.get_valid_value_for(element), "valid")
                 return (value, category)
 
         return None  # All variants tried

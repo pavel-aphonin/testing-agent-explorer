@@ -2327,8 +2327,9 @@ class ExplorationEngine:
         self.current_screen_id = new_node.screen_id
 
     SUBMIT_KEYWORDS = (
-        "войти", "вход", "login", "log in", "sign in",
-        "submit", "send", "ok", "continue", "next", "далее",
+        "войти", "вход", "зайти", "login", "log in", "sign in",
+        "submit", "send", "ok", "continue", "next", "далее", "продолжить",
+        "подтвердить", "перевести", "готово",
         "регистрация", "зарегистрировать", "register", "sign up",
         "сохранить", "save", "apply",
     )

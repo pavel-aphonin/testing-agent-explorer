@@ -830,6 +830,36 @@ class RealExecutor:
             scenarios_cfg = config.get("scenarios") or []
             if scenarios_cfg:
                 try:
+                    # Dismiss any SpringBoard launch alerts (push-notification
+                    # permission, AWeassist icon-change notice) BEFORE handing
+                    # control to ScenarioRunner, so step 1 sees the real app UI.
+                    if hasattr(loop, "_clear_system_ui_at_start"):
+                        await asyncio.sleep(1.5)
+                        await loop._clear_system_ui_at_start()
+
+                    async def _scenario_event_sink(ev: dict[str, Any]) -> None:
+                        await event_sink(ev)
+                        et = str(ev.get("type") or "")
+                        if et == "scenario.started":
+                            msg = ev.get("message") or "Запуск пользовательского сценария…"
+                            await event_sink({"type": "log", "step_idx": 0, "message": f"▶ Сценарий: {msg}"})
+                        elif et == "scenario.goal_action":
+                            act = ev.get("action") or "действие"
+                            lbl = ev.get("element_label")
+                            rsn = ev.get("reasoning") or ""
+                            istep = ev.get("inner_step")
+                            prefix = f"Сценарий (шаг {istep})" if istep is not None else "Сценарий"
+                            target_part = f" «{lbl}»" if lbl else ""
+                            reason_part = f" — {rsn}" if rsn else ""
+                            await event_sink({
+                                "type": "log",
+                                "step_idx": 0,
+                                "message": f"🎯 {prefix}: {act}{target_part}{reason_part}"[:500],
+                            })
+                        elif et == "scenario.finished":
+                            msg = ev.get("message") or "Сценарий завершён, переходим к свободному обходу"
+                            await event_sink({"type": "log", "step_idx": 0, "message": f"✓ {msg}"})
+
                     from explorer.scenario_runner import ScenarioRunner
                     # PER-37: pass RAG endpoint + token + defect callback
                     # so the runner can auto-verify expected_result against
@@ -847,7 +877,7 @@ class RealExecutor:
                         # resolution; worker doesn't run these on its own.
                         linked_scenarios=config.get("linked_scenarios") or [],
                         test_data=config.get("test_data") or {},
-                        event_callback=event_sink,
+                        event_callback=_scenario_event_sink,
                         rag_base_url=config.get("_backend_url") or os.environ.get(
                             "TA_BACKEND_URL", "http://localhost:8000"
                         ),

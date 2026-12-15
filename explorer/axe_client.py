@@ -516,7 +516,7 @@ async def _note_hid_connection(args: list[str], restart_serve: bool = True) -> N
 SERVE_ENABLED = os.environ.get("TA_AXE_SERVE", "1") != "0"
 # A healthy describe-ui takes ~0.3 s on axe serve (~0.8 s cold); waiting 15 s
 # on a hung WebView cost 35 × 15 s = 8.75 min on step 291 of Wikipedia run 15.
-DESCRIBE_UI_TIMEOUT_S = 3.0
+DESCRIBE_UI_TIMEOUT_S = 5.5
 # udid -> the run's axe serve (registered by AXeExplorerClient.connect).
 _servers: dict[str, AxeServe] = {}
 
@@ -1066,14 +1066,23 @@ class AXeExplorerClient:
 
     async def _field_holds(self, test_id: str, text: str) -> bool:
         """True iff the field's AX value equals ``text``. Secure fields
-        expose one bullet per character, so only the length is checked."""
+        expose one bullet per character, so only the length is checked.
+        Masked numeric/phone fields (e.g. ``+7 (999) 123-45-67``) match when
+        the typed digits appear verbatim as the field's trailing digits."""
         for el in await self.get_ui_elements(web=False):
             if el.get("test_id") != test_id:
                 continue
             value = el.get("value") or ""
             if value and set(value) == {"•"}:
                 return len(value) == len(text)
-            return _as_typed(value) == _as_typed(text)
+            if _as_typed(value) == _as_typed(text):
+                return True
+            stripped_txt = "".join(c for c in text if not c.isspace() and c not in "+()-")
+            if len(stripped_txt) >= 4 and stripped_txt.isdigit():
+                val_digits = "".join(c for c in value if c.isdigit())
+                if val_digits.endswith(stripped_txt):
+                    return True
+            return False
         return False
 
     async def _device_logical_size(self, udid: str) -> tuple[int, int] | tuple[None, None]:
