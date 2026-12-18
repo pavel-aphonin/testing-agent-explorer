@@ -27,10 +27,9 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from explorer.bus.envelope import Envelope, MsgType
-from explorer.bus.streams import BusClient
+from explorer.bus.streams import create_bus_client
 from explorer.role_resolver import ModuleRole, RoleResolver
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("explorer.bus.runner")
 
 
@@ -146,6 +145,8 @@ class ModuleRunner:
         worker_token: str,
         *,
         concurrency: int | None = None,
+        bus_url: str | None = None,
+        handler: Handler | None = None,
     ):
         import os as _os
         import uuid as _uuid
@@ -164,10 +165,12 @@ class ModuleRunner:
         )
         # Unique consumer name per runner replica so horizontal runner pools
         # share the consumer group cleanly across pods/processes.
-        self._bus = BusClient(
-            consumer_name=f"{role.value.lower()}-{_os.getpid()}-{_uuid.uuid4().hex[:6]}"
+        self._bus = create_bus_client(
+            bus_url,
+            consumer_name=f"{role.value.lower()}-{_os.getpid()}-{_uuid.uuid4().hex[:6]}",
         )
-        self._handler: Handler | None = None
+        self._handler: Handler | None = handler
+        self._setup_done: bool = False
 
     async def _build_handler(self) -> Handler:
         """Construct the role's handler. Imports are local so a runner
@@ -657,10 +660,18 @@ class ModuleRunner:
 
         raise ValueError(f"No bus handler for role {self.role}")
 
-    async def run(self) -> None:
+    async def setup(self) -> None:
+        """Connect to the bus, register consumer group, and build handler."""
+        if self._setup_done:
+            return
         await self._bus.connect()
         await self._bus.ensure_group(self.wiring.consumes, self.wiring.group)
-        self._handler = await self._build_handler()
+        if self._handler is None:
+            self._handler = await self._build_handler()
+        self._setup_done = True
+
+    async def run(self, stop_event: asyncio.Event | None = None) -> None:
+        await self.setup()
         logger.info(
             "ModuleRunner[%s] consuming %s → producing %s (concurrency=%d)",
             self.role.value, self.wiring.consumes.value,
@@ -682,22 +693,32 @@ class ModuleRunner:
             finally:
                 await self._bus.ack(self.wiring.consumes, self.wiring.group, entry_id)
 
-        while True:
-            batch = await self._bus.consume(
-                self.wiring.consumes,
-                self.wiring.group,
-                count=self._concurrency,
-                block_ms=5000,
-            )
-            if not batch:
-                continue
-            if len(batch) == 1:
-                await _process_one(*batch[0])
-            else:
-                await asyncio.gather(*(_process_one(eid, env) for eid, env in batch))
+        try:
+            while stop_event is None or not stop_event.is_set():
+                batch = await self._bus.consume(
+                    self.wiring.consumes,
+                    self.wiring.group,
+                    count=self._concurrency,
+                    block_ms=1000 if stop_event is not None else 5000,
+                )
+                if not batch:
+                    continue
+                if len(batch) == 1:
+                    await _process_one(*batch[0])
+                else:
+                    await asyncio.gather(*(_process_one(eid, env) for eid, env in batch))
+        finally:
+            await self._bus.aclose()
+
+
+RoleRunner = ModuleRunner
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
     ap = argparse.ArgumentParser(description="PER-203 bus module-runner")
     ap.add_argument("--role", required=True, choices=[r.value for r in ROLE_WIRING])
     ap.add_argument("--backend-url", default="http://localhost:8000")

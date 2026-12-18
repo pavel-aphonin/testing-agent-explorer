@@ -77,11 +77,10 @@ _PROTECTED_UDID_PREFIXES: tuple[str, ...] = (
 )
 
 
-def _is_protected_udid(udid: str | None) -> bool:
-    if not udid:
-        return False
-    low = udid.strip().lower()
-    return any(low.startswith(pref) for pref in _PROTECTED_UDID_PREFIXES)
+def _is_protected_udid(udid: str | None, name: str | None = None) -> bool:
+    from explorer.profiles import is_protected_device
+
+    return is_protected_device(name=name, udid=udid)
 
 
 def _clear_stale_launch_services_cache(udid: str | None) -> int:

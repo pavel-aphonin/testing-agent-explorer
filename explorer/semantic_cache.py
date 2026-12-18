@@ -85,6 +85,9 @@ class SemanticActionCache:
     async def _get_redis(self) -> Any | None:
         if self._redis_failed or not self._redis_url:
             return None
+        if self._redis_url.strip().lower().startswith("memory://"):
+            self._redis_failed = True
+            return None
         if self._redis is not None:
             return self._redis
         try:

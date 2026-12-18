@@ -26,9 +26,15 @@ confused users about whether their build had actually been explored.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
+import plistlib
+import re
+import shutil
 import signal
+import stat
+import zipfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -39,8 +45,196 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_BACKEND_URL = "http://localhost:8000"
 DEFAULT_POLL_INTERVAL = 3.0  # seconds between claim attempts when idle
+DEFAULT_CACHE_DIR = Path("~/Library/Application Support/Markov/cache")
+MIRROR_PUSH_FPS = 6.0
+MIRROR_HTTP_TIMEOUT_SEC = 1.5
+
+_MACHO_MAGICS: frozenset[bytes] = frozenset(
+    {
+        b"\xfe\xed\xfa\xce",  # MH_MAGIC (32-bit)
+        b"\xce\xfa\xed\xfe",  # MH_CIGAM (32-bit, byte-swapped)
+        b"\xfe\xed\xfa\xcf",  # MH_MAGIC_64 (64-bit)
+        b"\xcf\xfa\xed\xfe",  # MH_CIGAM_64 (64-bit, byte-swapped)
+        b"\xca\xfe\xba\xbe",  # FAT_MAGIC (Universal)
+        b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+        b"\xca\xfe\xba\xbf",  # FAT_MAGIC_64
+        b"\xbf\xba\xfe\xca",  # FAT_CIGAM_64
+    }
+)
 
 EventSink = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+def _is_executable_header(header: bytes) -> bool:
+    """Return True if ``header`` starts with a Mach-O magic number or shebang."""
+    if len(header) >= 4 and header[:4] in _MACHO_MAGICS:
+        return True
+    return header.startswith(b"#!")
+
+
+def _safe_zip_relpath(member_name: str) -> Path | None:
+    """Return sanitized relative Path inside archive, or None for __MACOSX / unsafe entries."""
+    norm = member_name.replace("\\", "/").lstrip("/")
+    if not norm:
+        return None
+    parts = Path(norm).parts
+    if not parts or any(p in ("..", ".") for p in parts):
+        return None
+    if "__MACOSX" in parts or parts[-1].startswith("._"):
+        return None
+    return Path(*parts)
+
+
+def _ensure_bundle_executables_chmod(root: Path) -> None:
+    """Ensure CFBundleExecutable targets in *.app and *.framework bundles have 0755."""
+    for bundle_dir in list(root.rglob("*.app")) + list(root.rglob("*.framework")):
+        if not bundle_dir.is_dir():
+            continue
+        plist_candidates = [
+            bundle_dir / "Info.plist",
+            bundle_dir / "Resources" / "Info.plist",
+            bundle_dir / "Versions" / "Current" / "Resources" / "Info.plist",
+        ]
+        for plist_path in plist_candidates:
+            if not plist_path.is_file():
+                continue
+            try:
+                info = plistlib.loads(plist_path.read_bytes())
+            except Exception:
+                continue
+            exe_name = info.get("CFBundleExecutable") if isinstance(info, dict) else None
+            if not exe_name or not isinstance(exe_name, str):
+                continue
+            for exe_candidate in (
+                bundle_dir / exe_name,
+                bundle_dir / "Versions" / "Current" / exe_name,
+                bundle_dir / "Versions" / "A" / exe_name,
+            ):
+                try:
+                    if exe_candidate.is_symlink():
+                        resolved = exe_candidate.resolve()
+                        if resolved.is_file() and str(resolved).startswith(str(root.resolve())):
+                            os.chmod(resolved, 0o755)
+                    elif exe_candidate.is_file():
+                        os.chmod(exe_candidate, 0o755)
+                except OSError:
+                    pass
+
+
+def extract_app_archive(
+    archive_path: str | Path,
+    dest_dir: str | Path,
+    *,
+    platform: str = "ios",
+) -> Path:
+    """Extract or locate an installable ``*.app`` (iOS) or ``*.apk`` (Android) from ``archive_path``.
+
+    Preserves:
+      * Unix ``0755`` executable bits on all Mach-O binaries, ``#!`` scripts,
+        and ``CFBundleExecutable`` targets (even when zip external_attr was stripped)
+      * Symbolic links inside ``.framework`` bundles (``S_IFLNK`` zip entries)
+      * Skips ``__MACOSX`` metadata and AppleDouble ``._*`` files
+      * Detects raw ``.apk`` archives (which are themselves ZIP files containing
+        ``AndroidManifest.xml``) so they are kept intact for ``adb install``.
+    """
+    src = Path(archive_path)
+    out_root = Path(dest_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    plat = (platform or "ios").strip().lower()
+
+    if src.is_dir() and src.suffix.lower() == ".app":
+        _ensure_bundle_executables_chmod(src.parent)
+        return src
+
+    if src.suffix.lower() == ".apk":
+        if src.parent.resolve() != out_root.resolve():
+            target_apk = out_root / src.name
+            shutil.copy2(src, target_apk)
+            return target_apk
+        return src
+
+    if not zipfile.is_zipfile(src):
+        raise ValueError(f"Unsupported or corrupt app archive: {src}")
+
+    with zipfile.ZipFile(src, "r") as zf:
+        names_set = set(zf.namelist())
+        # An APK is a ZIP archive with AndroidManifest.xml at its root — keep intact!
+        if "AndroidManifest.xml" in names_set and ("classes.dex" in names_set or plat == "android"):
+            apk_dest = src if src.suffix.lower() == ".apk" else out_root / f"{src.stem}.apk"
+            if src.resolve() != apk_dest.resolve():
+                shutil.copy2(src, apk_dest)
+            return apk_dest
+
+        extract_dir = out_root / "extracted"
+        if extract_dir.exists():
+            shutil.rmtree(extract_dir)
+        extract_dir.mkdir(parents=True, exist_ok=True)
+
+        for zi in zf.infolist():
+            rel = _safe_zip_relpath(zi.filename)
+            if rel is None:
+                continue
+            target_path = extract_dir / rel
+            unix_mode = (zi.external_attr >> 16) & 0xFFFF
+
+            if stat.S_ISLNK(unix_mode):
+                link_target = zf.read(zi).decode("utf-8", errors="surrogateescape")
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                if target_path.exists() or target_path.is_symlink():
+                    target_path.unlink()
+                os.symlink(link_target, target_path)
+                continue
+
+            if zi.is_dir() or stat.S_ISDIR(unix_mode):
+                target_path.mkdir(parents=True, exist_ok=True)
+                continue
+
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            header = b""
+            with zf.open(zi, "r") as reader, open(target_path, "wb") as writer:
+                while True:
+                    chunk = reader.read(262144)
+                    if not chunk:
+                        break
+                    if len(header) < 4:
+                        header += chunk[: 4 - len(header)]
+                    writer.write(chunk)
+
+            perm_bits = unix_mode & 0o777
+            if _is_executable_header(header) or (perm_bits & 0o111):
+                os.chmod(target_path, (perm_bits | 0o755) if perm_bits else 0o755)
+            elif perm_bits:
+                os.chmod(target_path, perm_bits)
+            else:
+                os.chmod(target_path, 0o644)
+
+    _ensure_bundle_executables_chmod(extract_dir)
+
+    if plat == "android":
+        apks = sorted(
+            (p for p in extract_dir.rglob("*.apk") if p.is_file() and "__MACOSX" not in p.parts),
+            key=lambda p: (len(p.parts), p.name),
+        )
+        if apks:
+            return apks[0]
+
+    apps = sorted(
+        (p for p in extract_dir.rglob("*.app") if p.is_dir() and "__MACOSX" not in p.parts),
+        key=lambda p: (len(p.parts), p.name),
+    )
+    if apps:
+        return apps[0]
+
+    apks = sorted(
+        (p for p in extract_dir.rglob("*.apk") if p.is_file() and "__MACOSX" not in p.parts),
+        key=lambda p: (len(p.parts), p.name),
+    )
+    if apks:
+        return apks[0]
+
+    raise FileNotFoundError(
+        f"No installable *.app or *.apk bundle found inside archive {src}"
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -94,12 +288,17 @@ class BackendClient:
             # PER-51: trust_env=False is the actual fix for Norton on dev macs.
             self._client = httpx.AsyncClient(timeout=15.0, trust_env=False)
 
-    async def claim_next(self) -> dict[str, Any] | None:
+    async def claim_next(
+        self, claim_payload: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
         """Try to claim the oldest pending run. Returns None if nothing available."""
         try:
+            kwargs: dict[str, Any] = {"headers": self._headers}
+            if claim_payload is not None:
+                kwargs["json"] = claim_payload
             resp = await self._client.post(
                 f"{self._base_url}/api/internal/runs/claim",
-                headers=self._headers,
+                **kwargs,
             )
         except httpx.HTTPError as exc:
             logger.warning("claim request failed: %s", exc)
@@ -115,6 +314,93 @@ class BackendClient:
             return data
         logger.warning("unexpected claim status: %s %s", resp.status_code, resp.text)
         return None
+
+    async def send_heartbeat(
+        self, telemetry_dict: dict[str, Any] | None = None
+    ) -> bool:
+        """Send capability telemetry heartbeat to ``POST /api/internal/runs/heartbeat``.
+
+        Gracefully tolerates 404 when connected to an older backend (falling back
+        best-effort to ``/api/internal/worker/heartbeat``).
+        """
+        try:
+            resp = await self._client.post(
+                f"{self._base_url}/api/internal/runs/heartbeat",
+                headers=self._headers,
+                json=telemetry_dict or {},
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("send_heartbeat failed: %s", exc)
+            return False
+        if resp.status_code == 404:
+            await self.post_heartbeat()
+            return True
+        if 200 <= resp.status_code < 300:
+            return True
+        logger.warning(
+            "send_heartbeat rejected: %s %s", resp.status_code, resp.text[:200]
+        )
+        return False
+
+    async def download_app_archive(
+        self,
+        run_id: str,
+        dest_dir: str | Path,
+        *,
+        platform: str = "ios",
+    ) -> Path:
+        """Download ``GET /api/internal/runs/{run_id}/app-archive`` into ``dest_dir`` and extract if needed."""
+        dest_path = Path(dest_dir)
+        dest_path.mkdir(parents=True, exist_ok=True)
+        url = f"{self._base_url}/api/internal/runs/{run_id}/app-archive"
+        download_timeout = httpx.Timeout(300.0, connect=15.0)
+
+        filename = "app_archive.zip" if (platform or "ios").lower() != "android" else "app_archive.bin"
+        async with self._client.stream(
+            "GET", url, headers=self._headers, timeout=download_timeout
+        ) as resp:
+            if resp.status_code == 404:
+                raise FileNotFoundError(
+                    f"Remote app archive not found on backend for run {run_id}"
+                )
+            if resp.status_code >= 400:
+                body = (await resp.aread()).decode("utf-8", errors="replace")[:240]
+                raise RuntimeError(
+                    f"download_app_archive failed ({resp.status_code}): {body}"
+                )
+            disp = resp.headers.get("content-disposition") or ""
+            m = re.search(r'filename="?([^";\r\n]+)"?', disp)
+            if m:
+                cand_name = Path(m.group(1).strip()).name
+                if cand_name:
+                    filename = cand_name
+
+            raw_file = dest_path / filename
+            tmp_file = dest_path / f".{filename}.part"
+            with open(tmp_file, "wb") as f:
+                async for chunk in resp.aiter_bytes(chunk_size=262144):
+                    if chunk:
+                        f.write(chunk)
+            tmp_file.replace(raw_file)
+
+        return await asyncio.to_thread(
+            extract_app_archive, raw_file, dest_path, platform=platform
+        )
+
+    async def post_mirror_frame(self, run_id: str, jpeg_bytes: bytes) -> bool:
+        """Push one live ``image/jpeg`` mirror frame to the backend (1.5s timeout, silent on failure)."""
+        if not jpeg_bytes:
+            return False
+        try:
+            resp = await self._client.post(
+                f"{self._base_url}/api/internal/runs/{run_id}/mirror-frame",
+                headers={**self._headers, "Content-Type": "image/jpeg"},
+                content=jpeg_bytes,
+                timeout=MIRROR_HTTP_TIMEOUT_SEC,
+            )
+            return 200 <= resp.status_code < 300
+        except httpx.HTTPError:
+            return False
 
     async def post_event(self, run_id: str, event: dict[str, Any]) -> None:
         """Send an event to the backend.
@@ -264,6 +550,72 @@ class RealExecutor:
         # without spinning up AXe.
         self._client_factory = client_factory
 
+    async def _resolve_app_path(
+        self,
+        config: dict[str, Any],
+        uploads_base: str,
+        event_sink: EventSink,
+    ) -> str | None:
+        """Resolve local ``*.app`` / ``*.apk`` path, auto-downloading from backend when remote."""
+        app_file_path = config.get("app_file_path")
+        if not app_file_path:
+            return None
+
+        run_id = str(config["run_id"])
+        platform = str(config.get("platform") or "ios").lower()
+        cache_root = Path(
+            config.get("_cache_dir")
+            or os.environ.get("TA_CACHE_DIR")
+            or DEFAULT_CACHE_DIR
+        ).expanduser()
+        run_cache_dir = cache_root / "apps" / run_id
+
+        raw_path = Path(str(app_file_path))
+        local_candidate = raw_path if raw_path.is_absolute() else (Path(uploads_base) / raw_path)
+        if local_candidate.exists():
+            if local_candidate.is_file() and local_candidate.suffix.lower() == ".zip":
+                extracted = await asyncio.to_thread(
+                    extract_app_archive, local_candidate, run_cache_dir, platform=platform
+                )
+                return str(extracted)
+            return str(local_candidate)
+
+        backend_client: BackendClient | None = config.get("_backend_client")
+        owns_client = False
+        if backend_client is None:
+            b_url = config.get("_backend_url") or os.environ.get("TA_BACKEND_URL")
+            w_tok = config.get("_worker_token") or os.environ.get("TA_WORKER_TOKEN")
+            if b_url and w_tok:
+                backend_client = BackendClient(str(b_url), str(w_tok))
+                owns_client = True
+
+        if backend_client is None:
+            # No backend handle configured — fall back to nominal path so caller surfaces FileNotFoundError
+            return str(local_candidate)
+
+        try:
+            await event_sink(
+                {
+                    "type": "log",
+                    "step_idx": 0,
+                    "message": "Загрузка архива приложения с удалённого сервера…",
+                }
+            )
+            resolved = await backend_client.download_app_archive(
+                run_id, run_cache_dir, platform=platform
+            )
+            await event_sink(
+                {
+                    "type": "log",
+                    "step_idx": 0,
+                    "message": f"Архив приложения готов: {resolved.name}",
+                }
+            )
+            return str(resolved)
+        finally:
+            if owns_client:
+                await backend_client.aclose()
+
     async def run(self, config: dict[str, Any], event_sink: EventSink) -> None:
         from explorer.engine import ExplorationEngine
         from explorer.modes import MODE_CONFIGS, ExplorationMode
@@ -271,10 +623,21 @@ class RealExecutor:
         run_id = str(config["run_id"])
         bundle_id = config["bundle_id"]
         device_id = config.get("device_id") or "BOOTED"
-        # Default mode is AI — most capable for demo / first-run scenarios.
-        # Each mode routes to a distinct runtime; see the branch below
-        # and explorer/modes.py for the full mode table.
-        mode_name = (config.get("mode") or "ai").lower()
+        # Default mode is AI — most capable for demo / first-run scenarios,
+        # unless running under the core_only hardware profile (pure deterministic).
+        profile_mode = (
+            str(config.get("_profile_mode") or os.environ.get("TA_PROFILE_MODE") or "")
+            .strip()
+            .lower()
+        )
+        raw_mode = (config.get("mode") or ("mc" if profile_mode == "core_only" else "ai")).lower()
+        _MODE_ALIASES = {
+            "deterministic": "mc",
+            "llm_only": "ai",
+        }
+        mode_name = _MODE_ALIASES.get(raw_mode, raw_mode)
+        if profile_mode == "core_only":
+            mode_name = "mc"
         max_steps = int(config.get("max_steps") or 200)
         platform = config.get("platform", "ios")
 
@@ -425,7 +788,7 @@ class RealExecutor:
                 if booted_id:
                     device_id = booted_id
                 _launch_live_mirror_now(device_id)
-                full_app_path = str(Path(uploads_base) / app_file_path) if app_file_path else None
+                full_app_path = await self._resolve_app_path(config, uploads_base, event_sink)
                 try:
                     await sim_manager.launch(bundle_id)
                 except Exception as launch_exc:
@@ -520,7 +883,7 @@ class RealExecutor:
                 # Start live mirror immediately so browser sees SpringBoard + install + launch in real time!
                 _launch_live_mirror_now(device_id)
 
-                full_app_path = str(Path(uploads_base) / app_file_path) if app_file_path else None
+                full_app_path = await self._resolve_app_path(config, uploads_base, event_sink)
                 want_peers = (
                     parallel_workers > 1
                     and platform == "ios"
@@ -690,7 +1053,7 @@ class RealExecutor:
             shared_coord = config.get("_coordinator")
             if shared_coord is None and config.get("shared_group_id"):
                 redis_url = config.get("redis_url") or os.environ.get("TA_REDIS_URL")
-                if redis_url:
+                if redis_url and not str(redis_url).strip().lower().startswith("memory://"):
                     from explorer.coordinator import RedisSharedCoordinator
 
                     shared_coord = RedisSharedCoordinator(
@@ -1320,10 +1683,105 @@ class RealExecutor:
 # ----------------------------------------------------------------------------
 
 
-def _make_event_sink(client: BackendClient, run_id: str) -> EventSink:
+def _decode_screenshot_to_jpeg(b64_data: str) -> bytes | None:
+    """Convert a base64 PNG/JPEG screenshot payload into compact JPEG bytes."""
+    import base64
+
+    try:
+        raw = base64.b64decode(b64_data)
+    except Exception:
+        return None
+    if not raw:
+        return None
+    if raw[:2] == b"\xff\xd8":
+        return raw
+    try:
+        from explorer.sim_mirror_fallback import _png_bytes_to_jpeg_sync
+
+        return _png_bytes_to_jpeg_sync(raw)
+    except Exception:
+        return None
+
+
+async def _push_mirror_frames(
+    client: BackendClient,
+    run_id: str,
+    *,
+    mirror_port: int = 9999,
+    fallback_getter: Callable[[], bytes | None] | None = None,
+    fps: float = MIRROR_PUSH_FPS,
+) -> None:
+    """Poll local SimMirror (~6 fps) and push changed JPEG frames to the backend."""
+    interval_s = 1.0 / max(0.5, float(fps))
+    snapshot_url = f"http://127.0.0.1:{int(mirror_port)}/snapshot.jpg"
+    last_sig: tuple[int, bytes] | None = None
+
+    async with httpx.AsyncClient(
+        timeout=MIRROR_HTTP_TIMEOUT_SEC, trust_env=False
+    ) as mirror_http:
+        while True:
+            t0 = asyncio.get_running_loop().time()
+            frame: bytes | None = None
+            try:
+                resp = await mirror_http.get(snapshot_url)
+                if resp.status_code == 200 and resp.content:
+                    frame = resp.content
+            except httpx.HTTPError:
+                frame = None
+
+            if not frame:
+                try:
+                    from explorer.sim_mirror_fallback import _ACTIVE_MIRRORS
+
+                    for hm in list(_ACTIVE_MIRRORS.values()):
+                        if hm._latest_jpg:
+                            frame = hm._latest_jpg
+                            break
+                except Exception:
+                    pass
+
+            if not frame and fallback_getter is not None:
+                try:
+                    frame = fallback_getter()
+                except Exception:
+                    frame = None
+
+            if frame:
+                sig = (len(frame), hashlib.blake2b(frame, digest_size=16).digest())
+                if sig != last_sig:
+                    if await client.post_mirror_frame(run_id, frame):
+                        last_sig = sig
+
+            elapsed = asyncio.get_running_loop().time() - t0
+            sleep_for = max(0.02, interval_s - elapsed)
+            await asyncio.sleep(sleep_for)
+
+
+def _make_event_sink(
+    client: BackendClient,
+    run_id: str,
+    *,
+    config: dict[str, Any] | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> EventSink:
     """Bind a run_id into a post_event callback for an executor to use."""
 
     async def sink(event: dict[str, Any]) -> None:
+        if config is not None:
+            shot_b64 = (
+                event.get("screenshot_base64")
+                or event.get("screenshot_b64")
+                or event.get("thumbnail_base64")
+            )
+            if isinstance(shot_b64, str) and shot_b64:
+                jpg = await asyncio.to_thread(_decode_screenshot_to_jpeg, shot_b64)
+                if jpg:
+                    config["_latest_mirror_jpeg"] = jpg
+        if on_event is not None:
+            try:
+                on_event(event)
+            except Exception:
+                pass
         await client.post_event(run_id, event)
 
     return sink
@@ -1452,17 +1910,47 @@ async def execute_one_run(
     client: BackendClient,
     config: dict[str, Any],
     executor: RealExecutor,
+    *,
+    on_lifecycle_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> None:
     run_id = str(config["run_id"])
-    logger.info("Executing run %s (%s)", run_id, config.get("bundle_id"))
+    bundle_id = str(config.get("bundle_id") or "")
+    logger.info("Executing run %s (%s)", run_id, bundle_id)
 
-    sink = _make_event_sink(client, run_id)
+    def _emit_lifecycle(kind: str, payload: dict[str, Any]) -> None:
+        if on_lifecycle_event is not None:
+            try:
+                on_lifecycle_event(kind, payload)
+            except Exception:
+                pass
+
+    sink = _make_event_sink(
+        client,
+        run_id,
+        config=config,
+        on_event=(
+            (
+                lambda ev: _emit_lifecycle(
+                    "run_event",
+                    {
+                        "run_id": run_id,
+                        "event_type": str(ev.get("type") or "unknown"),
+                        "step_idx": int(ev.get("step_idx") or 0),
+                        "message": ev.get("message"),
+                    },
+                )
+            )
+            if on_lifecycle_event is not None
+            else None
+        ),
+    )
 
     # Inject the BackendClient's defect poster into the config so the
     # executor can forward it to LLMExplorationLoop. Done at this layer
     # because RealExecutor.run() already creates its own AXe client and
     # we don't want to confuse the two — the AXe client talks to AXe,
     # the BackendClient talks to our backend.
+    config["_backend_client"] = client
     config["_post_defect"] = client.post_defect
     config["_post_baseline_snapshot"] = client.post_baseline_snapshot
     # Same idea for the worker token — ScenarioRunner uses it to call
@@ -1474,20 +1962,18 @@ async def execute_one_run(
     config["_backend_url"] = client._base_url
     config["_worker_token"] = client.worker_token
 
+    profile_mode = (
+        str(config.get("_profile_mode") or os.environ.get("TA_PROFILE_MODE") or "")
+        .strip()
+        .lower()
+    )
+
     # PER-195: build a per-run role resolver and probe the inventory
-    # of role → model assignments. Logged at run start so an operator
-    # can spot a missing PLANNER assignment before the run wastes
-    # minutes hitting it on a hot path.
+    # of role → model assignments (skipped in core_only deterministic profile).
     from explorer.role_resolver import RoleResolver, format_inventory
     role_resolver = RoleResolver(client)
-    inventory = await role_resolver.probe_inventory()
-    logger.info("%s", format_inventory(inventory))
     config["_role_resolver"] = role_resolver
 
-    # PER-196: instantiate per-role agent wrappers and stash on
-    # config so downstream call sites can pull them without
-    # re-importing the package. Agents resolve their endpoint lazily
-    # on first call — instantiation is free.
     from explorer.agents import (
         AmbiguityAgent, ContextIdentifierAgent, DynamicPerceiverAgent,
         GrounderAgent, GroundingVerifierAgent, MemoryAgent, PlannerAgent,
@@ -1509,37 +1995,56 @@ async def execute_one_run(
         "reward_critic": RewardCriticAgent(role_resolver),
     }
     config["_agents"] = agents
-    logger.info("PER-196 agents ready: %s", sorted(agents.keys()))
 
-    # PER-196 smoke probe: ask the Ambiguity agent to resolve the
-    # scenario goal once at run start. Result is logged for the
-    # operator and stashed for downstream Planner calls — proves the
-    # whole resolve → llama-swap → grammar-JSON path works end-to-
-    # end on a real assignment. Failure is non-fatal; the legacy
-    # monolith path still drives the rest of the run.
-    task_desc = (
-        config.get("scenario_title")
-        or config.get("title")
-        or f"Free exploration of {config.get('bundle_id', 'app')}"
-    )
-    try:
-        canonical = await agents["ambiguity"].resolve(
-            task_description=task_desc,
-            screen_description="(launch — screen not yet captured)",
+    if profile_mode != "core_only":
+        inventory = await role_resolver.probe_inventory()
+        logger.info("%s", format_inventory(inventory))
+        logger.info("PER-196 agents ready: %s", sorted(agents.keys()))
+
+        task_desc = (
+            config.get("scenario_title")
+            or config.get("title")
+            or f"Free exploration of {config.get('bundle_id', 'app')}"
         )
-        if canonical is None:
-            logger.info(
-                "PER-196 Ambiguity probe: role unassigned or model error — "
-                "scenario proceeds with raw goal.",
+        try:
+            canonical = await agents["ambiguity"].resolve(
+                task_description=task_desc,
+                screen_description="(launch — screen not yet captured)",
             )
-        else:
-            logger.info(
-                "PER-196 Ambiguity → ambiguous=%s confidence=%.2f canonical=%r",
-                canonical.is_ambiguous, canonical.confidence, canonical.canonical_path[:120],
+            if canonical is None:
+                logger.info(
+                    "PER-196 Ambiguity probe: role unassigned or model error — "
+                    "scenario proceeds with raw goal.",
+                )
+            else:
+                logger.info(
+                    "PER-196 Ambiguity → ambiguous=%s confidence=%.2f canonical=%r",
+                    canonical.is_ambiguous, canonical.confidence, canonical.canonical_path[:120],
+                )
+                config["_canonical_path"] = canonical.canonical_path
+        except Exception as exc:
+            logger.warning("PER-196 Ambiguity probe errored (non-fatal): %s", exc)
+
+    mirror_port = int(
+        config.get("_mirror_port")
+        or os.environ.get("TA_SIM_MIRROR_PORT", "9999")
+    )
+    enable_mirror_push = os.environ.get("TA_PUSH_MIRROR_FRAMES", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    mirror_push_task: asyncio.Task | None = None
+    if enable_mirror_push:
+        mirror_push_task = asyncio.create_task(
+            _push_mirror_frames(
+                client,
+                run_id,
+                mirror_port=mirror_port,
+                fallback_getter=lambda: config.get("_latest_mirror_jpeg"),
             )
-            config["_canonical_path"] = canonical.canonical_path
-    except Exception as exc:
-        logger.warning("PER-196 Ambiguity probe errored (non-fatal): %s", exc)
+        )
 
     try:
         await executor.run(config, sink)
@@ -1550,11 +2055,16 @@ async def execute_one_run(
                 "new_status": "completed",
             }
         )
+        _emit_lifecycle("run_completed", {"run_id": run_id, "bundle_id": bundle_id})
         logger.info("Run %s completed", run_id)
     except NotImplementedError as exc:
         logger.error("Executor not implemented: %s", exc)
         await sink(
             {"type": "error", "step_idx": 0, "message": str(exc)},
+        )
+        _emit_lifecycle(
+            "run_failed",
+            {"run_id": run_id, "bundle_id": bundle_id, "error": str(exc)},
         )
     except RunCancelled as exc:
         # PER-110 follow-up: cancellation is not a failure. The backend
@@ -1576,21 +2086,37 @@ async def execute_one_run(
             logger.warning(
                 "Run %s aborted — simulator down: %s", run_id, exc,
             )
+            err_msg = (
+                "Симулятор завершил работу до конца run'а "
+                f"({exc}). Перезапустите симулятор и run."
+            )
             await sink(
                 {
                     "type": "error",
                     "step_idx": 0,
-                    "message": (
-                        "Симулятор завершил работу до конца run'а "
-                        f"({exc}). Перезапустите симулятор и run."
-                    ),
+                    "message": err_msg,
                 },
+            )
+            _emit_lifecycle(
+                "run_failed",
+                {"run_id": run_id, "bundle_id": bundle_id, "error": err_msg},
             )
         else:
             logger.exception("Run %s failed", run_id)
             await sink(
                 {"type": "error", "step_idx": 0, "message": str(exc)},
             )
+            _emit_lifecycle(
+                "run_failed",
+                {"run_id": run_id, "bundle_id": bundle_id, "error": str(exc)},
+            )
+    finally:
+        if mirror_push_task is not None and not mirror_push_task.done():
+            mirror_push_task.cancel()
+            try:
+                await mirror_push_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
 
 async def worker_loop(
@@ -1600,6 +2126,14 @@ async def worker_loop(
     stop_event: asyncio.Event,
     executor: RealExecutor | None = None,
     concurrency: int = 1,
+    *,
+    claim_payload_getter: Callable[[], dict[str, Any] | None] | None = None,
+    telemetry_getter: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
+    heartbeat_interval: float = 5.0,
+    on_lifecycle_event: Callable[[str, dict[str, Any]], None] | None = None,
+    mirror_port: int | None = None,
+    cache_dir: str | Path | None = None,
+    profile_mode: str | None = None,
 ) -> None:
     # `executor` is an injection hook for integration tests: pass a
     # pre-built RealExecutor(client_factory=<fake controller>) and the
@@ -1608,6 +2142,13 @@ async def worker_loop(
     client = BackendClient(backend_url, worker_token)
     if executor is None:
         executor = RealExecutor()
+
+    def _emit_lifecycle(kind: str, payload: dict[str, Any]) -> None:
+        if on_lifecycle_event is not None:
+            try:
+                on_lifecycle_event(kind, payload)
+            except Exception:
+                pass
 
     max_slots = max(1, int(concurrency))
     logger.info(
@@ -1652,31 +2193,39 @@ async def worker_loop(
             logger.exception("Failed to report simulator config")
             return False
 
-    if await _report_simulator_config():
-        logger.info("Reported simulator config to backend (initial)")
+    async def _startup_sim_housekeeping() -> None:
+        if os.environ.get("TA_SKIP_SIM_STARTUP", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            return
+        if await _report_simulator_config():
+            logger.info("Reported simulator config to backend (initial)")
 
-    # Clean up orphan TA-* simulators/AVDs from crashed runs (one-shot
-    # at startup; not part of the periodic loop).
-    try:
-        from explorer.simulator import (
-            AndroidEmulatorManager,
-            IOSSimulatorManager,
-        )
-        ios_cleaned = await IOSSimulatorManager.cleanup_orphans()
-        android_cleaned = await AndroidEmulatorManager.cleanup_orphans()
-        if ios_cleaned or android_cleaned:
-            logger.info(
-                "Cleaned up %d iOS + %d Android orphan simulators",
-                ios_cleaned, android_cleaned,
+        # Clean up orphan TA-* simulators/AVDs from crashed runs (one-shot
+        # at startup; not part of the periodic loop).
+        try:
+            from explorer.simulator import (
+                AndroidEmulatorManager,
+                IOSSimulatorManager,
             )
-        warmed_pools = await IOSSimulatorManager.warm_default_pool()
-        if warmed_pools:
-            logger.info("Warming standby simulator pool for %d template(s)", warmed_pools)
-        warmed_snaps = await IOSSimulatorManager.warm_baseline_snapshots(max_snapshots=1)
-        if warmed_snaps:
-            logger.info("Warming standby clone for %d baseline snapshot(s)", warmed_snaps)
-    except Exception:
-        logger.exception("Failed to clean up orphan simulators")
+            ios_cleaned = await IOSSimulatorManager.cleanup_orphans()
+            android_cleaned = await AndroidEmulatorManager.cleanup_orphans()
+            if ios_cleaned or android_cleaned:
+                logger.info(
+                    "Cleaned up %d iOS + %d Android orphan simulators",
+                    ios_cleaned, android_cleaned,
+                )
+            warmed_pools = await IOSSimulatorManager.warm_default_pool()
+            if warmed_pools:
+                logger.info("Warming standby simulator pool for %d template(s)", warmed_pools)
+            warmed_snaps = await IOSSimulatorManager.warm_baseline_snapshots(max_snapshots=1)
+            if warmed_snaps:
+                logger.info("Warming standby clone for %d baseline snapshot(s)", warmed_snaps)
+        except Exception:
+            logger.exception("Failed to clean up orphan simulators")
 
     # Heartbeat runs in its own task so the "Connected" indicator stays
     # green even while a run is executing. Previously it was inline in the
@@ -1688,12 +2237,35 @@ async def worker_loop(
     # Also refreshes the simulator-config Redis cache every ~3 minutes
     # (well under its 300s TTL) so the admin UI's "Add device" page
     # keeps working long after worker startup.
-    SIMCONFIG_REFRESH_EVERY = 36  # 36 × 5s heartbeat = 3 min
+    SIMCONFIG_REFRESH_EVERY = max(1, int(round(180.0 / max(1.0, heartbeat_interval))))
 
     async def _heartbeat_loop() -> None:
         tick = 0
         while not stop_event.is_set():
-            await client.post_heartbeat()
+            if telemetry_getter is not None:
+                try:
+                    telemetry = await telemetry_getter()
+                    ok = await client.send_heartbeat(telemetry)
+                    if ok:
+                        _emit_lifecycle("heartbeat_ok", telemetry or {})
+                    else:
+                        _emit_lifecycle(
+                            "heartbeat_error",
+                            {
+                                "profile_mode": (telemetry or {}).get("profile_mode") or profile_mode,
+                                "error": "Backend rejected or failed heartbeat",
+                            },
+                        )
+                except Exception as hb_exc:
+                    _emit_lifecycle(
+                        "heartbeat_error",
+                        {
+                            "profile_mode": profile_mode,
+                            "error": str(hb_exc),
+                        },
+                    )
+            else:
+                await client.post_heartbeat()
             tick += 1
             if tick % SIMCONFIG_REFRESH_EVERY == 0:
                 # Don't await this — failures are best-effort, and the
@@ -1701,25 +2273,51 @@ async def worker_loop(
                 # see exceptions in the log.
                 asyncio.create_task(_report_simulator_config())
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+                await asyncio.wait_for(stop_event.wait(), timeout=heartbeat_interval)
             except asyncio.TimeoutError:
                 pass
 
     heartbeat_task = asyncio.create_task(_heartbeat_loop())
+    sim_startup_task = asyncio.create_task(_startup_sim_housekeeping())
 
     active_run_tasks: set[asyncio.Task] = set()
-    base_mirror_port = int(os.environ.get("TA_SIM_MIRROR_PORT", "9999"))
+    base_mirror_port = (
+        int(mirror_port)
+        if mirror_port is not None
+        else int(os.environ.get("TA_SIM_MIRROR_PORT", "9999"))
+    )
     free_slot_ids: asyncio.Queue[int] = asyncio.Queue()
     for slot_i in range(max_slots):
         free_slot_ids.put_nowait(slot_i)
 
+    def _decorate_claimed_config(cfg: dict[str, Any], slot_offset: int = 0) -> None:
+        cfg["_mirror_port"] = base_mirror_port + slot_offset
+        if cache_dir is not None:
+            cfg["_cache_dir"] = str(cache_dir)
+        if profile_mode is not None:
+            cfg["_profile_mode"] = profile_mode
+        _emit_lifecycle(
+            "run_claimed",
+            {
+                "run_id": str(cfg.get("run_id") or ""),
+                "bundle_id": str(cfg.get("bundle_id") or ""),
+                "platform": str(cfg.get("platform") or "ios"),
+                "mode": str(cfg.get("mode") or ""),
+            },
+        )
+
     try:
         while not stop_event.is_set():
+            claim_payload = claim_payload_getter() if claim_payload_getter is not None else None
             if max_slots == 1:
                 try:
-                    config = await client.claim_next()
+                    config = await client.claim_next(claim_payload)
                 except RuntimeError as exc:
                     logger.error("Fatal: %s", exc)
+                    _emit_lifecycle(
+                        "heartbeat_error",
+                        {"profile_mode": profile_mode, "error": str(exc)},
+                    )
                     return
 
                 if config is None:
@@ -1729,14 +2327,24 @@ async def worker_loop(
                         pass
                     continue
 
-                await execute_one_run(client, config, executor)
+                _decorate_claimed_config(config, 0)
+                await execute_one_run(
+                    client,
+                    config,
+                    executor,
+                    on_lifecycle_event=on_lifecycle_event,
+                )
             else:
                 slot_id = await free_slot_ids.get()
                 try:
-                    config = await client.claim_next()
+                    config = await client.claim_next(claim_payload)
                 except RuntimeError as exc:
                     free_slot_ids.put_nowait(slot_id)
                     logger.error("Fatal: %s", exc)
+                    _emit_lifecycle(
+                        "heartbeat_error",
+                        {"profile_mode": profile_mode, "error": str(exc)},
+                    )
                     return
 
                 if config is None:
@@ -1747,11 +2355,16 @@ async def worker_loop(
                         pass
                     continue
 
-                config["_mirror_port"] = base_mirror_port + slot_id
+                _decorate_claimed_config(config, slot_id)
 
                 async def _run_slot(cfg: dict[str, Any], sid: int) -> None:
                     try:
-                        await execute_one_run(client, cfg, executor)
+                        await execute_one_run(
+                            client,
+                            cfg,
+                            executor,
+                            on_lifecycle_event=on_lifecycle_event,
+                        )
                     finally:
                         free_slot_ids.put_nowait(sid)
 
@@ -1761,11 +2374,12 @@ async def worker_loop(
     finally:
         if active_run_tasks:
             await asyncio.gather(*active_run_tasks, return_exceptions=True)
-        heartbeat_task.cancel()
-        try:
-            await heartbeat_task
-        except (asyncio.CancelledError, Exception):
-            pass
+        for bg_task in (sim_startup_task, heartbeat_task):
+            bg_task.cancel()
+            try:
+                await bg_task
+            except (asyncio.CancelledError, Exception):
+                pass
         await client.aclose()
         logger.info("Worker stopped.")
 

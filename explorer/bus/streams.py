@@ -15,10 +15,15 @@ from __future__ import annotations
 
 import logging
 import os
-
-import redis.asyncio as aioredis
+from typing import Any
 
 from explorer.bus.envelope import Envelope, MsgType
+from explorer.bus.memory_bus import InMemoryBusClient
+
+try:
+    import redis.asyncio as aioredis
+except ImportError:  # pragma: no cover - zero-redis host fallback
+    aioredis = None  # type: ignore[assignment]
 
 logger = logging.getLogger("explorer.bus")
 
@@ -38,22 +43,65 @@ def run_reply_stream_for(msg_type: MsgType, run_id: str) -> str:
 
 
 def _redis_url() -> str:
-    # Worker is a host process; Redis is exposed by docker on localhost.
-    # Overridable for container / remote deploys.
+    # Worker is a host process; Redis is exposed by docker on localhost,
+    # or "memory://" when TA_BUS_MODE=memory for Zero-Redis Mac execution.
+    if os.environ.get("TA_BUS_MODE", "").strip().lower() == "memory":
+        raw = os.environ.get("TA_REDIS_URL", "").strip()
+        return raw if raw.startswith("memory://") else "memory://"
     return os.environ.get("TA_REDIS_URL", "redis://localhost:6379/0")
 
 
+def is_memory_bus_url(url: str | None = None) -> bool:
+    """Return True when ``url`` or active environment selects the in-memory bus."""
+    if url is not None:
+        return url.strip().lower().startswith("memory://")
+    if os.environ.get("TA_BUS_MODE", "").strip().lower() == "memory":
+        return True
+    return os.environ.get("TA_REDIS_URL", "").strip().lower().startswith("memory://")
+
+
+def create_bus_client(
+    url: str | None = None,
+    *,
+    consumer_name: str | None = None,
+) -> BusClient | InMemoryBusClient:
+    """Factory returning ``InMemoryBusClient`` for ``memory://`` or ``BusClient`` for Redis."""
+    if is_memory_bus_url(url):
+        resolved_url = url if (url and url.strip().lower().startswith("memory://")) else _redis_url()
+        if not resolved_url.lower().startswith("memory://"):
+            resolved_url = "memory://"
+        return InMemoryBusClient(url=resolved_url, consumer_name=consumer_name)
+    return BusClient(url=url, consumer_name=consumer_name)
+
+
 class BusClient:
-    """Async publish/consume/ack over Redis Streams."""
+    """Async publish/consume/ack over Redis Streams (auto-delegates to InMemoryBusClient on memory://)."""
+
+    def __new__(
+        cls,
+        url: str | None = None,
+        *,
+        consumer_name: str | None = None,
+    ) -> Any:
+        if cls is BusClient and is_memory_bus_url(url):
+            resolved_url = url if (url and url.strip().lower().startswith("memory://")) else _redis_url()
+            if not resolved_url.lower().startswith("memory://"):
+                resolved_url = "memory://"
+            return InMemoryBusClient(url=resolved_url, consumer_name=consumer_name)
+        return super().__new__(cls)
 
     def __init__(self, url: str | None = None, *, consumer_name: str | None = None):
         self._url = url or _redis_url()
         self._consumer = consumer_name or f"c-{os.getpid()}"
-        self._redis: aioredis.Redis | None = None
+        self._redis: Any | None = None
         self._run_cursors: dict[str, str] = {}
 
     async def connect(self) -> None:
         if self._redis is None:
+            if aioredis is None:
+                raise RuntimeError(
+                    "redis package is not installed; set TA_BUS_MODE=memory or TA_REDIS_URL=memory://"
+                )
             # decode_responses=False — Envelope.from_fields tolerates
             # bytes; keeping raw avoids a decode pass on the payload.
             self._redis = aioredis.from_url(self._url)
@@ -166,6 +214,19 @@ class BusClient:
                     await self.ack(msg_type, group, eid)
         return out
 
-    async def ack(self, msg_type: MsgType, group: str, entry_id: str) -> None:
+    async def consume_group(
+        self,
+        msg_type: MsgType,
+        group: str,
+        *,
+        count: int = 4,
+        block_ms: int = 2000,
+    ) -> list[tuple[str, Envelope]]:
+        """Alias for ``consume`` with group-oriented default batch parameters."""
+        return await self.consume(msg_type, group, count=count, block_ms=block_ms)
+
+    async def ack(self, msg_type: MsgType, group: str, *entry_ids: str) -> None:
         assert self._redis is not None, "call connect() first"
-        await self._redis.xack(stream_for(msg_type), group, entry_id)
+        if not entry_ids:
+            return
+        await self._redis.xack(stream_for(msg_type), group, *entry_ids)

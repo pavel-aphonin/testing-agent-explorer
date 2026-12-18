@@ -11,6 +11,16 @@ Public surface:
 """
 
 from explorer.bus.envelope import Envelope, MsgType
-from explorer.bus.streams import BusClient, stream_for
+from explorer.bus.memory_bus import InMemoryBusClient, reset_memory_bus
+from explorer.bus.streams import BusClient, create_bus_client, is_memory_bus_url, stream_for
 
-__all__ = ["BusClient", "Envelope", "MsgType", "stream_for"]
+__all__ = [
+    "BusClient",
+    "Envelope",
+    "InMemoryBusClient",
+    "MsgType",
+    "create_bus_client",
+    "is_memory_bus_url",
+    "reset_memory_bus",
+    "stream_for",
+]

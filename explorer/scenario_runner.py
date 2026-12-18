@@ -347,7 +347,15 @@ class ScenarioRunner:
         # synchronously. Sync path stays the default (flag off). The
         # BusClient is lazy-created on first use.
         import os as _os
-        self._bus_mode: bool = _os.environ.get("TA_BUS_MODE", "0") == "1"
+        _use_bus_raw = _os.environ.get("TA_USE_BUS", "").strip().lower()
+        _bus_mode_raw = _os.environ.get("TA_BUS_MODE", "0").strip().lower()
+        if _use_bus_raw in ("0", "false", "no", "off"):
+            self._bus_mode = False
+        else:
+            self._bus_mode = (
+                _bus_mode_raw in ("1", "true", "yes", "on", "memory", "redis")
+                or _use_bus_raw in ("1", "true", "yes", "on")
+            )
         self._bus = None  # type: ignore[assignment]
         self._actions: list[dict[str, Any]] = list(actions or [])
         # PER-127 settle config. Sane defaults if the backend ships
