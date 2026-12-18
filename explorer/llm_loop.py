@@ -116,21 +116,20 @@ You must respond with a JSON object:
 }
 
 How to pick `value` for an input action:
-- If "Available test data" lists a key that matches the field (email / login / password / phone / name / fio / search / etc.), use THAT exact value.
-- If nothing matches and the field is a known category (email, password, phone, name, search, number, url), return `value: null`. The worker will fill the field by classifying it and choosing a generic placeholder. DO NOT invent values yourself when the workspace hasn't provided one — your guesses won't be reproducible across runs.
-- Only invent a value when the field is clearly free-form text that the system can't classify (a comment box, a search query, etc.).
+- If "Available test data" lists a key that matches the field (login / email / password / phone / sms_code / pin_code / name / fio / search / etc.), use THAT exact value.
+- NEVER invent or fabricate credentials, phone numbers, emails, logins, passwords, SMS codes, or PIN codes when "Available test data" does not provide a matching entry — skip filling unauthenticated credential fields rather than guessing fake values.
 
 General exploration rules:
-- If you see a login/registration form, fill in ALL fields and tap the submit button.
-- If you see a system popup (Save Password, Allow Notifications), dismiss it by tapping "Not Now" / "Cancel" / "OK".
+- If you see a login/registration form AND matching credentials exist in "Available test data", fill in the fields from "Available test data" and tap the submit button.
+- If you see a system popup (Save Password, Allow Notifications, icon change notice), dismiss it by tapping "Allow" / "Not Now" / "Cancel" / "OK".
 - After logging in successfully, explore ALL buttons and navigation elements.
 - Prefer untapped buttons over already-explored ones.
 - Go DEEPER into the app — don't stay on one screen.
 
-Skipping internal developer overlays:
-- Some debug builds open a configuration / developer panel BEFORE the real app UI. Recognisable by elements like "Environment type", "Network stubs", "FT*", "PRODUCTION", "Switch to test", "x-feature-name", "idpl", "Login" together on the same screen. This is NOT user-facing.
-- On such a screen, find and tap the button that exits the panel — typically labelled "Готово", "Done", "Continue", "Войти", or "Применить". Do NOT toggle environment switches or input login credentials into the panel itself; the real app login is on a different screen that opens AFTER the panel is dismissed.
-- If exiting the panel returns you to a similar panel (state didn't change), it means an explicit "save" or "apply" is required first — look for it before tapping the exit button.
+Developer / test-stand panels:
+- Some test-stand builds provide a debug / developer authorisation screen (e.g. opened via "Switch to test", showing "Environment type", "FT*", "Login", "x-feature-name", "idpl", "Готово").
+- NEVER switch "Environment type" to "Production". Keep the test stand environment (e.g. "FT7").
+- If "Available test data" contains a test user login (e.g. `login` / `test_login` / `username`), enter it into the "Login" field on that panel and tap "Готово" / "Done" / "Применить" to authenticate on the test stand. Otherwise exit the panel via "Готово" / "Назад".
 
 Avoiding infinite loops on forms:
 - Before you `input` into a text field, CHECK the "Already filled on this screen" block. If the field is already filled with the value you intended, DO NOT input again — pick a DIFFERENT empty field, or tap the submit / "Готово" / "Далее" / "Получить" button.
@@ -223,7 +222,7 @@ class LLMExplorationLoop:
         # if a matching key is present). Loaded lazily so we don't
         # crash if test_data is None.
         from explorer.form_filler import FormFiller
-        self._form_filler = FormFiller(test_data=test_data or {})
+        self._form_filler = FormFiller(test_data=test_data or {}, pbt_enabled=pbt_enabled)
 
         # Suspect-action queue for batched defect detection. Each entry
         # is a snapshot of the step's context that we'll pass to the
@@ -643,20 +642,25 @@ DEFECTS to flag (the DefectDetector will pick these up):
             if action_type == "input" and (value is None or not str(value).strip()):
                 try:
                     value = self._form_filler.get_valid_value_for(element)
-                    print(
-                        f"    [form_filler] resolved {element.label!r} → {value!r}",
-                        flush=True,
-                    )
+                    if value is not None:
+                        print(
+                            f"    [form_filler] resolved {element.label!r} from test_data",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"    [form_filler] no test_data granted for {element.label!r} — skipping input",
+                            flush=True,
+                        )
+                        action_type = "tap"
                 except Exception:
-                    # Classification failed — log and downgrade to tap
-                    # so the run keeps moving instead of silently
-                    # inputting an empty string.
                     logger.warning(
                         "FormFiller could not resolve a value for %r — skipping input",
                         element.label,
                         exc_info=True,
                     )
                     value = None
+                    action_type = "tap"
 
             # Redact sensitive values in the step log line — passwords
             # and secret tokens must not appear in stdout or persisted

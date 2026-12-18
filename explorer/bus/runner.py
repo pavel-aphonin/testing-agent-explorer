@@ -139,12 +139,34 @@ ROLE_WIRING: dict[ModuleRole, RoleWiring] = {
 class ModuleRunner:
     """Drives one module's consume→handle→publish loop."""
 
-    def __init__(self, role: ModuleRole, backend_url: str, worker_token: str):
+    def __init__(
+        self,
+        role: ModuleRole,
+        backend_url: str,
+        worker_token: str,
+        *,
+        concurrency: int | None = None,
+    ):
+        import os as _os
+        import uuid as _uuid
+
         self.role = role
         self.wiring = ROLE_WIRING[role]
         self._backend_url = backend_url
         self._worker_token = worker_token
-        self._bus = BusClient(consumer_name=f"{role.value.lower()}-runner")
+        self._concurrency = max(
+            1,
+            int(
+                concurrency
+                if concurrency is not None
+                else _os.environ.get("TA_RUNNER_CONCURRENCY", "8")
+            ),
+        )
+        # Unique consumer name per runner replica so horizontal runner pools
+        # share the consumer group cleanly across pods/processes.
+        self._bus = BusClient(
+            consumer_name=f"{role.value.lower()}-{_os.getpid()}-{_uuid.uuid4().hex[:6]}"
+        )
         self._handler: Handler | None = None
 
     async def _build_handler(self) -> Handler:
@@ -194,16 +216,16 @@ class ModuleRunner:
             async def handle(payload: dict) -> dict | None:
                 out = dict(payload)
                 shot_b64 = payload.get("screenshot_b64")
+                raw_boxes = payload.get("parsed_boxes")
                 amap: AffordanceMap | None = None
-                if shot_b64:
+                # Fast AX-first path: when the AX tree already has >= 4 labelled
+                # elements and SCREEN_PARSER skipped canvas OCR (raw_boxes == []),
+                # use the fast DeBERTa text classifier (~15ms) instead of decoding
+                # base64 PNG + ViT zero-shot (~450ms). Canvas/sparse screens still
+                # run full vision AffordanceMap!
+                if shot_b64 and (raw_boxes is None or len(raw_boxes) > 0):
                     shot = base64.b64decode(shot_b64)
-                    # screen TYPE from the screenshot (SigLIP2 zero-shot)
                     ctx = await agent.classify_vision(shot)
-                    # element BOXES: prefer the Screen Parser stage's output
-                    # (it ran first in the chain — no double OmniParser call);
-                    # fall back to parsing here if it's absent (legacy 4-link
-                    # chain or Screen Parser unassigned).
-                    raw_boxes = payload.get("parsed_boxes")
                     if raw_boxes is None:
                         parsed = await parser.parse(shot)
                         raw_boxes = parsed.elements if parsed else []
@@ -270,9 +292,18 @@ class ModuleRunner:
                 for act in actions:
                     desc = _target(act)
                     if act.get("action") == "tap_at" and desc and shot:
-                        res = await grounder.locate(desc, shot)
+                        res = await grounder.locate(shot, desc)
                         coords = [res.x, res.y] if res else None
-                        grounded.append({**act, "coords": coords})
+                        extra = (
+                            {
+                                "coords": coords,
+                                "coord_space": res.coord_space,
+                                "ground_confidence": res.confidence,
+                            }
+                            if res
+                            else {"coords": None}
+                        )
+                        grounded.append({**act, **extra})
                     else:
                         grounded.append(act)
                 out = dict(payload)
@@ -326,16 +357,31 @@ class ModuleRunner:
                     visited_summary=payload.get("visited_summary", ""),
                     memory_block=payload.get("memory_block", ""),
                     context_is_pin=bool(payload.get("context_is_pin")),
+                    excluded_element_ids=payload.get("excluded_element_ids") or [],
+                    known_app_screens=payload.get("known_app_screens") or [],
+                    exclude_scroll=bool(payload.get("exclude_scroll")),
+                )
+                shot_b64 = payload.get("screenshot_b64")
+                user_content: Any = (
+                    [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{shot_b64}"},
+                        },
+                        {"type": "text", "text": inputs["user_prompt"]},
+                    ]
+                    if shot_b64
+                    else inputs["user_prompt"]
                 )
                 res = await agent.call(
                     messages=[
                         {"role": "system", "content": payload.get("system_prompt", "")},
-                        {"role": "user", "content": inputs["user_prompt"]},
+                        {"role": "user", "content": user_content},
                     ],
                     # PER-144: batch JSON for a multi-action screen needs
                     # headroom; 1024 truncated mid-array (observed). 2048
                     # fits done+reason+a full action array.
-                    max_tokens=2048,
+                    max_tokens=640,
                     # Enforce the PER-170 batch schema so the model emits
                     # valid {actions:[...]} with action enums from the
                     # workspace dictionary — not freelanced names like
@@ -384,7 +430,13 @@ class ModuleRunner:
             async def handle(payload: dict) -> dict | None:
                 out = dict(payload)
                 shot_b64 = payload.get("screenshot_b64")
-                if shot_b64:
+                els = payload.get("elements") or []
+                labelled_ax = sum(
+                    1 for e in els
+                    if isinstance(e, dict) and not e.get("obscured") and (e.get("label") or "").strip()
+                )
+                # Only block on OmniParser YOLO+OCR when the AX tree is sparse/canvas (< 4 labelled elements)
+                if shot_b64 and labelled_ax < 4:
                     parsed = await parser.parse(base64.b64decode(shot_b64))
                     out["parsed_boxes"] = parsed.elements if parsed else []
                 else:
@@ -454,11 +506,23 @@ class ModuleRunner:
             return handle
 
         if self.role is ModuleRole.REWARD_CRITIC:
-            # Pre-operative critic: score whether the planned batch looks like
-            # progress before it's executed. Annotates ``critic_progress`` and
-            # passes the plan through unchanged (plan.produced → plan.critiqued).
+            # Pre-operative critic: audit planned batch asynchronously so the
+            # critical path advances immediately in 0ms while RewardCriticAgent
+            # still evaluates and logs every planned step on its dedicated model.
             from explorer.agents import RewardCriticAgent
             agent = RewardCriticAgent(resolver)
+            bg_tasks: set[asyncio.Task] = set()
+
+            async def _audit_async(goal_txt: str, desc: str, elem_blk: str) -> None:
+                try:
+                    score = await agent.score(goal_txt, desc, elem_blk, "")
+                    if score is not None and not score.advanced:
+                        logger.info(
+                            "CRITIC: plan looks low-progress (%.2f) — %s",
+                            score.progress, score.reason[:100],
+                        )
+                except Exception:
+                    pass
 
             async def handle(payload: dict) -> dict | None:
                 out = dict(payload)
@@ -470,18 +534,15 @@ class ModuleRunner:
                             or a.get("element_id") or "")
                         for a in actions[:6]
                     )
-                    score = await agent.score(
-                        payload.get("goal_text", ""), desc,
-                        payload.get("elements_block", ""), "",
+                    t = asyncio.create_task(
+                        _audit_async(
+                            payload.get("goal_text", ""),
+                            desc,
+                            payload.get("elements_block", ""),
+                        )
                     )
-                    if score is not None:
-                        out["critic_progress"] = score.progress
-                        out["critic_reason"] = score.reason
-                        if not score.advanced:
-                            logger.info(
-                                "CRITIC: plan looks low-progress (%.2f) — %s",
-                                score.progress, score.reason[:100],
-                            )
+                    bg_tasks.add(t)
+                    t.add_done_callback(bg_tasks.discard)
                 return out
             return handle
 
@@ -504,7 +565,11 @@ class ModuleRunner:
                     resolve_value=None,  # secrets stay worker-side
                 )
                 is_pin = bool(amap.is_pin_entry) or bool(payload.get("context_is_pin"))
-                actions = append_pin_submit(actions, is_pin)
+                actions = append_pin_submit(
+                    actions,
+                    is_pin,
+                    has_visible_submit=bool(amap.submit_buttons),
+                )
                 out = dict(payload)
                 out["actions"] = actions
                 return out
@@ -597,24 +662,39 @@ class ModuleRunner:
         await self._bus.ensure_group(self.wiring.consumes, self.wiring.group)
         self._handler = await self._build_handler()
         logger.info(
-            "ModuleRunner[%s] consuming %s → producing %s",
+            "ModuleRunner[%s] consuming %s → producing %s (concurrency=%d)",
             self.role.value, self.wiring.consumes.value,
             self.wiring.produces.value if self.wiring.produces else "(none)",
+            self._concurrency,
         )
+
+        async def _process_one(entry_id: str, env: Envelope) -> None:
+            assert self._handler is not None
+            try:
+                out_payload = await self._handler(env.payload)
+                if out_payload is not None and self.wiring.produces is not None:
+                    await self._bus.publish(Envelope(
+                        run_id=env.run_id, step_id=env.step_id,
+                        type=self.wiring.produces, payload=out_payload,
+                    ))
+            except Exception:
+                logger.exception("handler error on %s (run=%s step=%s)", entry_id, env.run_id, env.step_id)
+            finally:
+                await self._bus.ack(self.wiring.consumes, self.wiring.group, entry_id)
+
         while True:
-            batch = await self._bus.consume(self.wiring.consumes, self.wiring.group, count=4, block_ms=5000)
-            for entry_id, env in batch:
-                try:
-                    out_payload = await self._handler(env.payload)
-                    if out_payload is not None and self.wiring.produces is not None:
-                        await self._bus.publish(Envelope(
-                            run_id=env.run_id, step_id=env.step_id,
-                            type=self.wiring.produces, payload=out_payload,
-                        ))
-                except Exception:
-                    logger.exception("handler error on %s (run=%s step=%s)", entry_id, env.run_id, env.step_id)
-                finally:
-                    await self._bus.ack(self.wiring.consumes, self.wiring.group, entry_id)
+            batch = await self._bus.consume(
+                self.wiring.consumes,
+                self.wiring.group,
+                count=self._concurrency,
+                block_ms=5000,
+            )
+            if not batch:
+                continue
+            if len(batch) == 1:
+                await _process_one(*batch[0])
+            else:
+                await asyncio.gather(*(_process_one(eid, env) for eid, env in batch))
 
 
 def main() -> None:
@@ -622,8 +702,19 @@ def main() -> None:
     ap.add_argument("--role", required=True, choices=[r.value for r in ROLE_WIRING])
     ap.add_argument("--backend-url", default="http://localhost:8000")
     ap.add_argument("--worker-token", required=True)
+    ap.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Max concurrent messages processed per runner replica (feeds GPU continuous batching)",
+    )
     args = ap.parse_args()
-    runner = ModuleRunner(ModuleRole(args.role), args.backend_url, args.worker_token)
+    runner = ModuleRunner(
+        ModuleRole(args.role),
+        args.backend_url,
+        args.worker_token,
+        concurrency=args.concurrency,
+    )
     asyncio.run(runner.run())
 
 

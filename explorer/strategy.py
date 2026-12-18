@@ -58,10 +58,16 @@ class PBTInputGenerator:
         self._tried[key] = idx + 1
         return variants[idx]
 
-    def valid_input(self, element: ElementSnapshot) -> str:
-        """Return the valid-case value for a field (for form fill)."""
-        variants = self._variants_for(element)
-        return variants[0][0]  # first variant is always "valid"
+    def valid_input(
+        self,
+        element: ElementSnapshot,
+        test_data: dict[str, str] | None = None,
+    ) -> str | None:
+        """Return the vault-supplied valid value for a field (never hardcoded)."""
+        from explorer.form_filler import get_valid_value
+        category = classify_field(element)
+        hints = tuple(filter(None, (element.test_id, element.label)))
+        return get_valid_value(category, test_data, raw_key_hints=hints)
 
     def remaining_count(self, element: ElementSnapshot) -> int:
         """How many untried variants remain for this field."""
@@ -71,11 +77,15 @@ class PBTInputGenerator:
         return max(0, len(variants) - idx)
 
 
-def generate_input(element: ElementSnapshot) -> str:
-    """Return a sensible value to type into a text field (simple version)."""
+def generate_input(
+    element: ElementSnapshot,
+    test_data: dict[str, str] | None = None,
+) -> str | None:
+    """Return the vault-supplied value for a text field, or None if not granted."""
+    from explorer.form_filler import get_valid_value
     category = classify_field(element)
-    variants = BUILTIN_VARIANTS.get(category, BUILTIN_VARIANTS["generic"])
-    return variants[0][0]
+    hints = tuple(filter(None, (element.test_id, element.label)))
+    return get_valid_value(category, test_data, raw_key_hints=hints)
 
 
 # ─────────────────────────────── action selection ──

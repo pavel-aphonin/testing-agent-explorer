@@ -67,9 +67,25 @@ def classify_element(raw: dict) -> ElementSnapshot:
     frame = raw.get("frame") or None
     bounds = raw.get("bounds") or None
     enabled = raw.get("enabled", True)
+    raw_test_id = raw.get("test_id") or None
+
+    # SDUI / UIKit hygiene: GenericElement is only an interactive RN button
+    # when it carries a meaningful label or explicit developer test_id and
+    # non-trivial hit area, and is not a passive multi-word status indicator.
+    if el_type == "GenericElement":
+        lbl_str = (label or "").strip()
+        val_str = str(value or "").strip()
+        if not lbl_str and not raw_test_id:
+            kind = ElementKind.OTHER
+        elif isinstance(frame, dict) and (
+            (frame.get("width", 99) or 0) <= 4 or (frame.get("height", 99) or 0) <= 4
+        ):
+            kind = ElementKind.OTHER
+        elif val_str and val_str not in ("0", "1", lbl_str) and len(val_str.split()) >= 2:
+            kind = ElementKind.LABEL
 
     # AXe provides test_id directly; other sources may have it in label
-    test_id = raw.get("test_id") or None
+    test_id = raw_test_id
     if not test_id and label and not label.startswith(" "):
         test_id = label
 
@@ -399,12 +415,78 @@ def analyze_screen(
     ]
 
     all_snapshots = [classify_element(el) for el in filtered]
+    _PLACEHOLDER_LABELS = frozenset({
+        "",
+        "введите значение",
+        "введите текст",
+        "enter value",
+        "enter text",
+        "value",
+        "значение",
+    })
+    last_caption = ""
+    for snap in all_snapshots:
+        if snap.element_type in ("StaticText", "Heading") and snap.label:
+            cap = snap.label.strip()
+            if cap.lower() not in ("optional", "необязательно") and len(cap) <= 60:
+                last_caption = cap
+        elif snap.kind == ElementKind.TEXT_FIELD:
+            cur_lbl = (snap.label or "").strip().lower()
+            if cur_lbl in _PLACEHOLDER_LABELS and last_caption:
+                snap.label = last_caption
     # Controls covered by a modal stay in the screen (and its fingerprint)
     # but are not actions — see axe_client._obscured_children.
-    interactive = [
-        s for s, el in zip(all_snapshots, filtered)
-        if s.kind in INTERACTIVE_KINDS and s.enabled and not el.get("obscured")
-    ]
+    has_native_controls = any(
+        s.element_type in (
+            "Button", "RadioButton", "Tab", "Cell",
+            "TextField", "SecureTextField", "SearchField",
+            "Switch", "CheckBox", "Link",
+        )
+        and s.enabled
+        and not el.get("obscured")
+        for s, el in zip(all_snapshots, filtered)
+    )
+    # Collect multi-part card Group labels (e.g. SDUI banner «Получите до 14%, Самая высокая ставка уже ждёт»)
+    # so we keep at most the first tappable sub-element of each composite card instead of tapping every
+    # passive subtitle line inside the same card.
+    composite_group_parts: set[str] = set()
+    for raw_el in elements:
+        if raw_el.get("type") == "Group" and not raw_el.get("obscured"):
+            glbl = (raw_el.get("label") or "").strip()
+            if "," in glbl:
+                parts = [p.strip() for p in glbl.split(",") if p.strip()]
+                if len(parts) >= 2:
+                    # Keep parts[0] tappable if needed; mark trailing subtitle parts as redundant copy
+                    for sub_part in parts[1:]:
+                        composite_group_parts.add(sub_part)
+
+    interactive: list[ElementSnapshot] = []
+    seen_interactive_keys: set[tuple] = set()
+    for s, el in zip(all_snapshots, filtered):
+        if s.kind not in INTERACTIVE_KINDS or not s.enabled or el.get("obscured"):
+            continue
+        if s.element_type == "GenericElement" and has_native_controls and not el.get("test_id"):
+            slbl = (s.label or "").strip()
+            sfr = s.frame or {}
+            sw = float(sfr.get("width", 0) or 0)
+            sh = float(sfr.get("height", 0) or 0)
+            # Filter passive single-line full-width SDUI captions and trailing card subtitle lines
+            if (0 < sh <= 22 and sw >= 220) or slbl in composite_group_parts:
+                continue
+        sfr = s.frame or {}
+        dedup_key = (
+            s.kind,
+            (s.label or "").strip(),
+            (s.test_id or "").strip(),
+            round(float(sfr.get("x", 0) or 0)),
+            round(float(sfr.get("y", 0) or 0)),
+            round(float(sfr.get("width", 0) or 0)),
+            round(float(sfr.get("height", 0) or 0)),
+        )
+        if dedup_key in seen_interactive_keys:
+            continue
+        seen_interactive_keys.add(dedup_key)
+        interactive.append(s)
 
     screen_id = compute_screen_id(elements)
 

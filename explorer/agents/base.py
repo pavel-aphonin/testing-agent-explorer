@@ -105,6 +105,9 @@ class RoleAgent:
             "temperature": temperature if temperature is not None else endpoint.default_temperature,
             "top_p": endpoint.default_top_p,
             "max_tokens": max_tokens,
+            "chat_template_kwargs": {
+                "enable_thinking": bool(getattr(endpoint, "supports_thinking", False))
+            },
         }
         if endpoint.default_top_k is not None:
             body["top_k"] = endpoint.default_top_k

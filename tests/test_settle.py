@@ -269,6 +269,7 @@ async def test_the_form_result_is_the_screen_the_submit_wait_just_read(tmp_path,
     form = _app("Войти")
     device = Device(script=[form], after_tap=_app("Welcome"))
     eng = make_engine(tmp_path, device)
+    eng.form_filler.test_data["email"] = "u@e.test"
     eng.current_screen_id = "form"
 
     async def no_typing(element, text):
@@ -284,6 +285,7 @@ async def test_the_form_result_is_the_screen_the_submit_wait_just_read(tmp_path,
 
     other = Device(script=[form], after_tap=_app("Welcome"))
     other_eng = make_engine(tmp_path / "b", other)
+    other_eng.form_filler.test_data["email"] = "u@e.test"
     monkeypatch.setattr(other_eng, "_type_into_field", no_typing)
     await other_eng._fill_and_submit([field_el])
 

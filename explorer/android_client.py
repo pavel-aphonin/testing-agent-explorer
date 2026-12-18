@@ -232,6 +232,7 @@ def parse_uiautomator_xml(
         frame = parse_bounds(bounds_raw, eff_scale)
         text = (node.get("text") or "").strip()
         desc = (node.get("content-desc") or "").strip()
+        hint = (node.get("hint") or "").strip()
         res_id = _short_resource_id((node.get("resource-id") or "").strip())
         clickable = node.get("clickable") == "true"
         checkable = node.get("checkable") == "true"
@@ -244,7 +245,7 @@ def parse_uiautomator_xml(
         now_in_toolbar = in_toolbar or is_toolbar
 
         mapped: str | None = None
-        label = text or desc
+        label = text or desc or hint
         value: str | None = None
         test_id: str | None = res_id or None
 
@@ -261,8 +262,11 @@ def parse_uiautomator_xml(
             label = label or _subtree_text(node)
             value = "1" if selected else "0"
         elif "EditText" in cls or "AutoCompleteTextView" in cls:
-            mapped = "SecureTextField" if password else "TextField"
-            value = text
+            mapped = "SecureTextField" if password else (
+                "SearchField" if ("search" in res_id.lower() or "поиск" in (desc or hint).lower() or "search" in (desc or hint).lower()) else "TextField"
+            )
+            label = desc or hint or text
+            value = text if (text and text != hint) else ""
         elif checkable or any(k in cls for k in ("Switch", "CheckBox", "ToggleButton")):
             mapped = "Switch"
             label = label or _subtree_text(node)
@@ -323,6 +327,8 @@ def parse_uiautomator_xml(
     for child in root:
         walk(child)
 
+    from explorer.axe_client import _disambiguate_element_ids
+    _disambiguate_element_ids(elements)
     return elements, width_dp, height_dp, eff_scale
 
 
@@ -876,26 +882,157 @@ class AndroidAppiumClient:
         self, test_id: str | None, label: str | None, text: str
     ) -> bool:
         """Locate the target field in the current tree, focus, clear, and type."""
-        target = None
-        for el in await self.get_ui_elements(reuse=True):
-            if el.get("type") not in ("TextField", "SecureTextField"):
-                continue
-            if (test_id and el.get("test_id") == test_id) or (label and el.get("label") == label):
-                target = el
-                break
-        if target and target.get("frame"):
-            f = target["frame"]
-            await self.tap_at(int(f["x"] + f["width"] / 2), int(f["y"] + f["height"] / 2))
+        ok, _ = await self.tap_field_and_type_via_keyboard(
+            test_id, label, text
+        )
+        return ok
+
+    async def type_text_via_hid(self, text: str) -> bool:
+        """Parity alias for ScenarioRunner enter_text native keystroke path."""
+        if text.isdigit() and 4 <= len(text) <= 8:
+            for ch in text:
+                if not await self.type_text(ch):
+                    return False
+                await asyncio.sleep(0.12)
+            return True
+        return await self.type_text(text)
+
+    async def dismiss_keyboard_if_covering(self, frame: dict | None = None) -> bool:
+        """Hide the Android soft keyboard if it is open and potentially covering target frame."""
+        if self._driver is None:
+            return False
+        try:
+            shown = await self._run_sync(lambda: self._driver.is_keyboard_shown())
+            if not shown:
+                return False
+            if frame and isinstance(frame, dict):
+                fy = float(frame.get("y") or 0) + float(frame.get("height") or 0)
+                if fy < self._height * 0.48:
+                    return False
+            await self._run_sync(lambda: self._driver.hide_keyboard())
+            self._bump_epoch()
+            await asyncio.sleep(0.25)
+            return True
+        except Exception:
+            return False
+
+    async def tap_field_and_type_via_keyboard(
+        self,
+        test_id: str | None,
+        label: str | None,
+        text: str,
+        *,
+        frame: dict | None = None,
+        current_value: str = "",
+        is_web: bool = False,
+    ) -> tuple[bool, str | None]:
+        """Parity with iOS AXeExplorerClient: tap field, wait for IME, clear if needed, type via IME."""
+        target_frame = frame
+        if not target_frame:
+            for el in await self.get_ui_elements(reuse=True):
+                if el.get("type") not in ("TextField", "SecureTextField", "SearchField"):
+                    continue
+                if (test_id and el.get("test_id") == test_id) or (label and el.get("label") == label):
+                    target_frame = el.get("frame")
+                    if not current_value:
+                        current_value = str(el.get("value") or "")
+                    break
+        if target_frame:
+            tap_res = await self.tap_at(
+                int(target_frame["x"] + target_frame["width"] / 2),
+                int(target_frame["y"] + target_frame["height"] / 2),
+            )
+            if tap_res.error:
+                return False, f"field tap failed: {tap_res.error}"
             await self.wait_for_keyboard(1500)
-        await self.erase_text()
-        ok = await self.type_text(text)
+        if current_value and current_value.strip():
+            await self.erase_text()
+        is_multi_cell_otp = (
+            text.isdigit()
+            and 4 <= len(text) <= 8
+            and (is_web or (target_frame and int(target_frame.get("width") or 999) <= 90))
+        )
+        if is_multi_cell_otp:
+            for ch in text:
+                if not await self.type_text(ch):
+                    return False, "digit typing failed"
+                await asyncio.sleep(0.14)
+            ok = True
+        else:
+            ok = await self.type_text(text)
         try:
             if await self._run_sync(lambda: self._driver.is_keyboard_shown()):
                 await self._run_sync(lambda: self._driver.hide_keyboard())
                 self._bump_epoch()
         except Exception:
             pass
-        return ok
+        return ok, None if ok else "Android keyboard typing returned False"
+
+    async def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration: float = 0.28,
+    ) -> bool:
+        if self._driver is None:
+            return False
+        self._bump_epoch()
+        s = self._scale
+        dur_ms = max(80, int(round(duration * 1000)))
+        try:
+            await self._run_sync(
+                lambda: self._driver.swipe(
+                    int(round(x1 * s)),
+                    int(round(y1 * s)),
+                    int(round(x2 * s)),
+                    int(round(y2 * s)),
+                    dur_ms,
+                )
+            )
+            return True
+        except Exception as exc:
+            logger.debug("Android swipe(%s,%s->%s,%s) failed: %s", x1, y1, x2, y2, exc)
+            return False
+
+    async def swipe_direction(self, direction: str) -> bool:
+        d = (direction or "").strip().lower()
+        cx, cy = self._width // 2, self._height // 2
+        dx, dy = int(self._width * 0.32), int(self._height * 0.26)
+        mapping = {
+            "up": (cx, cy + dy, cx, cy - dy),
+            "down": (cx, cy - dy, cx, cy + dy),
+            "left": (cx + dx, cy, cx - dx, cy),
+            "right": (cx - dx, cy, cx + dx, cy),
+        }
+        coords = mapping.get(d)
+        if not coords:
+            return False
+        return await self.swipe(*coords, duration=0.28)
+
+    async def scroll(self, direction: str) -> bool:
+        # Scroll down moves viewport down (finger swipes upward)
+        d = (direction or "").strip().lower()
+        invert = {"down": "up", "up": "down", "left": "right", "right": "left"}
+        return await self.swipe_direction(invert.get(d, d))
+
+    async def long_press(
+        self, x: int | None, y: int | None, duration_ms: int = 800
+    ) -> bool:
+        if self._driver is None or x is None or y is None:
+            return False
+        self._bump_epoch()
+        px_x, px_y = int(round(x * self._scale)), int(round(y * self._scale))
+        dur = max(300, int(duration_ms))
+        try:
+            await self._run_sync(
+                lambda: self._driver.swipe(px_x, px_y, px_x, px_y, dur)
+            )
+            return True
+        except Exception as exc:
+            logger.debug("Android long_press failed: %s", exc)
+            return False
 
     async def go_back(self) -> bool:
         self._bump_epoch()
@@ -930,12 +1067,35 @@ class AndroidAppiumClient:
             logger.warning("Android terminateApp(%s) failed: %s", pkg, exc)
             return False
 
-    async def take_screenshot(self) -> str:
+    async def take_screenshot(self, max_dim: int | None = None) -> str:
         if self._driver is None:
             return ""
         t0 = time.monotonic()
         try:
-            return await self._run_sync(self._driver.get_screenshot_as_base64)
+            raw_b64 = await self._run_sync(self._driver.get_screenshot_as_base64)
+            if not raw_b64 or not max_dim:
+                return raw_b64
+
+            def _downscale(b64_str: str, cap: int) -> str:
+                import base64
+                from io import BytesIO
+                from PIL import Image
+
+                raw_bytes = base64.b64decode(b64_str)
+                with Image.open(BytesIO(raw_bytes)) as src:
+                    longest = max(src.width, src.height)
+                    if longest <= cap:
+                        return b64_str
+                    ratio = cap / float(longest)
+                    img = (src.convert("RGB") if src.mode != "RGB" else src).resize(
+                        (max(1, int(round(src.width * ratio))), max(1, int(round(src.height * ratio)))),
+                        Image.BILINEAR,
+                    )
+                    out = BytesIO()
+                    img.save(out, format="PNG", compress_level=1)
+                    return base64.b64encode(out.getvalue()).decode("ascii")
+
+            return await self._run_sync(lambda: _downscale(raw_b64, int(max_dim)))
         except Exception as exc:
             logger.warning("Android screenshot failed: %s", exc)
             return ""

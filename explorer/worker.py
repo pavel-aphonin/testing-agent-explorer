@@ -171,6 +171,28 @@ class BackendClient:
                 "post_defect rejected: %s %s", resp.status_code, resp.text,
             )
 
+    async def post_baseline_snapshot(
+        self, run_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Register an auto-captured authenticated baseline simulator snapshot."""
+        try:
+            resp = await self._client.post(
+                f"{self._base_url}/api/internal/runs/{run_id}/baseline-snapshot",
+                headers=self._headers,
+                json=payload,
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("post_baseline_snapshot failed: %s", exc)
+            return None
+        if resp.status_code >= 300:
+            logger.warning(
+                "post_baseline_snapshot rejected: %s %s",
+                resp.status_code,
+                resp.text,
+            )
+            return None
+        return resp.json()
+
     async def get_module_assignment(self, role: str) -> dict[str, Any] | None:
         """PER-195: resolve a ModuleRole to its assigned LLM passport.
 
@@ -355,7 +377,7 @@ class RealExecutor:
             nonlocal mirror_init_task
             if (
                 self._client_factory is not None
-                or platform != "ios"
+                or platform not in ("ios", "android")
                 or not target_udid
                 or target_udid == "BOOTED"
                 or mirror_init_task is not None
@@ -364,12 +386,20 @@ class RealExecutor:
 
             async def _init_mirror_bg() -> None:
                 nonlocal headless_mirror
-                mirror_port = int(os.environ.get("TA_SIM_MIRROR_PORT", "9999"))
+                mirror_port = int(
+                    config.get("_mirror_port")
+                    or os.environ.get("TA_SIM_MIRROR_PORT", "9999")
+                )
                 mirror_bind = os.environ.get("TA_SIM_MIRROR_BIND", "0.0.0.0")
                 try:
                     from explorer.sim_mirror_fallback import HeadlessSimMirror
 
-                    hm = HeadlessSimMirror(udid=target_udid, host=mirror_bind, port=mirror_port)
+                    hm = HeadlessSimMirror(
+                        udid=target_udid,
+                        host=mirror_bind,
+                        port=mirror_port,
+                        platform=platform,
+                    )
                     if await hm.start():
                         headless_mirror = hm
                 except Exception:
@@ -383,36 +413,78 @@ class RealExecutor:
             try:
                 await event_sink({
                     "type": "log", "step_idx": 0,
-                    "message": f"Клонирование базового симулятора {baseline_udid[:8]}…",
+                    "message": f"Клонирование слепка авторизованной сессии {baseline_udid[:8]}…",
                 })
-                # The constructor wants device/runtime identifiers, but
-                # clone_from doesn't actually use them — it copies the
-                # source's. Pass empty strings to satisfy the signature.
-                sim_manager = IOSSimulatorManager("", "")
+                sim_manager = IOSSimulatorManager(device_type or "", os_version or "")
                 device_id = await sim_manager.clone_from(baseline_udid, run_id)
                 await event_sink({
                     "type": "log", "step_idx": 0,
                     "message": f"Запуск клона симулятора {device_id[:8]}…",
                 })
-                await sim_manager.boot()
+                booted_id = await sim_manager.boot()
+                if booted_id:
+                    device_id = booted_id
                 _launch_live_mirror_now(device_id)
-                # Skip install (app is already in the clone) and skip
-                # launch (the baseline was logged in — the app may
-                # already be in the foreground, and re-launching can
-                # tear the session). Worker still emits the same
-                # downstream events so the UI timeline looks normal.
+                full_app_path = str(Path(uploads_base) / app_file_path) if app_file_path else None
+                try:
+                    await sim_manager.launch(bundle_id)
+                except Exception as launch_exc:
+                    if not full_app_path:
+                        raise
+                    logger.warning(
+                        "Direct bundle launch on snapshot clone failed (%s); falling back to simctl install",
+                        launch_exc,
+                    )
+                    await event_sink({
+                        "type": "log", "step_idx": 0,
+                        "message": "Повторная регистрация бандла поверх слепка сессии…",
+                    })
+                    await sim_manager.install(full_app_path)
+                    await sim_manager.launch(bundle_id)
+
+                want_peers = (
+                    parallel_workers > 1
+                    and platform == "ios"
+                    and not (config.get("scenarios") or [])
+                    and not (config.get("replay_actions") or [])
+                )
+                if want_peers:
+                    peer_udids = []
+                    for idx in range(1, parallel_workers):
+                        try:
+                            mgr = IOSSimulatorManager(device_type or "", os_version or "")
+                            extra_sim_managers.append(mgr)
+                            p_uid = await mgr.clone_from(baseline_udid, run_id, suffix=f"-w{idx}")
+                            b_uid = await mgr.boot()
+                            if b_uid:
+                                p_uid = b_uid
+                            try:
+                                await mgr.launch(bundle_id)
+                            except Exception:
+                                if full_app_path:
+                                    await mgr.install(full_app_path)
+                                    await mgr.launch(bundle_id)
+                                else:
+                                    raise
+                            peer_udids.append(p_uid)
+                        except Exception as peer_exc:
+                            logger.warning("Baseline peer clone w%d skipped: %s", idx, peer_exc)
+                else:
+                    peer_udids = []
+
                 await event_sink({
                     "type": "log", "step_idx": 0,
-                    "message": "Клон симулятора готов в авторизованном состоянии",
+                    "message": "Клон симулятора запущен из слепка авторизованной сессии",
                 })
             except Exception as exc:
                 logger.exception(
                     "Baseline clone failed for run %s (baseline=%s)",
                     run_id, baseline_udid,
                 )
-                if sim_manager:
+                await _stop_live_mirror()
+                for mgr in ([sim_manager] if sim_manager else []) + list(extra_sim_managers):
                     try:
-                        await sim_manager.cleanup()
+                        await mgr.cleanup()
                     except Exception:
                         logger.exception("Clone cleanup also failed")
                 raise RuntimeError(f"Baseline clone failed: {exc}") from exc
@@ -827,7 +899,66 @@ class RealExecutor:
             # scenario steps deterministically before handing off to
             # free exploration. Runs in HYBRID/AI/MC alike — works
             # purely off the controller and emits scenario.* events.
-            scenarios_cfg = config.get("scenarios") or []
+            scenarios_cfg = list(config.get("scenarios") or [])
+            save_baseline_name = (config.get("save_baseline_name") or "").strip()
+            auth_scenario_id = (config.get("auth_scenario_id") or "").strip()
+
+            if baseline_udid and hasattr(loop, "unlock_initial_pin_if_needed"):
+                unlocked = await loop.unlock_initial_pin_if_needed()
+                if unlocked:
+                    await event_sink({
+                        "type": "log",
+                        "step_idx": 0,
+                        "message": "🔓 Быстрая разблокировка сессии по ПИН-коду из хранилища выполнена",
+                    })
+
+            async def _capture_baseline_snapshot_now() -> None:
+                nonlocal mirror_init_task
+                if (
+                    not save_baseline_name
+                    or sim_manager is None
+                    or platform != "ios"
+                    or not hasattr(sim_manager, "save_baseline_clone")
+                ):
+                    return
+                await event_sink({
+                    "type": "log",
+                    "step_idx": 0,
+                    "message": f"💾 Сохранение слепка авторизованной сессии «{save_baseline_name}»…",
+                })
+                await _stop_live_mirror()
+                mirror_init_task = None
+                if disconnect_fn is not None:
+                    try:
+                        await disconnect_fn()
+                    except Exception:
+                        pass
+                snap_udid = await sim_manager.save_baseline_clone(run_id)
+                post_snap = config.get("_post_baseline_snapshot")
+                if post_snap is not None:
+                    await post_snap(
+                        run_id,
+                        {
+                            "name": save_baseline_name,
+                            "simulator_udid": snap_udid,
+                            "device_type": device_type,
+                            "os_version": os_version,
+                        },
+                    )
+                await event_sink({
+                    "type": "log",
+                    "step_idx": 0,
+                    "message": f"✓ Слепок сессии «{save_baseline_name}» сохранён ({snap_udid[:8]})",
+                })
+                # Reboot and relaunch primary simulator so remaining scenarios / free exploration continue
+                await sim_manager.boot()
+                _launch_live_mirror_now(device_id)
+                await sim_manager.launch(bundle_id)
+                if connect_fn is not None:
+                    await connect_fn(udid=device_id)
+                if hasattr(loop, "unlock_initial_pin_if_needed"):
+                    await loop.unlock_initial_pin_if_needed()
+
             if scenarios_cfg:
                 try:
                     # Dismiss any SpringBoard launch alerts (push-notification
@@ -976,6 +1107,8 @@ class RealExecutor:
                         # → ScenarioRunner falls back to legacy
                         # history_block + visited hints.
                         memory=_get_episodic_memory(),
+                        app_bundle_id=bundle_id,
+                        graph_recorder=getattr(loop, "record_scenario_transition", None),
                     )
                     # PER-198: hand the Context Identifier agent to the
                     # runner so goal decisions get the PIN-screen hint.
@@ -983,14 +1116,67 @@ class RealExecutor:
                     _ag = config.get("_agents") or {}
                     sr.context_agent = _ag.get("context")
                     sr.reflection_agent = _ag.get("reflection")
-                    sr_summary = await sr.run_all()
+
+                    # If a dedicated auth_scenario_id precedes additional post-login
+                    # scenarios AND save_baseline_name is requested, run auth first,
+                    # capture the clean post-auth snapshot, then run business scenarios.
+                    if (
+                        save_baseline_name
+                        and auth_scenario_id
+                        and len(scenarios_cfg) > 1
+                        and str(scenarios_cfg[0].get("id") or "") == auth_scenario_id
+                    ):
+                        sr.scenarios = [scenarios_cfg[0]]
+                        auth_summary = await sr.run_all()
+                        logger.info("[scenario:auth] summary: %s", auth_summary)
+                        if (
+                            isinstance(auth_summary, dict)
+                            and int(auth_summary.get("failed") or 0) > 0
+                            and int(auth_summary.get("completed") or 0) == 0
+                        ):
+                            err_msg = (
+                                "Профиль входа завершился с ошибкой (авторизация не пройдена) — "
+                                "сохранение слепка и дальнейший обход остановлены."
+                            )
+                            await event_sink({
+                                "type": "log",
+                                "step_idx": 0,
+                                "message": f"⛔ {err_msg}",
+                            })
+                            raise RuntimeError(err_msg)
+                        await _capture_baseline_snapshot_now()
+                        save_baseline_name = ""  # already captured
+                        sr.scenarios = scenarios_cfg[1:]
+                        sr_summary = await sr.run_all()
+                    else:
+                        sr_summary = await sr.run_all()
+
                     logger.info("[scenario] summary: %s", sr_summary)
+                    if (
+                        isinstance(sr_summary, dict)
+                        and int(sr_summary.get("failed") or 0) > 0
+                        and int(sr_summary.get("completed") or 0) == 0
+                    ):
+                        err_msg = (
+                            "Входной сценарий завершился с ошибкой (авторизация/предусловие не пройдено) — "
+                            "свободный обход остановлен, чтобы не тратить шаги на неавторизованном экране."
+                        )
+                        await event_sink({
+                            "type": "log",
+                            "step_idx": 0,
+                            "message": f"⛔ {err_msg}",
+                        })
+                        raise RuntimeError(err_msg)
+                    if save_baseline_name and int((sr_summary or {}).get("completed") or 0) > 0:
+                        await _capture_baseline_snapshot_now()
                 except RunCancelled:
                     # PER-110 follow-up: when the run is cancelled
                     # while scenarios are still running, propagate
                     # straight to the outer handler (around loop.run()
                     # below) so we don't fall through into free
                     # exploration on a cancelled run.
+                    raise
+                except RuntimeError:
                     raise
                 except Exception:
                     logger.exception("Scenario runner crashed — continuing to free exploration")
@@ -1278,6 +1464,7 @@ async def execute_one_run(
     # we don't want to confuse the two — the AXe client talks to AXe,
     # the BackendClient talks to our backend.
     config["_post_defect"] = client.post_defect
+    config["_post_baseline_snapshot"] = client.post_baseline_snapshot
     # Same idea for the worker token — ScenarioRunner uses it to call
     # the backend's RAG endpoint to verify expected_result against
     # linked spec documents. Inject so the executor doesn't have to
@@ -1412,6 +1599,7 @@ async def worker_loop(
     poll_interval: float,
     stop_event: asyncio.Event,
     executor: RealExecutor | None = None,
+    concurrency: int = 1,
 ) -> None:
     # `executor` is an injection hook for integration tests: pass a
     # pre-built RealExecutor(client_factory=<fake controller>) and the
@@ -1421,10 +1609,12 @@ async def worker_loop(
     if executor is None:
         executor = RealExecutor()
 
+    max_slots = max(1, int(concurrency))
     logger.info(
-        "Worker started (backend=%s, poll=%ss)",
+        "Worker started (backend=%s, poll=%ss, concurrency=%d)",
         backend_url,
         poll_interval,
+        max_slots,
     )
 
     # Report available simulator/emulator configs to the backend so the
@@ -1482,6 +1672,9 @@ async def worker_loop(
         warmed_pools = await IOSSimulatorManager.warm_default_pool()
         if warmed_pools:
             logger.info("Warming standby simulator pool for %d template(s)", warmed_pools)
+        warmed_snaps = await IOSSimulatorManager.warm_baseline_snapshots(max_snapshots=1)
+        if warmed_snaps:
+            logger.info("Warming standby clone for %d baseline snapshot(s)", warmed_snaps)
     except Exception:
         logger.exception("Failed to clean up orphan simulators")
 
@@ -1514,24 +1707,60 @@ async def worker_loop(
 
     heartbeat_task = asyncio.create_task(_heartbeat_loop())
 
+    active_run_tasks: set[asyncio.Task] = set()
+    base_mirror_port = int(os.environ.get("TA_SIM_MIRROR_PORT", "9999"))
+    free_slot_ids: asyncio.Queue[int] = asyncio.Queue()
+    for slot_i in range(max_slots):
+        free_slot_ids.put_nowait(slot_i)
+
     try:
         while not stop_event.is_set():
-            try:
-                config = await client.claim_next()
-            except RuntimeError as exc:
-                logger.error("Fatal: %s", exc)
-                return
-
-            if config is None:
-                # Idle — wait POLL_INTERVAL or until told to stop
+            if max_slots == 1:
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=poll_interval)
-                except asyncio.TimeoutError:
-                    pass
-                continue
+                    config = await client.claim_next()
+                except RuntimeError as exc:
+                    logger.error("Fatal: %s", exc)
+                    return
 
-            await execute_one_run(client, config, executor)
+                if config is None:
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=poll_interval)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                await execute_one_run(client, config, executor)
+            else:
+                slot_id = await free_slot_ids.get()
+                try:
+                    config = await client.claim_next()
+                except RuntimeError as exc:
+                    free_slot_ids.put_nowait(slot_id)
+                    logger.error("Fatal: %s", exc)
+                    return
+
+                if config is None:
+                    free_slot_ids.put_nowait(slot_id)
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=poll_interval)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                config["_mirror_port"] = base_mirror_port + slot_id
+
+                async def _run_slot(cfg: dict[str, Any], sid: int) -> None:
+                    try:
+                        await execute_one_run(client, cfg, executor)
+                    finally:
+                        free_slot_ids.put_nowait(sid)
+
+                t = asyncio.create_task(_run_slot(config, slot_id))
+                active_run_tasks.add(t)
+                t.add_done_callback(active_run_tasks.discard)
     finally:
+        if active_run_tasks:
+            await asyncio.gather(*active_run_tasks, return_exceptions=True)
         heartbeat_task.cancel()
         try:
             await heartbeat_task
@@ -1577,6 +1806,12 @@ def main() -> None:
         default=DEFAULT_POLL_INTERVAL,
         help="Seconds between claim attempts when idle (default: %(default)s)",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=int(os.environ.get("TA_WORKER_CONCURRENCY", "1")),
+        help="Number of concurrent runs executed by this worker node (default: %(default)s)",
+    )
     # PER-48: --executor flag removed. Worker has only one mode now (real).
     parser.add_argument("-v", "--verbose", action="store_true")
 
@@ -1593,7 +1828,7 @@ def main() -> None:
     # httpcore handshake DEBUG lines per second — useless for
     # diagnosing the agent, ruinous for disk usage. WARNING still
     # surfaces real transport problems (timeouts, refused connections).
-    for noisy in ("httpcore", "httpx", "asyncio"):
+    for noisy in ("httpcore", "httpx", "asyncio", "PIL", "openai"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     if logging_backend not in ("", "none"):
         try:
@@ -1655,6 +1890,7 @@ def main() -> None:
             worker_token=args.worker_token,
             poll_interval=args.poll_interval,
             stop_event=stop_event,
+            concurrency=args.concurrency,
         )
 
     asyncio.run(_run())

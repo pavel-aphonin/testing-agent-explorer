@@ -182,6 +182,7 @@ class LLMClient:
             ],
             "max_tokens": max_tokens,
             "temperature": float(temperature),
+            "chat_template_kwargs": {"enable_thinking": False},
         }
         # Only include optional sampling knobs when the caller provided
         # them — keeps the payload compatible with older llama-server

@@ -455,10 +455,9 @@ class ExplorationEngine:
         self.prior_provider = prior_provider
         self.event_callback = event_callback
 
-        # ``test_data`` flows through the form filler as the highest-
-        # priority source for happy-path values — see PER-20. Empty
-        # dict keeps the legacy "use BUILTIN_VARIANTS" behaviour.
-        self.form_filler = FormFiller(test_data=test_data)
+        # ``test_data`` supplies ONLY the vault entries explicitly granted for
+        # this run; zero hardcoded fallback credentials are ever used.
+        self.form_filler = FormFiller(test_data=test_data, pbt_enabled=pbt_enabled)
         # Labels / accessibility ids the agent must never act on — e.g. an
         # app's debug environment switcher, where exploring would select
         # «Production» and log in to a live backend (aweassist).
@@ -472,6 +471,7 @@ class ExplorationEngine:
         self.current_screen_id: str | None = None
         self._stuck_count = 0
         self.step_idx = 0
+        self._scenario_step_seq = 0
         # PER-207: dead-end watchdog. ``_last_node_count`` is the graph
         # size at the last step that grew it; ``_no_progress_steps``
         # counts consecutive steps since then. Abort when it crosses
@@ -546,6 +546,28 @@ class ExplorationEngine:
         else:
             self.graph = AppGraph(app_bundle_id=app_bundle_id)
 
+    async def unlock_initial_pin_if_needed(self) -> bool:
+        """When launching from a cloned authenticated baseline snapshot, unlock
+        the fast 4-6 digit PIN lock screen automatically if present."""
+        try:
+            await self._await_stable(max_s=1.2)
+            await self._clear_system_ui_at_start()
+            node = await self._capture_initial_screen()
+            if node.screen_id in self._keypad_screens:
+                is_new = self.graph.add_node(node)
+                if node.screen_id not in self.graph.launch_screens:
+                    self.graph.launch_screens.append(node.screen_id)
+                self.current_screen_id = node.screen_id
+                await self._on_screen_landed(node, is_new=is_new, step=self.step_idx)
+                unlocked = await self._enter_pin_here(self.step_idx)
+                if unlocked:
+                    await asyncio.sleep(2.4)
+                    await self._await_stable(max_s=2.0)
+                return unlocked
+        except Exception:
+            logger.debug("unlock_initial_pin_if_needed skipped", exc_info=True)
+        return False
+
     async def run(self) -> AppGraph:
         """Run the PUCT + Go-Explore loop until all frontiers are exhausted.
 
@@ -578,7 +600,9 @@ class ExplorationEngine:
         if initial_node.screen_id not in self.graph.launch_screens:
             self.graph.launch_screens.append(initial_node.screen_id)
         self.current_screen_id = initial_node.screen_id
-        await self._on_screen_landed(initial_node, is_new=is_new, step=0)
+        if self._scenario_step_seq > 0 and self.step_idx < self._scenario_step_seq:
+            self.step_idx = self._scenario_step_seq
+        await self._on_screen_landed(initial_node, is_new=is_new, step=self.step_idx)
         self._save_checkpoint(force=True)
 
         print(
@@ -592,8 +616,9 @@ class ExplorationEngine:
             f"({len(initial_node.interactive_elements)} interactive elements)"
         )
 
+        explore_budget_start = self.step_idx
         try:
-            while self.step_idx < self.max_steps:
+            while (self.step_idx - explore_budget_start) < self.max_steps:
                 if self.coordinator is not None:
                     await self._sync_coordinator()
                     if self.shared_max_steps is not None:
@@ -1040,6 +1065,29 @@ class ExplorationEngine:
             pool = field_only
         if len(pool) <= 1:
             return
+        from explorer.semantic_cache import get_semantic_cache
+        _ecache = get_semantic_cache()
+        _pool_sig_src = "|".join(
+            f"{el.element_type}:{(el.label or el.test_id or '').strip().lower()}"
+            for el in pool[:30]
+        )
+        import hashlib as _hl
+        _screen_plan_sig = _hl.sha256(f"{node.name}||{_pool_sig_src}".encode("utf-8")).hexdigest()[:20]
+        _cached_desc = await _ecache.lookup_explore_plan(self.app_bundle_id, _screen_plan_sig)
+        if _cached_desc:
+            _by_sig = {
+                f"{el.element_type}:{(el.label or el.test_id or '').strip().lower()}": el
+                for el in pool
+            }
+            _cached_entries: list[tuple[str, str]] = []
+            for item in _cached_desc:
+                _el_hit = _by_sig.get(item.get("sig", ""))
+                if _el_hit is not None:
+                    _cached_entries.append((action_id_for(_el_hit), item.get("reason") or f"Проверяем «{_el_hit.label or _el_hit.test_id}»."))
+            if _cached_entries:
+                self._ai_screen_plans[node.screen_id] = _cached_entries
+                return
+
         lines: list[str] = []
         for idx, el in enumerate(pool):
             kind = el.kind.value if hasattr(el.kind, "value") else str(el.kind)
@@ -1077,6 +1125,15 @@ class ExplorationEngine:
                 plan_entries.append((action_id_for(el), formatted))
         if plan_entries:
             self._ai_screen_plans[node.screen_id] = plan_entries
+            _to_store = []
+            for idx, _ in ranked:
+                if 0 <= idx < len(pool):
+                    _sel = pool[idx]
+                    _skey = f"{_sel.element_type}:{(_sel.label or _sel.test_id or '').strip().lower()}"
+                    _sreason = next((r for aid, r in plan_entries if aid == action_id_for(_sel)), "")
+                    _to_store.append({"sig": _skey, "reason": _sreason})
+            if _to_store:
+                await _ecache.store_explore_plan(self.app_bundle_id, _screen_plan_sig, _to_store)
 
     def _prefetch_next_ai_step(self, state_id: str | None) -> None:
         if not state_id or state_id not in self.graph.nodes:
@@ -1250,6 +1307,7 @@ class ExplorationEngine:
         *,
         is_new: bool,
         step: int,
+        skip_ai_prefetch: bool = False,
     ) -> None:
         """Hook called whenever the engine lands on a screen.
 
@@ -1296,7 +1354,7 @@ class ExplorationEngine:
         self._rebuild_action_map(node)
         self._update_archive_for(node.screen_id)
 
-        if is_new:
+        if is_new and not skip_ai_prefetch:
             spawned = False
             if async_prior_coro is not None:
                 self._spawn_role_task(self._refresh_priors_async(node.screen_id, async_prior_coro))
@@ -1318,6 +1376,7 @@ class ExplorationEngine:
                 spawned = True
             if spawned:
                 await _yield_once()
+        if is_new:
             await self._emit_screen(node, step=step)
 
     async def _refresh_priors_async(self, screen_id: str, coro) -> None:
@@ -1795,6 +1854,141 @@ class ExplorationEngine:
             payload["screenshot_after_b64"] = after_node.screenshot_b64
         await self._emit(payload)
 
+    def _node_from_raw(
+        self,
+        elements: list[dict] | None,
+        screenshot_b64: str | None = None,
+    ) -> ScreenNode | None:
+        """Build a canonicalized ScreenNode from raw AX elements + optional PNG."""
+        if not elements:
+            return None
+        node = analyze_screen(elements=elements, screenshot_b64=screenshot_b64)
+        if self.forbidden or self.forbidden_parts:
+            node.interactive_elements = [
+                el for el in node.interactive_elements if not self._is_forbidden(el)
+            ]
+        if self.system_ui_guard:
+            node.interactive_elements = [
+                el for el in node.interactive_elements if not opens_system_ui(el.label)
+            ]
+        digits = {
+            el.label: el for el in node.interactive_elements
+            if el.element_type == "Button" and el.label in KEYPAD_DIGITS
+        }
+        serves_field = any(el.kind == ElementKind.TEXT_FIELD for el in node.interactive_elements)
+        if set(digits) == KEYPAD_DIGITS and not serves_field:
+            self._keypad_screens.add(node.screen_id)
+            self._keypad_frames = {d: el.frame for d, el in digits.items() if el.frame}
+            node.interactive_elements = [
+                el for el in node.interactive_elements
+                if not (el.element_type == "Button" and el.label in KEYPAD_DIGITS)
+            ]
+        node = self._merge_into_known_variant(node)
+        if screenshot_b64 and not node.screenshot_b64:
+            node.screenshot_b64 = screenshot_b64
+        return node
+
+    async def record_scenario_transition(
+        self,
+        *,
+        before_elements: list[dict] | None,
+        before_screenshot_b64: str | None,
+        action_name: str,
+        target_label: str | None,
+        target_test_id: str | None,
+        target_frame: dict | None,
+        input_value: str | None,
+        after_elements: list[dict] | None,
+        after_screenshot_b64: str | None,
+        reasoning: str | None = None,
+    ) -> None:
+        """Unified pipeline hook: record a ScenarioRunner step directly into
+        this engine's AppGraph and emit live screen_discovered / edge_discovered
+        / stats_update events so scenarios and free exploration share one graph."""
+        before_node = self._node_from_raw(before_elements, before_screenshot_b64)
+        after_node = self._node_from_raw(after_elements, after_screenshot_b64)
+        if before_node is None and after_node is None:
+            return
+        if before_node is None:
+            before_node = after_node
+        if after_node is None:
+            after_node = before_node
+        assert before_node is not None and after_node is not None
+
+        if not before_node.screenshot_b64 and before_node.screen_id not in self.graph.nodes:
+            try:
+                before_node.screenshot_b64 = await self.controller.take_screenshot()
+            except Exception:
+                pass
+        if self.coordinator is not None:
+            before_node = await self.coordinator.publish_node(before_node, self.worker_id)
+        is_new_before = self.graph.add_node(before_node)
+        if not self.graph.launch_screens:
+            self.graph.launch_screens.append(before_node.screen_id)
+        if is_new_before:
+            await self._on_screen_landed(
+                before_node, is_new=True, step=self._scenario_step_seq, skip_ai_prefetch=True
+            )
+
+        self._scenario_step_seq += 1
+        step_no = self._scenario_step_seq
+        self.step_idx = max(self.step_idx, step_no)
+
+        if not after_node.screenshot_b64 and after_node.screen_id not in self.graph.nodes:
+            try:
+                after_node.screenshot_b64 = await self.controller.take_screenshot()
+            except Exception:
+                pass
+        if self.coordinator is not None:
+            after_node = await self.coordinator.publish_node(after_node, self.worker_id)
+        is_new_after = self.graph.add_node(after_node)
+        self.current_screen_id = after_node.screen_id
+        await self._on_screen_landed(
+            after_node, is_new=is_new_after, step=step_no, skip_ai_prefetch=True
+        )
+
+        act_low = (action_name or "tap").strip().lower()
+        if act_low in ("input", "enter_text", "keypad_input"):
+            atype = ActionType.INPUT
+        elif act_low in ("swipe", "scroll"):
+            atype = ActionType.SWIPE
+        elif act_low == "back":
+            atype = ActionType.BACK
+        else:
+            atype = ActionType.TAP
+
+        action_detail = ActionDetail(
+            action_type=atype,
+            target_label=target_label or target_test_id,
+            target_test_id=target_test_id,
+            target_frame=target_frame,
+            input_text=input_value,
+        )
+        edge = GraphEdge(
+            source_screen_id=before_node.screen_id,
+            target_screen_id=after_node.screen_id,
+            action=action_detail,
+        )
+        self.graph.add_edge(edge)
+        if self.coordinator is not None:
+            await self.coordinator.publish_edge(edge, self.worker_id)
+
+        moved = (
+            before_node.screen_id != after_node.screen_id
+            or atype == ActionType.INPUT
+        )
+        await self._emit_edge(
+            step=step_no,
+            source=before_node.screen_id,
+            target=after_node.screen_id,
+            action_type=atype,
+            success=moved,
+            custom_label=target_label or target_test_id or act_low,
+            input_value=input_value,
+            llm_reasoning=reasoning,
+        )
+        await self._emit_stats(step=step_no)
+
     async def _emit_stats(self, *, step: int) -> None:
         await self._emit(
             {
@@ -2075,12 +2269,23 @@ class ExplorationEngine:
                     await self.coordinator.publish_edge(explored_edge, self.worker_id)
 
     async def _fill_and_submit(self, fields: list[ElementSnapshot]) -> ElementSnapshot | None:
-        """Fill every field with its valid value, then tap the submit button."""
+        """Fill fields that have matching ``test_data``, then tap submit if any field was filled."""
         pre_node = self.graph.nodes.get(self.current_screen_id) if self.current_screen_id else None
         pre_submit = self._find_submit_button(pre_node) if pre_node is not None else None
+        filled_any = False
         for field in fields:
             valid_value = self.form_filler.get_valid_value_for(field)
+            if valid_value is None:
+                logger.info(
+                    "Skipping field %r (%r): no matching test_data selected for run",
+                    field.label, field.test_id,
+                )
+                continue
             await self._type_into_field(field, valid_value)
+            filled_any = True
+
+        if fields and not filled_any:
+            return None
 
         # If the submit button is already known from the form's screen and has an
         # explicit accessibility id (or sits in the top bar above the keyboard),
@@ -2217,6 +2422,12 @@ class ExplorationEngine:
         # controller clears each field before typing instead.
 
         tapped_submit = await self._fill_and_submit(all_fields)
+        if tapped_submit is None and all(
+            self.form_filler.get_valid_value_for(f) is None for f in all_fields
+        ):
+            self.form_filler._tried_variants.setdefault(trigger_field.uid(), set())
+            self.form_filler._tried_variants[trigger_field.uid()].add("valid")
+            return
 
         # Now record the actual result state (the submit wait has just read it)
         new_node = await self._capture_screen(reuse=True)
@@ -2452,52 +2663,53 @@ class ExplorationEngine:
     async def _clear_system_ui_at_start(self) -> None:
         """Clear SpringBoard alerts shown on launch, before the first capture.
 
-        aweassist opens with two: the notification permission prompt and
-        an icon-change notice that is missing from the AX tree. Otherwise
-        the first «screen» is an alert and the app's own name (used to
-        tell our app from others) is never learned.
+        Heavy iOS builds (e.g. AWeassist ~1.2 GB) can take 6-12 s after
+        ``simctl launch`` before the AX tree responds and on-launch
+        SpringBoard alerts (notification permission + AX-invisible icon-change
+        notice) appear. Poll until the AX tree comes online, dismiss every
+        SpringBoard overlay, and verify once more after a short settle so
+        ScenarioRunner and free exploration always start on the real app UI.
         """
-        for _ in range(MAX_LAUNCH_ALERTS):
+        from explorer.axe_client import dismiss_system_alert_once
+
+        launch_deadline = _clock() + 18.0
+        saw_real_app_once = False
+        dismissed_count = 0
+        while _clock() < launch_deadline and dismissed_count < MAX_LAUNCH_ALERTS + 3:
             elements = await self.controller.get_ui_elements()
             if not elements:
-                return
+                await asyncio.sleep(1.0)
+                continue
+            if await dismiss_system_alert_once(self.controller, elements):
+                dismissed_count += 1
+                saw_real_app_once = False
+                await asyncio.sleep(1.5)
+                continue
             root = _root_label(elements)
-            if root is None or root:
-                return
-            buttons = [
-                e for e in elements
-                if (e.get("label") or "").strip() in self._DISMISS_LABELS and e.get("frame")
-            ]
-            if buttons:
-                frame = buttons[0]["frame"]
-                print(f"    [launch] Dismissing system alert: {buttons[0].get('label')!r}", flush=True)
-                await self.controller.tap_at(
-                    int(frame.get("x", 0) + frame.get("width", 0) / 2),
-                    int(frame.get("y", 0) + frame.get("height", 0) / 2),
-                )
-            elif hasattr(self.controller, "press_return"):
-                print("    [launch] System alert without elements; pressing Return", flush=True)
-                await self.controller.press_return()
-            else:
-                return
-            await asyncio.sleep(1.5)
+            if root:
+                if saw_real_app_once:
+                    return
+                # Give delayed on-launch UNUserNotificationCenter alerts 1.2 s to fire
+                saw_real_app_once = True
+                await asyncio.sleep(1.2)
+                continue
+            await asyncio.sleep(1.0)
 
     async def _recover_from_springboard(self) -> None:
-        """SpringBoard is in front but shows nothing we can tap.
+        """SpringBoard is in front; dismiss any AX-invisible system alert
+        (e.g. iOS 27 icon-change notice) or relaunch our app if gone."""
+        from explorer.axe_client import dismiss_system_alert_once
 
-        Either an alert missing from the AX tree (aweassist: «You have
-        changed the icon for “Деньги”» has no elements; Return confirms
-        it), or our app is gone — crashed or sent to the home screen — in
-        which case relaunch it.
-        """
-        if hasattr(self.controller, "press_return"):
+        elements = await self.controller.get_ui_elements()
+        if await dismiss_system_alert_once(self.controller, elements):
+            await asyncio.sleep(1.2)
+            elements = await self.controller.get_ui_elements()
+        elif hasattr(self.controller, "press_return"):
             print("    [auto-dismiss] SpringBoard with nothing to tap; pressing Return", flush=True)
             await self.controller.press_return()
             await asyncio.sleep(1.0)
             elements = await self.controller.get_ui_elements()
-            root = _root_label(elements)
-        else:
-            root = ""
+        root = _root_label(elements) if elements else ""
         if root != self._app_label:
             print("    -> App not in front; relaunching it", flush=True)
             await self.controller.launch_app(self.app_bundle_id)
@@ -3132,10 +3344,11 @@ class ExplorationEngine:
     def _screenshots_are_read(self) -> bool:
         """Whether anything reads the screenshot of a new screen.
 
-        Only the LLM prior provider does, and only with vision on. Without
-        it the screenshot cost a simctl call (0.56 s) per new screen and
-        went nowhere: diagnostics take their own.
+        UI runs (``event_callback`` set) always stream PNG thumbnails for newly
+        discovered State Graph nodes; vision-enabled LLM priors read them too.
         """
+        if self.event_callback is not None:
+            return True
         provider = self.prior_provider
         if provider is None or not self.mode_config.use_llm_priors:
             return False

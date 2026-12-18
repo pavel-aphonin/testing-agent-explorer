@@ -228,10 +228,10 @@ def build_action_item_schema(
             ),
             "action_args": {"type": "object"},
             "element_id": element_id_schema,
-            "element_label": {"type": ["string", "null"], "maxLength": 300},
+            "element_label": {"type": ["string", "null"]},
             "value_source": {"type": "string", "enum": value_source_enum},
-            "value_literal": {"type": ["string", "null"], "maxLength": 300},
-            "reasoning": {"type": "string", "maxLength": 400},
+            "value_literal": {"type": ["string", "null"]},
+            "reasoning": {"type": "string", "maxLength": 160},
         },
     }
     if not action_codes:
@@ -266,13 +266,14 @@ def build_action_item_schema(
 # 12 is enough for "input phone + tap submit + 4-digit PIN + submit"
 # end-to-end (a representative login flow) and small enough to keep
 # the JSON output under 4KB so streaming + JSON-grammar stay fast.
-_MAX_ACTIONS_PER_BATCH: int = 12
+_MAX_ACTIONS_PER_BATCH: int = 6
 
 
 def build_goal_schema(
     test_data_keys: list[str],
     actions: list[dict[str, Any]],
     element_ids: list[str],
+    max_actions: int | None = None,
 ) -> dict[str, Any]:
     """PER-170: batch schema — LLM returns ALL actions for this screen.
 
@@ -322,24 +323,15 @@ def build_goal_schema(
         "required": ["done", "actions"],
         "properties": {
             "done": {"type": "boolean"},
-            "reason": {"type": ["string", "null"], "maxLength": 300},
+            "reason": {"type": ["string", "null"]},
             "actions": {
                 "type": "array",
-                # PER-170 first-smoke fix: minItems=1, always.
-                # When we shipped with minItems=0 the model used the
-                # loophole — emitted ``actions: []`` with a long
-                # English description of what it «would» do, and the
-                # worker dispatched nothing for 10 LLM calls in a row
-                # until coverage_plateau aborted the goal. Forcing
-                # at least one item makes the model commit:
-                # «done=true» costs a real action (the last one that
-                # achieved the goal); «done=false» requires the next
-                # concrete step. There is no «think out loud» branch.
-                # ``expected_next_screen`` was also removed for the
-                # same reason — it served as a free-form bucket the
-                # model preferred to fill instead of ``actions``.
-                "minItems": 1,
-                "maxItems": _MAX_ACTIONS_PER_BATCH,
+                # Allow actions=[] when done=true so a goal whose target
+                # screen was reached by the previous step can terminate
+                # cleanly without making a spurious extra tap/scroll.
+                # Empty actions with done=false are rejected at runtime.
+                "minItems": 0,
+                "maxItems": max_actions if max_actions is not None else _MAX_ACTIONS_PER_BATCH,
                 "items": item_schema,
             },
         },
@@ -643,9 +635,79 @@ def build_elements_block(elements: list[dict[str, Any]]) -> tuple[str, list[str]
     """
     if not elements:
         return "  (экран пуст)", []
+    # Hide obscured background layers whenever a topmost modal/sheet is active
+    non_obscured = [
+        e for e in elements
+        if not (e.get("obscured") if isinstance(e, dict) else getattr(e, "obscured", False))
+    ]
+    active_elements = non_obscured if non_obscured else list(elements)
+    # Filter out far-offscreen scroll items (y < -15 or y > 890 when frame has
+    # positive dimensions) so:
+    #   1) fixed bottom navigation bars (UITabBar RadioButtons at y≈792) and
+    #      on-screen buttons match the visible screenshot 1-to-1, and
+    #   2) the Planner never selects an off-viewport element (e.g. y=1701 or
+    #      y=-537) that triggers slow multi-swipe scroll_into_view loops; instead
+    #      it uses the fast explicit `scroll` action when needed.
+    has_below_fold = False
+    has_above_fold = False
+    on_viewport = []
+    for idx, e in enumerate(active_elements):
+        fr = (e.get("frame") if isinstance(e, dict) else getattr(e, "frame", None)) or {}
+        if not isinstance(fr, dict) or not fr:
+            on_viewport.append(e)
+            continue
+        try:
+            ey_val = float(fr.get("y", 0) or 0)
+            eh_val = float(fr.get("height", 0) or 0)
+            ew_val = float(fr.get("width", 0) or 0)
+        except (TypeError, ValueError):
+            on_viewport.append(e)
+            continue
+        if ew_val <= 0 or eh_val <= 0:
+            on_viewport.append(e)
+        elif ey_val + eh_val < -10.0:
+            has_above_fold = True
+        elif ey_val > 895.0:
+            has_below_fold = True
+        else:
+            on_viewport.append(e)
+    if on_viewport:
+        active_elements = on_viewport
+
     lines: list[str] = []
     ids: list[str] = []
-    for i, el in enumerate(elements[:50]):
+    seen_ids: set[str] = set()
+    seen_unlabeled_frames: set[tuple[str, int, int, int, int]] = set()
+    last_caption: str = ""
+    last_emitted_non_editable_label: str = ""
+    prune_noise = len(active_elements) > 25
+    _GENERIC_PLACEHOLDERS = frozenset({
+        "",
+        "введите значение",
+        "введите текст",
+        "enter value",
+        "enter text",
+        "value",
+        "значение",
+    })
+    _ZERO_AMOUNT_DEFAULTS = frozenset({
+        "0",
+        "0 ₽",
+        "0\u2009₽",
+        "0\u00a0₽",
+        "0,00 ₽",
+        "0,00\u2009₽",
+    })
+    _DECORATIVE_ID_SUFFIXES = (
+        "bgimageview",
+        "selectedimageview",
+        "app_switcher",
+        "efficiency_lens",
+        "efficiencylensformview",
+    )
+    max_emitted = 95
+    dropped = 0
+    for i, el in enumerate(active_elements):
         if isinstance(el, dict):
             elem_id = (
                 el.get("id")
@@ -654,7 +716,9 @@ def build_elements_block(elements: list[dict[str, Any]]) -> tuple[str, list[str]
                 or f"el_{i + 1}"
             )
             raw_label = el.get("label") or ""
+            raw_value = el.get("value") or ""
             kind = el.get("kind") or el.get("type") or "element"
+            el_frame = el.get("frame") or {}
         else:
             elem_id = (
                 getattr(el, "id", None)
@@ -662,40 +726,147 @@ def build_elements_block(elements: list[dict[str, Any]]) -> tuple[str, list[str]
                 or f"el_{i + 1}"
             )
             raw_label = getattr(el, "label", "") or ""
+            raw_value = getattr(el, "value", "") or ""
             kind = getattr(el, "kind", "element")
             if hasattr(kind, "value"):
                 kind = kind.value
+            el_frame = getattr(el, "frame", None) or {}
         elem_id = str(elem_id)
-        ids.append(elem_id)
+        kind_low = str(kind).lower()
+        stripped_lbl = raw_label.strip()
 
-        if raw_label.strip():
+        if kind_low in ("statictext", "heading", "label", "genericelement") and stripped_lbl:
+            if stripped_lbl.lower() not in ("optional", "необязательно") and len(stripped_lbl) <= 60:
+                last_caption = stripped_lbl
+
+        is_editable = _is_editable_kind(kind)
+        if not is_editable:
+            if elem_id.startswith("_Tt") and kind_low == "group":
+                continue
+            if not stripped_lbl and kind_low in ("group", "other", "image", "scrollarea", "window"):
+                continue
+            if kind_low in ("group", "other", "scrollarea", "window") and isinstance(el_frame, dict):
+                try:
+                    _gw = float(el_frame.get("width", 0) or 0)
+                    _gh = float(el_frame.get("height", 0) or 0)
+                    if _gh >= 200.0 or (_gw >= 350.0 and _gh >= 135.0):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            if not stripped_lbl and kind_low in ("button", "cell") and isinstance(el_frame, dict):
+                try:
+                    _ux = round(float(el_frame.get("x", 0) or 0))
+                    _uy = round(float(el_frame.get("y", 0) or 0))
+                    _uw = round(float(el_frame.get("width", 0) or 0))
+                    _uh = round(float(el_frame.get("height", 0) or 0))
+                    if _uw > 0 and _uh > 0:
+                        _uf_key = (kind_low, _ux, _uy, _uw, _uh)
+                        if _uf_key in seen_unlabeled_frames:
+                            continue
+                        seen_unlabeled_frames.add(_uf_key)
+                except (TypeError, ValueError):
+                    pass
+        if prune_noise and not is_editable:
+            if kind_low == "keyboardkey":
+                continue
+            if kind_low == "slider" and "scroll bar" in stripped_lbl.lower():
+                continue
+            id_low = elem_id.lower()
+            if any(id_low.endswith(sfx) for sfx in _DECORATIVE_ID_SUFFIXES):
+                continue
+            if (
+                stripped_lbl
+                and stripped_lbl == last_emitted_non_editable_label
+                and kind_low in ("group", "genericelement", "statictext")
+            ):
+                continue
+
+        if len(lines) >= max_emitted and not is_editable and kind_low not in ("button", "radiobutton", "tab", "cell"):
+            dropped += 1
+            continue
+        if len(lines) >= max_emitted + 25:
+            dropped += 1
+            continue
+
+        if elem_id not in seen_ids:
+            seen_ids.add(elem_id)
+            ids.append(elem_id)
+
+        if stripped_lbl:
             label_display = raw_label
+            if (
+                is_editable
+                and stripped_lbl.lower() in _GENERIC_PLACEHOLDERS
+                and last_caption
+            ):
+                label_display = f"{raw_label} (поле «{last_caption}»)"
+            elif (
+                not is_editable
+                and kind_low in ("genericelement", "statictext", "heading")
+                and str(raw_value or "").strip()
+                and str(raw_value).strip() != stripped_lbl
+                and str(raw_value).strip() not in ("0", "1")
+            ):
+                label_display = f"{raw_label} («{str(raw_value).strip()[:60]}»)"
         else:
             hint = _hint_from_id(elem_id)
-            if hint:
-                label_display = f"(без подписи; вероятно «{hint}»)"
+            coord_hint = ""
+            if kind_low in ("button", "cell", "radiobutton") and isinstance(el_frame, dict):
+                try:
+                    fx = int(el_frame.get("x", 0) or 0)
+                    fy = int(el_frame.get("y", 0) or 0)
+                    fw = int(el_frame.get("width", 0) or 0)
+                    fh = int(el_frame.get("height", 0) or 0)
+                    if fw > 0 and fh > 0:
+                        coord_hint = f", x={fx}, y={fy}, {fw}×{fh}"
+                except (TypeError, ValueError):
+                    coord_hint = ""
+            if is_editable and last_caption:
+                label_display = f"(поле «{last_caption}»)"
+            elif hint:
+                label_display = f"(без подписи; вероятно «{hint}»{coord_hint})"
             else:
-                label_display = "(без подписи)"
-        # PER-172: container marker. ``[container]`` annotation
-        # warns the model that this id is an app shell / root view —
-        # tapping it would do nothing meaningful. The system prompt
-        # tells the model to use tap_at with target_description
-        # instead. We keep the id in the enum so the schema doesn't
-        # break, but flag it visually right next to the label.
+                label_display = f"(без подписи{coord_hint})"
+        if not is_editable and stripped_lbl:
+            last_emitted_non_editable_label = stripped_lbl
+
         container_marker = ""
         if _is_container_id(elem_id):
             container_marker = " [КОНТЕЙНЕР — не тапать; используй tap_at]"
-        # PER-205: flag text-input fields so the model only sends
-        # input / enter_text at elements that actually accept text.
         editable_marker = ""
-        if _is_editable_kind(kind):
+        if is_editable:
             editable_marker = " ✏️[поле ввода — можно input/enter_text]"
+            val_str = str(raw_value or "").strip()
+            if val_str in _ZERO_AMOUNT_DEFAULTS:
+                editable_marker += f' [сейчас в поле: "{val_str}" (значение по умолчанию — можно вводить сумму)]'
+            elif (
+                val_str
+                and val_str.lower() not in _GENERIC_PLACEHOLDERS
+                and val_str != stripped_lbl
+                and val_str != "+7"
+            ):
+                sens_hay = f"{elem_id} {stripped_lbl} {last_caption} {kind_low}".lower()
+                if any(tok in sens_hay for tok in ("password", "пароль", "secret", "pin", "secure", "код")):
+                    val_disp = f"***<{len(val_str)}>"
+                else:
+                    val_disp = val_str[:32]
+                editable_marker += f' [ТЕКУЩЕЕ ЗНАЧЕНИЕ: "{val_disp}" — УЖЕ ВВЕДЕНО, НЕ ВВОДИ ПОВТОРНО!]'
+        is_enabled = (
+            el.get("enabled", True)
+            if isinstance(el, dict)
+            else getattr(el, "enabled", True)
+        )
+        disabled_marker = (
+            " [НЕАКТИВНО / disabled — сначала заполни поля или введи код]"
+            if is_enabled is False
+            else ""
+        )
         lines.append(
             f"  - id={elem_id} [{kind}] {label_display}"
-            f"{container_marker}{editable_marker}"
+            f"{container_marker}{editable_marker}{disabled_marker}"
         )
-    if len(elements) > 50:
-        lines.append(f"  …и ещё {len(elements) - 50}.")
+    if dropped > 0:
+        lines.append(f"  …и ещё {dropped}.")
     return "\n".join(lines), ids
 
 

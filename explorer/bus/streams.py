@@ -23,11 +23,18 @@ from explorer.bus.envelope import Envelope, MsgType
 logger = logging.getLogger("explorer.bus")
 
 STREAM_PREFIX = "ta:"
+DEFAULT_STREAM_MAXLEN = int(os.environ.get("TA_BUS_STREAM_MAXLEN", "8192"))
+RUN_REPLY_TTL_SEC = int(os.environ.get("TA_BUS_REPLY_TTL_SEC", "3600"))
 
 
 def stream_for(msg_type: MsgType) -> str:
     """Stream key for a message type."""
     return f"{STREAM_PREFIX}{msg_type.value}"
+
+
+def run_reply_stream_for(msg_type: MsgType, run_id: str) -> str:
+    """Per-run isolated reply stream key — prevents cross-worker XREADGROUP stealing."""
+    return f"{STREAM_PREFIX}{msg_type.value}:run:{run_id}"
 
 
 def _redis_url() -> str:
@@ -43,6 +50,7 @@ class BusClient:
         self._url = url or _redis_url()
         self._consumer = consumer_name or f"c-{os.getpid()}"
         self._redis: aioredis.Redis | None = None
+        self._run_cursors: dict[str, str] = {}
 
     async def connect(self) -> None:
         if self._redis is None:
@@ -58,11 +66,56 @@ class BusClient:
             self._redis = None
 
     async def publish(self, env: Envelope) -> str:
-        """XADD the envelope to its type's stream. Returns Redis entry id."""
+        """XADD the envelope to its type's stream (bounded MAXLEN).
+
+        For terminal GROUND_VERIFIED envelopes, also dual-publishes to an
+        isolated per-run reply stream ``ta:ground.verified:run:<run_id>``
+        with TTL so N concurrent workers never steal each other's replies.
+        """
         assert self._redis is not None, "call connect() first"
         stream = stream_for(env.type)
-        entry_id = await self._redis.xadd(stream, env.to_fields())
+        fields = env.to_fields()
+        if env.type is MsgType.GROUND_VERIFIED and env.run_id:
+            reply_stream = run_reply_stream_for(env.type, str(env.run_id))
+            pipe = self._redis.pipeline(transaction=False)
+            pipe.xadd(stream, fields, maxlen=DEFAULT_STREAM_MAXLEN, approximate=True)
+            pipe.xadd(reply_stream, fields, maxlen=64, approximate=True)
+            pipe.expire(reply_stream, RUN_REPLY_TTL_SEC)
+            res = await pipe.execute()
+            entry_id = res[0]
+        else:
+            entry_id = await self._redis.xadd(
+                stream, fields, maxlen=DEFAULT_STREAM_MAXLEN, approximate=True
+            )
         return entry_id.decode() if isinstance(entry_id, bytes) else str(entry_id)
+
+    async def consume_run_reply(
+        self,
+        msg_type: MsgType,
+        run_id: str,
+        *,
+        count: int = 8,
+        block_ms: int = 5000,
+    ) -> list[tuple[str, Envelope]]:
+        """Read envelopes dedicated to ``run_id`` without consumer-group contention."""
+        assert self._redis is not None, "call connect() first"
+        reply_stream = run_reply_stream_for(msg_type, run_id)
+        last_id = self._run_cursors.get(reply_stream, "0-0")
+        resp = await self._redis.xread(
+            {reply_stream: last_id}, count=count, block=block_ms
+        )
+        out: list[tuple[str, Envelope]] = []
+        if not resp:
+            return out
+        for _stream, entries in resp:
+            for entry_id, fields in entries:
+                eid = entry_id.decode() if isinstance(entry_id, bytes) else str(entry_id)
+                self._run_cursors[reply_stream] = eid
+                try:
+                    out.append((eid, Envelope.from_fields(fields)))
+                except Exception as exc:
+                    logger.warning("undecodable run reply %s: %s", eid, exc)
+        return out
 
     async def ensure_group(self, msg_type: MsgType, group: str) -> None:
         """Create the consumer group (and the stream) if absent.

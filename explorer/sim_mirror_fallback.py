@@ -44,12 +44,34 @@ def _png_to_jpeg_sync(path: Path) -> bytes | None:
     return jbuf.getvalue()
 
 
+def _png_bytes_to_jpeg_sync(raw_png: bytes) -> bytes | None:
+    from io import BytesIO
+    from PIL import Image
+
+    with Image.open(BytesIO(raw_png)) as src:
+        img = src.convert("RGB") if src.mode != "RGB" else src.copy()
+    if img.width > 420:
+        scale = 420.0 / float(img.width)
+        img = img.resize((420, int(round(img.height * scale))), Image.BILINEAR)
+    jbuf = BytesIO()
+    img.save(jbuf, format="JPEG", quality=68)
+    return jbuf.getvalue()
+
+
 class HeadlessSimMirror:
-    def __init__(self, udid: str, host: str = "0.0.0.0", port: int = 9999, interval_s: float = 0.20) -> None:
+    def __init__(
+        self,
+        udid: str,
+        host: str = "0.0.0.0",
+        port: int = 9999,
+        interval_s: float = 0.20,
+        platform: str = "ios",
+    ) -> None:
         self.udid = udid
         self.host = host
         self.port = int(port)
         self.interval_s = interval_s
+        self.platform = (platform or "ios").lower()
         self._latest_jpg: bytes | None = None
         self._last_viewer_at: float = 0.0
         self._last_pushed_at: float = 0.0
@@ -66,15 +88,16 @@ class HeadlessSimMirror:
             return False
         self._running = True
         _ACTIVE_MIRRORS[self.udid] = self
-        try:
-            from explorer import axe_client
-            from explorer.axe_serve import AxeServe
-            if axe_client.AXE and axe_client.SERVE_ENABLED and self.udid not in axe_client._servers:
-                env = axe_client._axe_env()
-                env["AXE_HID_STABILIZATION_MS"] = "25"
-                self._boot_serve = AxeServe(axe_client.AXE, self.udid, env=env)
-        except Exception:
-            self._boot_serve = None
+        if self.platform == "ios":
+            try:
+                from explorer import axe_client
+                from explorer.axe_serve import AxeServe
+                if axe_client.AXE and axe_client.SERVE_ENABLED and self.udid not in axe_client._servers:
+                    env = axe_client._axe_env()
+                    env["AXE_HID_STABILIZATION_MS"] = "25"
+                    self._boot_serve = AxeServe(axe_client.AXE, self.udid, env=env)
+            except Exception:
+                self._boot_serve = None
         self._capture_task = asyncio.create_task(self._capture_loop())
         logger.info("HeadlessSimMirror serving live frames for %s on %s:%d", self.udid, self.host, self.port)
         return True
@@ -104,35 +127,56 @@ class HeadlessSimMirror:
             self._server = None
 
     async def _capture_once(self, allow_busy_skip: bool = True) -> bytes | None:
+        if self.platform == "android":
+            import os
+            import shutil
+
+            sdk = os.environ.get("ANDROID_HOME") or os.environ.get(
+                "ANDROID_SDK_ROOT", os.path.expanduser("~/Library/Android/sdk")
+            )
+            adb_cand = Path(sdk) / "platform-tools" / "adb"
+            adb_bin = str(adb_cand) if adb_cand.exists() else (shutil.which("adb") or "adb")
+            cmd = [adb_bin, "-s", self.udid, "exec-out", "screencap", "-p"] if self.udid else [adb_bin, "exec-out", "screencap", "-p"]
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.5)
+                if proc.returncode == 0 and stdout:
+                    return await asyncio.to_thread(_png_bytes_to_jpeg_sync, stdout)
+            except Exception:
+                pass
+            return None
+
         from explorer import axe_client
 
         main_srv = axe_client._servers.get(self.udid)
         # CRITICAL: Never keep two AxeServe processes connected to the same
-        # simulator UDID at once — dual IndigoHID clients drop simultaneous taps!
-        # Once the explorer registers main_srv, close _boot_serve and politely
-        # skip whenever main_srv._lock is held by an active tap or AX read.
+        # simulator UDID at once, and NEVER send background mirror screenshot
+        # commands over main_srv while the explorer owns main_srv (doing so
+        # contends with describe-ui/tap and triggers 3s timeouts + 7s restarts).
         if main_srv is not None and self._boot_serve is not None:
             bs, self._boot_serve = self._boot_serve, None
             try:
                 await bs.close()
             except Exception:
                 pass
-        active_srv = main_srv or self._boot_serve
-        if active_srv is not None and allow_busy_skip and active_srv._lock.locked():
+        boot_srv = self._boot_serve if main_srv is None else None
+        if boot_srv is not None and allow_busy_skip and boot_srv._lock.locked():
             return None
 
-        with tempfile.NamedTemporaryFile(prefix="ta_mirror_", suffix=".png", delete=False) as tf:
+        with tempfile.NamedTemporaryFile(prefix="ta_mirror_", suffix=".jpg", delete=False) as tf:
             tmp_path = Path(tf.name)
         try:
-            if active_srv is not None:
-                res = await active_srv.run(
-                    [active_srv.binary, "screenshot", "--output", str(tmp_path), "--udid", self.udid],
+            if boot_srv is not None:
+                res = await boot_srv.run(
+                    [boot_srv.binary, "screenshot", "--output", str(tmp_path), "--udid", self.udid],
                     timeout=3.0,
                 )
                 if res is not None and res[0] == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
                     return await asyncio.to_thread(_png_to_jpeg_sync, tmp_path)
-            if main_srv is not None and allow_busy_skip:
-                return None
             proc = await asyncio.create_subprocess_exec(
                 "xcrun", "simctl", "io", self.udid, "screenshot", "--type=jpeg", str(tmp_path),
                 stdout=asyncio.subprocess.DEVNULL,

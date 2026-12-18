@@ -61,6 +61,115 @@ def _is_simulator_down(stderr: str) -> bool:
     return any(m in low for m in _SIMULATOR_DOWN_MARKERS)
 
 
+# Preferred system-alert dismissal buttons in priority order: grant/confirm
+# permission dialogs first so app workflows aren't degraded, then fallback
+# dismiss buttons.
+_PREFERRED_SYSTEM_DISMISS_LABELS: tuple[str, ...] = (
+    "Allow",
+    "Разрешить",
+    "While using the app",
+    "При использовании приложения",
+    "Only this time",
+    "Только в этот раз",
+    "OK",
+    "ОК",
+    "Not Now",
+    "Не сейчас",
+    "Don’t Allow",
+    "Don't Allow",
+    "Don’t allow",
+    "Don't allow",
+    "Не разрешать",
+    "Cancel",
+    "Отмена",
+    "Dismiss",
+    "Close",
+    "Закрыть",
+    "Later",
+    "Позже",
+    "Skip",
+    "Пропустить",
+    "No Thanks",
+    "Deny",
+    "Отклонить",
+)
+_SYSTEM_DISMISS_SET: frozenset[str] = frozenset(_PREFERRED_SYSTEM_DISMISS_LABELS)
+_SYSTEM_DISMISS_RANK: dict[str, int] = {
+    lbl: idx for idx, lbl in enumerate(_PREFERRED_SYSTEM_DISMISS_LABELS)
+}
+
+
+async def dismiss_system_alert_once(controller, elements: list[dict]) -> bool:
+    """Detect and dismiss a SpringBoard / OS transient system alert if one is active.
+
+    Handles both:
+      1. Standard iOS SpringBoard alerts exposed in ``SBTransientOverlayWindow`` /
+         empty-label ``Application`` root with explicit buttons (``Allow`` /
+         ``Don't Allow`` / ``Разрешить`` / ``OK``).
+      2. iOS 27 AX-invisible SpringBoard alerts (e.g. ``You have changed the icon
+         for “…”``), where ``SBTransientOverlayWindow`` is active over an
+         empty-label ``Application`` root with ZERO button nodes in the AX tree
+         and hardware Return is ignored — dismissed by tapping the single-action
+         iOS alert ``OK`` button center ``(screen_w // 2, int(screen_h * 0.585))``.
+    """
+    if not elements:
+        return False
+
+    app_el = next(
+        (
+            e for e in elements
+            if isinstance(e, dict) and (e.get("type") == "Application" or e.get("kind") == "Application")
+        ),
+        None,
+    )
+    root_lbl = ((app_el.get("label") or "") if app_el else "").strip()
+    has_sb_overlay = any(
+        isinstance(e, dict)
+        and (e.get("test_id") == "SBTransientOverlayWindow" or e.get("id") == "SBTransientOverlayWindow")
+        for e in elements
+    )
+    if root_lbl and not has_sb_overlay:
+        return False
+
+    buttons = [
+        e for e in elements
+        if isinstance(e, dict)
+        and (e.get("label") or "").strip() in _SYSTEM_DISMISS_SET
+        and isinstance(e.get("frame"), dict)
+        and (e["frame"].get("width") or 0) > 0
+        and (e["frame"].get("height") or 0) > 0
+    ]
+    tap_at_fn = getattr(controller, "tap_at", None)
+    if buttons and callable(tap_at_fn):
+        buttons.sort(key=lambda b: _SYSTEM_DISMISS_RANK.get((b.get("label") or "").strip(), 999))
+        chosen = buttons[0]
+        fr = chosen["frame"]
+        cx = int(fr.get("x", 0) + fr.get("width", 0) / 2)
+        cy = int(fr.get("y", 0) + fr.get("height", 0) / 2)
+        logger.info("[system-alert] Dismissing OS alert button %r at (%d, %d)", chosen.get("label"), cx, cy)
+        await tap_at_fn(cx, cy)
+        return True
+
+    if (has_sb_overlay or root_lbl == "") and callable(tap_at_fn):
+        app_fr = (app_el.get("frame") if app_el else None) or {}
+        sw = int(getattr(controller, "_width", 0) or app_fr.get("width") or 402)
+        sh = int(getattr(controller, "_height", 0) or app_fr.get("height") or 874)
+        if has_sb_overlay:
+            cx, cy = sw // 2, int(round(sh * 0.585))
+            logger.info(
+                "[system-alert] SBTransientOverlayWindow without AX buttons; tapping OK center (%d, %d)",
+                cx, cy,
+            )
+            await tap_at_fn(cx, cy)
+            return True
+        if hasattr(controller, "press_return"):
+            logger.info("[system-alert] Empty-root OS alert without buttons; pressing Return")
+            await controller.press_return()
+            return True
+
+    return False
+
+
 # On iOS 27, AXe reports the system keyboard as plain Group/Button nodes
 # in separate top-level windows of the Application — there is no
 # ``Keyboard`` type any more, so the analyzer's KEYBOARD_TYPES filter and
@@ -219,6 +328,62 @@ def _slug(text: str) -> str:
     return s[:_SLUG_TRIM_LEN] if len(s) > _SLUG_TRIM_LEN else s
 
 
+def _disambiguate_element_ids(elements: list[dict]) -> None:
+    """Ensure every element in a flattened UI snapshot has a unique ``id``.
+
+    Unique developer IDs (count == 1) remain untouched; shared template
+    identifiers (e.g. ``GenericWrapper_DataView``, ``dataContent``, ``title``)
+    are disambiguated with ``_<slug(label)>_<y>`` or ``_<x>_<y>``.
+    """
+    counts: dict[str, int] = {}
+    for el in elements:
+        frame = el.get("frame") or {}
+        try:
+            fx = int(frame.get("x", 0) or 0)
+            fy = int(frame.get("y", 0) or 0)
+        except (TypeError, ValueError):
+            fx, fy = 0, 0
+        kind = str(el.get("kind") or el.get("type") or "Element")
+        el.setdefault("kind", kind)
+        raw_id = str(el.get("id") or "").strip()
+        if not raw_id:
+            tid = str(el.get("test_id") or "").strip()
+            lbl = str(el.get("label") or "").strip()
+            if tid:
+                raw_id = tid
+            elif lbl:
+                raw_id = f"{kind}_{_slug(lbl)}_{fy}"
+            else:
+                raw_id = f"{kind}_{fx}_{fy}"
+            el["id"] = raw_id
+        counts[raw_id] = counts.get(raw_id, 0) + 1
+
+    used: set[str] = {rid for rid, cnt in counts.items() if cnt == 1}
+    for el in elements:
+        rid = str(el.get("id") or "")
+        if counts.get(rid, 0) <= 1:
+            continue
+        frame = el.get("frame") or {}
+        try:
+            fx = int(frame.get("x", 0) or 0)
+            fy = int(frame.get("y", 0) or 0)
+        except (TypeError, ValueError):
+            fx, fy = 0, 0
+        lbl_slug = _slug(str(el.get("label") or ""))
+        suffix = f"_{lbl_slug}_{fy}" if lbl_slug else f"_{fx}_{fy}"
+        candidate = rid if rid.endswith(suffix) else f"{rid}{suffix}"
+        if candidate in used:
+            n = 2
+            while f"{candidate}_{n}" in used:
+                n += 1
+            candidate = f"{candidate}_{n}"
+        used.add(candidate)
+        el["id"] = candidate
+
+
+_COUNTDOWN_TIMER_RE = re.compile(r"\b\d{1,2}:\d{2}\b")
+
+
 def screen_fingerprint(elements: list[dict]) -> str:
     """Stable SHA256 hash of an accessibility-tree snapshot.
 
@@ -227,7 +392,7 @@ def screen_fingerprint(elements: list[dict]) -> str:
     the bits that change between screens (kind/label + position) and
     deliberately ignores volatile ones (focus state, AXValue —
     text-field contents change as the user types but the screen is
-    still "the same screen").
+    still "the same screen", and MM:SS countdown timers on OTP screens).
 
     Elements are projected to ``(kind, label, x, y, w, h)`` tuples,
     sorted to make the result independent of AXe's traversal order,
@@ -238,7 +403,8 @@ def screen_fingerprint(elements: list[dict]) -> str:
         if not isinstance(el, dict):
             continue
         kind = (el.get("kind") or el.get("type") or "") or ""
-        label = (el.get("label") or "") or ""
+        raw_label = (el.get("label") or "") or ""
+        label = _COUNTDOWN_TIMER_RE.sub("<MM:SS>", raw_label)
         frame = el.get("frame") or {}
         try:
             x = int(frame.get("x", 0) or 0)
@@ -516,7 +682,7 @@ async def _note_hid_connection(args: list[str], restart_serve: bool = True) -> N
 SERVE_ENABLED = os.environ.get("TA_AXE_SERVE", "1") != "0"
 # A healthy describe-ui takes ~0.3 s on axe serve (~0.8 s cold); waiting 15 s
 # on a hung WebView cost 35 × 15 s = 8.75 min on step 291 of Wikipedia run 15.
-DESCRIBE_UI_TIMEOUT_S = 5.5
+DESCRIBE_UI_TIMEOUT_S = 10.0
 # udid -> the run's axe serve (registered by AXeExplorerClient.connect).
 _servers: dict[str, AxeServe] = {}
 
@@ -899,52 +1065,61 @@ class AXeExplorerClient:
         label: str | None,
         text: str,
         wait_keyboard_ms: int = 5000,
+        frame: dict | None = None,
+        current_value: str | None = None,
+        is_web: bool = False,
     ) -> tuple[bool, str | None]:
         """PER-160: high-level «как живой пользователь» input.
 
-        1. Tap the input field (by test_id, else by label) so iOS
-           focuses it and brings up the keyboard.
-        2. Wait until ``XCUIElementTypeKeyboard`` is in the AX-tree.
-        3. Type the text via AXe HID — native key events.
-
-        Returns ``(ok, reason)``. Failures get a specific reason
-        (``"tap failed"`` / ``"keyboard did not appear"`` /
-        ``"type_text_via_hid returned False"``) so the dispatcher can
-        propagate it into the LLM's history without guessing.
+        1. If ``current_value`` already equals ``text``, fold keyboard and
+           return immediately so fields are never duplicated.
+        2. Tap the input field (by test_id, else by exact resolved frame,
+           else by label) so iOS focuses it and brings up the keyboard.
+        3. Clear any stale characters via Backspace if ``current_value``
+           was non-empty, then type ``text`` via AXe HID (paced per digit
+           for narrow/WebView multi-cell OTP inputs) and press Return on
+           standard single-line text fields.
         """
+        cur_clean = (current_value or "").strip()
+        lbl_clean = (label or "").strip()
+        _zero_defaults = {"+7", "0", "0 ₽", "0\u2009₽", "0\u00a0₽", "0,00 ₽", "0,00\u2009₽"}
+        if cur_clean and cur_clean not in _zero_defaults and cur_clean == (text or "").strip():
+            logger.info(
+                "[keyboard] field %r already holds target value (%d chars); dismissing keyboard",
+                test_id or label,
+                len(text),
+            )
+            await self.dismiss_keyboard_if_covering()
+            return True, None
+
         logger.info(
-            "[keyboard] tap_field_and_type_via_keyboard test_id=%r label=%r text_len=%d",
-            test_id, label, len(text),
+            "[keyboard] tap_field_and_type_via_keyboard test_id=%r label=%r has_frame=%s is_web=%s text_len=%d",
+            test_id, label, bool(frame), is_web, len(text),
         )
         if test_id:
             tap = await self.tap_by_id(test_id)
+        elif (
+            isinstance(frame, dict)
+            and (frame.get("width") or 0) > 0
+            and (frame.get("height") or 0) > 0
+        ):
+            cx = int(frame.get("x", 0) + frame.get("width", 0) / 2)
+            cy = int(frame.get("y", 0) + frame.get("height", 0) / 2)
+            tap = await self.tap_at(cx, cy)
         elif label:
             tap = await self.tap_by_label(label)
         else:
-            return False, "no test_id or label to tap"
+            return False, "no test_id, frame, or label to tap"
         if not getattr(tap, "ok", True):
             logger.warning(
                 "[keyboard] tap failed: %s",
                 getattr(tap, "error", None) or "unknown",
             )
             return False, f"tap failed: {getattr(tap, 'error', None) or 'unknown'}"
-        # Cache focus hint so anything that falls back to type_text
-        # (e.g. legacy code) still knows where it lives.
         if test_id:
             self._last_focused_test_id = test_id
         if label:
             self._last_focused_label = label
-        # PER-160 follow-up: keyboard detection in iOS 26 AXe output
-        # is inconsistent — when the keyboard is up it sometimes
-        # doesn't show as a separate ``Keyboard``-typed element in
-        # describe-ui, and waiting for it would needlessly fail every
-        # tap that actually worked. So we wait UP TO ``wait_keyboard_ms``
-        # for an explicit signal, but if we don't see one we still
-        # type after a short fixed delay (animation buffer). Worst
-        # case the HID keystrokes land on whatever's focused, which
-        # was just the field we tapped — that's the right field
-        # anyway. Failure mode here is no worse than the old
-        # CDP-bypass path it replaces.
         ready = await self.wait_for_keyboard(wait_keyboard_ms)
         if not ready:
             logger.info(
@@ -955,12 +1130,113 @@ class AXeExplorerClient:
             await asyncio.sleep(0.5)
         else:
             logger.info("[keyboard] detected via AX-tree")
-        ok = await self.type_text_via_hid(text)
+
+        fw = float((frame or {}).get("width") or 0) if isinstance(frame, dict) else 0.0
+        is_currency_field = (
+            "₽" in cur_clean
+            or "₽" in lbl_clean
+            or cur_clean in _zero_defaults
+        )
+        is_multi_cell_otp = bool(
+            text
+            and text.isdigit()
+            and not is_currency_field
+            and len(text) <= 8
+            and ((0 < fw <= 84) or is_web)
+        )
+
+        # Clear any pre-existing non-placeholder text so re-entry never appends
+        if cur_clean and cur_clean != lbl_clean and cur_clean not in _zero_defaults and not is_multi_cell_otp:
+            await self.erase_text(min(len(cur_clean) + 4, 56))
+            await asyncio.sleep(0.15)
+
+        if is_multi_cell_otp and len(text) > 1:
+            ok = True
+            for ch in text:
+                if not await self.type_text_via_hid(ch):
+                    ok = False
+                    break
+                await asyncio.sleep(0.15)
+        else:
+            ok = await self.type_text_via_hid(text)
         if not ok:
             logger.warning("[keyboard] type_text_via_hid returned False")
         else:
-            logger.info("[keyboard] type_text_via_hid OK (%d chars)", len(text))
+            logger.info("[keyboard] type_text_via_hid OK (%d chars, otp=%s)", len(text), is_multi_cell_otp)
+            if not is_multi_cell_otp:
+                # Dismiss single-line UITextField keyboard so bottom buttons (e.g. Готово) are clickable
+                try:
+                    await self.press_return()
+                    await asyncio.sleep(0.25)
+                except Exception:
+                    pass
         return ok, None if ok else "type_text_via_hid returned False"
+
+    @staticmethod
+    def _has_open_keyboard(elements: list[dict]) -> bool:
+        for el in elements:
+            if not isinstance(el, dict):
+                continue
+            kind = str(el.get("type") or el.get("kind") or "")
+            tid = str(el.get("test_id") or el.get("id") or "")
+            if "Keyboard" in kind or tid in ("inputView", "SystemInputAssistantView"):
+                return True
+        return False
+
+    async def dismiss_keyboard_if_covering(
+        self, target_frame: dict | None = None
+    ) -> bool:
+        """Fold the iOS software keyboard when it covers ``target_frame``
+        (or unconditionally when ``target_frame`` is None)."""
+        sh = int(self._height or 874)
+        sw = int(self._width or 402)
+        if isinstance(target_frame, dict):
+            ty = float(target_frame.get("y", 0) or 0) + float(target_frame.get("height", 0) or 0) / 2.0
+            if ty < sh * 0.58:
+                return False
+        elems = await self.get_ui_elements(reuse=True, web=False)
+        if not self._has_open_keyboard(elems):
+            return False
+        logger.info("[keyboard] dismissing open keyboard covering lower screen")
+        for el in elems:
+            if not isinstance(el, dict):
+                continue
+            el_type = str(el.get("type") or el.get("kind") or "")
+            el_lbl = str(el.get("label") or "").strip()
+            if el_type == "Button" and el_lbl in ("Готово", "Done", "Скрыть клавиатуру", "Hide keyboard"):
+                fr = el.get("frame") or {}
+                if isinstance(fr, dict) and (fr.get("width") or 0) > 0:
+                    await self.tap_at(
+                        int(fr.get("x", 0) + fr.get("width", 0) / 2),
+                        int(fr.get("y", 0) + fr.get("height", 0) / 2),
+                    )
+                    await asyncio.sleep(0.3)
+                    elems = await self.get_ui_elements(web=False)
+                    if not self._has_open_keyboard(elems):
+                        return True
+                break
+        await self.press_return()
+        await asyncio.sleep(0.3)
+        elems = await self.get_ui_elements(web=False)
+        if not self._has_open_keyboard(elems):
+            return True
+        # Interactive pull-down across keyboard boundary triggers iOS UIScrollView
+        # keyboardDismissMode (.onDrag / .interactive) without tapping any control.
+        await self.swipe(
+            sw // 2,
+            int(sh * 0.50),
+            sw // 2,
+            int(sh * 0.87),
+            duration=0.25,
+        )
+        await asyncio.sleep(0.35)
+        elems = await self.get_ui_elements(web=False)
+        if not self._has_open_keyboard(elems):
+            return True
+        # Final fallback: tap neutral navigation-bar center title area (avoid row-1 content at y>=100)
+        await self.tap_at(sw // 2, 72)
+        await asyncio.sleep(0.3)
+        return True
 
     async def set_text_in_field(
         self, test_id: str | None, label: str | None, text: str
@@ -1225,6 +1501,7 @@ class AXeExplorerClient:
             )
             elements = []
             self._flatten(roots, elements)
+            _disambiguate_element_ids(elements)
             self._last_read = (epoch, time.monotonic(), elements, complete)
             self._tab_bar_visible = any(
                 el["type"] in _TAB_BAR_TYPES and not el.get("obscured")
@@ -1374,16 +1651,26 @@ class AXeExplorerClient:
     # ``gesture`` preset (full-screen scroll); long_press uses the
     # touch primitive with a delay.
 
-    async def swipe(self, x1: int, y1: int, x2: int, y2: int) -> bool:
+    async def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration: float | None = None,
+    ) -> bool:
         """Custom coordinate swipe. Used by legacy callers in llm_loop
         and by the scenario dispatcher when explicit coords are given.
         For direction-based swipes prefer :meth:`swipe_direction`."""
-        code, _, _ = await _run([
+        cmd = [
             AXE, "swipe",
             "--start-x", str(int(x1)), "--start-y", str(int(y1)),
             "--end-x", str(int(x2)), "--end-y", str(int(y2)),
-            "--udid", self._udid,
-        ])
+        ]
+        if duration is not None:
+            cmd.extend(["--duration", f"{float(duration):.2f}"])
+        cmd.extend(["--udid", self._udid])
+        code, _, _ = await _run(cmd)
         return code == 0
 
     async def swipe_direction(self, direction: str) -> bool:
@@ -1817,7 +2104,12 @@ class AXeExplorerClient:
         return await self.press_return()
 
     async def erase_text(self, count: int = 1) -> bool:
-        return True  # Not used — we relaunch app for clean fields
+        n = max(1, min(int(count), 64))
+        keycodes = ",".join(["42"] * n)
+        code, _, _ = await _run([
+            AXE, "key-sequence", "--keycodes", keycodes, "--delay", "0.015", "--udid", self._udid
+        ])
+        return code == 0
 
     @property
     def ctx(self):

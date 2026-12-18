@@ -67,6 +67,61 @@ _BG_SIM_TASKS: set[asyncio.Task] = set()
 _STANDBY_POOL_ACTIVE: bool = False
 _REFILL_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
 _REFILL_PENDING: set[tuple[str, str]] = set()
+_SNAP_REFILL_LOCKS: dict[str, asyncio.Lock] = {}
+_SNAP_REFILL_PENDING: set[str] = set()
+_PROTECTED_UDID_PREFIXES: tuple[str, ...] = (
+    "92002923-",
+    "9202a70d-",
+    "00505e35-",
+    "e8293292-",
+)
+
+
+def _is_protected_udid(udid: str | None) -> bool:
+    if not udid:
+        return False
+    low = udid.strip().lower()
+    return any(low.startswith(pref) for pref in _PROTECTED_UDID_PREFIXES)
+
+
+def _clear_stale_launch_services_cache(udid: str | None) -> int:
+    """Delete cloned ``LaunchServices-*.csstore`` binary caches on a Shutdown clone.
+
+    On iOS 27.2, ``xcrun simctl clone`` copies ``data/var/db/lsd/*.csstore``
+    verbatim with embedded absolute host paths pointing to the *source*
+    simulator UDID. Without clearing ``*.csstore`` before ``simctl boot``,
+    ``simctl launch`` fails with ``FBSOpenApplicationServiceErrorDomain`` (rc=3)
+    unless the 1.2 GB ``.app`` is reinstalled. Clearing ``*.csstore`` while
+    Shutdown forces ``lsd`` to re-index the already-cloned bundle container on
+    boot while preserving Keychain and app data containers (zero ``simctl install``).
+    """
+    if not udid or _is_protected_udid(udid):
+        return 0
+    lsd_dir = (
+        Path.home()
+        / "Library"
+        / "Developer"
+        / "CoreSimulator"
+        / "Devices"
+        / udid.strip()
+        / "data"
+        / "var"
+        / "db"
+        / "lsd"
+    )
+    if not lsd_dir.is_dir():
+        return 0
+    removed = 0
+    for path in lsd_dir.glob("*csstore*"):
+        try:
+            if path.is_file():
+                path.unlink()
+                removed += 1
+        except OSError as exc:
+            logger.debug("Could not unlink %s: %s", path, exc)
+    if removed:
+        logger.info("Cleared %d stale LaunchServices csstore file(s) on clone %s", removed, udid)
+    return removed
 
 
 def _track_bg_task(coro) -> asyncio.Task:
@@ -74,47 +129,6 @@ def _track_bg_task(coro) -> asyncio.Task:
     _BG_SIM_TASKS.add(task)
     task.add_done_callback(_BG_SIM_TASKS.discard)
     return task
-
-
-async def _ensure_warmup_stub_app() -> Path | None:
-    """Build a tiny iOS-simulator arm64 stub .app once so standby warm-up
-    runs a real ``simctl install + uninstall``, priming ``installd`` so
-    subsequent user app installs finish in ~0.8 s instead of ~90 s."""
-    stub_dir = Path("/tmp/ta-warmup-stub")
-    app_dir = stub_dir / "TAWarmup.app"
-    exe_path = app_dir / "TAWarmup"
-    plist_path = app_dir / "Info.plist"
-    if exe_path.exists() and plist_path.exists():
-        return app_dir
-    try:
-        import plistlib
-
-        app_dir.mkdir(parents=True, exist_ok=True)
-        src_c = stub_dir / "main.c"
-        src_c.write_text("int main(void) { return 0; }\n", encoding="utf-8")
-        await _exec(
-            "xcrun", "--sdk", "iphonesimulator", "clang",
-            "-arch", "arm64", str(src_c), "-o", str(exe_path),
-            timeout=20.0,
-        )
-        os.chmod(exe_path, 0o755)
-        plist_data = {
-            "CFBundleIdentifier": "com.ta.warmup.stub",
-            "CFBundleExecutable": "TAWarmup",
-            "CFBundleName": "TAWarmup",
-            "CFBundlePackageType": "APPL",
-            "CFBundleShortVersionString": "1.0",
-            "CFBundleVersion": "1",
-            "MinimumOSVersion": "17.0",
-            "UIDeviceFamily": [1, 2],
-        }
-        with plist_path.open("wb") as fh:
-            plistlib.dump(plist_data, fh)
-        await _exec("codesign", "-f", "-s", "-", str(app_dir), timeout=10.0)
-        return app_dir
-    except Exception as exc:
-        logger.debug("Could not build warmup stub .app: %s", exc)
-        return None
 
 
 class IOSSimulatorManager:
@@ -147,7 +161,7 @@ class IOSSimulatorManager:
             return None, None
         rt_devices = data.get("devices", {}).get(self.runtime_identifier, [])
         sb_prefix = self.standby_prefix()
-        standby_udid: str | None = None
+        standby_candidates: list[str] = []
         for d in rt_devices:
             uid = d.get("udid")
             if (
@@ -157,8 +171,10 @@ class IOSSimulatorManager:
                 and d.get("isAvailable", True)
                 and uid not in _WARMING_STANDBY_UDIDS
             ):
-                standby_udid = uid
-                break
+                standby_candidates.append(uid)
+        # Prefer the longest-booted standby simulator so installd has had
+        # maximum idle settle time after boot.
+        standby_udid: str | None = standby_candidates[-1] if standby_candidates else None
         want_name = self.warm_template_name()
         warm_udid: str | None = None
         for d in rt_devices:
@@ -184,8 +200,6 @@ class IOSSimulatorManager:
                         "Claimed pre-booted standby simulator %s -> %s",
                         standby_udid, self._name,
                     )
-                    if _STANDBY_POOL_ACTIVE:
-                        self.ensure_standby_pool(self.device_identifier, self.runtime_identifier)
                     return self.udid
                 except Exception as exc:
                     logger.warning("Standby simulator claim failed (%s), falling back", exc)
@@ -199,8 +213,6 @@ class IOSSimulatorManager:
                     "Cloned warm template %s -> %s (udid=%s)",
                     warm_udid, self._name, self.udid,
                 )
-                if _STANDBY_POOL_ACTIVE:
-                    self.ensure_standby_pool(self.device_identifier, self.runtime_identifier)
                 return self.udid
             except Exception as exc:
                 logger.warning("Warm template clone failed (%s), falling back to simctl create", exc)
@@ -210,8 +222,6 @@ class IOSSimulatorManager:
             timeout=30.0,
         )
         logger.info("Created iOS simulator %s (udid=%s)", self._name, self.udid)
-        if _STANDBY_POOL_ACTIVE:
-            self.ensure_standby_pool(self.device_identifier, self.runtime_identifier)
         return self.udid
 
     @classmethod
@@ -309,16 +319,7 @@ class IOSSimulatorManager:
                     if not already_booted:
                         await _exec("xcrun", "simctl", "boot", udid, timeout=30.0)
                     await _exec("xcrun", "simctl", "bootstatus", udid, "-b", timeout=120.0)
-                    # Pre-warm installd's real staging/signing pipeline so user app install takes <1 s instead of ~90 s.
-                    stub_app = await _ensure_warmup_stub_app()
-                    if stub_app is not None:
-                        await _exec("xcrun", "simctl", "install", udid, str(stub_app), timeout=180.0)
-                        try:
-                            await _exec("xcrun", "simctl", "uninstall", udid, "com.ta.warmup.stub", timeout=30.0)
-                        except Exception:
-                            pass
-                    else:
-                        await _exec("xcrun", "simctl", "listapps", udid, timeout=120.0)
+                    await _exec("xcrun", "simctl", "listapps", udid, timeout=120.0)
                     logger.info("Standby simulator ready and warm: %s (%s)", name, udid)
                 except Exception as exc:
                     logger.warning("Standby simulator warm-up failed for %s (%s): %s", name, udid, exc)
@@ -354,28 +355,176 @@ class IOSSimulatorManager:
                     logger.warning("Could not provision standby simulator %s: %s", nm, exc)
                     break
 
-    async def clone_from(self, baseline_udid: str, run_id: str) -> str:
-        """PER-162: clone a pre-configured baseline simulator.
+    @staticmethod
+    def baseline_standby_prefix(baseline_udid: str) -> str:
+        return f"TA-warm-snap-{baseline_udid[:8].lower()}-"
 
-        ``xcrun simctl clone`` produces a brand-new simulator with a
-        fresh UDID but copies the source's keychain, NSUserDefaults
-        and Application Support tree — including the installed app
-        and any session it had open. The operator pre-configures the
-        baseline manually (boots a sim, installs the app, taps
-        through onboarding, logs in, grants permissions), then every
-        clone starts in the authorised zone. No fresh login flow per
-        run, no anti-fraud bans on banking apps that lock devices
-        after N failed login attempts, and post-login scenarios
-        (transfers, history, profile) actually reach the screens
-        they're supposed to test.
+    @classmethod
+    async def _find_ready_baseline_standby(cls, baseline_udid: str) -> str | None:
+        if os.environ.get("TA_USE_WARM_SIM_TEMPLATE", "1").strip().lower() in ("0", "false", "no", "off"):
+            return None
+        prefix = cls.baseline_standby_prefix(baseline_udid)
+        try:
+            raw = await _exec("xcrun", "simctl", "list", "devices", "-j", timeout=15.0)
+            data = json.loads(raw)
+        except Exception:
+            return None
+        candidates: list[str] = []
+        for devices in data.get("devices", {}).values():
+            for d in devices:
+                uid = d.get("udid")
+                if (
+                    uid
+                    and not _is_protected_udid(uid)
+                    and (d.get("name") or "").startswith(prefix)
+                    and d.get("state") == "Booted"
+                    and d.get("isAvailable", True)
+                    and uid not in _WARMING_STANDBY_UDIDS
+                ):
+                    candidates.append(uid)
+        return candidates[-1] if candidates else None
 
-        Requires the source UDID to be **shut down** (simctl
-        requirement). Worker pre-shuts it via the simulator-bridge
-        before issuing claim_next; we double-check here so a
-        forgotten ``simctl boot baseline`` doesn't surface as a
-        cryptic Cocoa error.
-        """
-        self._name = f"TA-{run_id[:8]}"
+    @classmethod
+    def ensure_baseline_standby(cls, baseline_udid: str, pool_size: int | None = None) -> None:
+        """Maintain a pre-cloned, pre-booted warm standby for an authenticated baseline snapshot."""
+        if not baseline_udid or _is_protected_udid(baseline_udid):
+            return
+        if os.environ.get("TA_USE_WARM_SIM_TEMPLATE", "1").strip().lower() in ("0", "false", "no", "off"):
+            return
+        target = pool_size if pool_size is not None else int(os.environ.get("TA_WARM_SNAPSHOT_POOL_SIZE", "1"))
+        if target <= 0:
+            return
+        _track_bg_task(cls._refill_baseline_standby(baseline_udid, target))
+
+    @classmethod
+    async def _refill_baseline_standby(cls, baseline_udid: str, pool_size: int) -> None:
+        key = baseline_udid.strip().upper()
+        _SNAP_REFILL_PENDING.add(key)
+        lock = _SNAP_REFILL_LOCKS.setdefault(key, asyncio.Lock())
+        if lock.locked():
+            return
+        async with lock:
+            while key in _SNAP_REFILL_PENDING:
+                _SNAP_REFILL_PENDING.discard(key)
+                await cls._refill_baseline_standby_once(baseline_udid, pool_size)
+
+    @classmethod
+    async def _refill_baseline_standby_once(cls, baseline_udid: str, pool_size: int) -> None:
+        if _is_protected_udid(baseline_udid):
+            return
+        prefix = cls.baseline_standby_prefix(baseline_udid)
+        try:
+            raw = await _exec("xcrun", "simctl", "list", "devices", "-j", timeout=15.0)
+            data = json.loads(raw)
+        except Exception:
+            return
+        baseline_found = False
+        existing: list[dict] = []
+        for devices in data.get("devices", {}).values():
+            for d in devices:
+                uid = d.get("udid") or ""
+                if uid.upper() == baseline_udid.strip().upper() and d.get("isAvailable", True):
+                    baseline_found = True
+                if (d.get("name") or "").startswith(prefix) and d.get("isAvailable", True):
+                    existing.append(d)
+        if not baseline_found:
+            return
+
+        async def _warm_snap(uid: str, nm: str, booted: bool) -> None:
+            _WARMING_STANDBY_UDIDS.add(uid)
+            try:
+                if not booted:
+                    _clear_stale_launch_services_cache(uid)
+                    await _exec("xcrun", "simctl", "boot", uid, timeout=30.0)
+                await _exec("xcrun", "simctl", "bootstatus", uid, "-b", timeout=120.0)
+                await _exec("xcrun", "simctl", "listapps", uid, timeout=120.0)
+                logger.info("Baseline snapshot standby ready and warm: %s (%s)", nm, uid)
+            except Exception as exc:
+                logger.warning("Baseline snapshot standby warm-up failed for %s (%s): %s", nm, uid, exc)
+            finally:
+                _WARMING_STANDBY_UDIDS.discard(uid)
+
+        ready = 0
+        for d in existing:
+            uid = d.get("udid")
+            if not uid:
+                continue
+            ready += 1
+            if d.get("state") != "Booted":
+                await _warm_snap(uid, d.get("name") or prefix, booted=False)
+
+        idx = len(existing)
+        while ready < pool_size:
+            nm = f"{prefix}{idx}-{os.getpid()}"
+            idx += 1
+            ready += 1
+            try:
+                new_uid = await _exec("xcrun", "simctl", "clone", baseline_udid, nm, timeout=90.0)
+                await _warm_snap(new_uid, nm, booted=False)
+            except Exception as exc:
+                logger.warning("Could not provision baseline snapshot standby %s: %s", nm, exc)
+                break
+
+    @classmethod
+    async def warm_baseline_snapshots(cls, max_snapshots: int = 1) -> int:
+        """Pre-warm standby clones for recent ``Markov-baseline-*`` Shutdown snapshots."""
+        if os.environ.get("TA_USE_WARM_SIM_TEMPLATE", "1").strip().lower() in ("0", "false", "no", "off"):
+            return 0
+        try:
+            raw = await _exec("xcrun", "simctl", "list", "devices", "-j", timeout=15.0)
+            data = json.loads(raw)
+        except Exception:
+            return 0
+        candidates: list[tuple[float, str]] = []
+        devices_root = Path.home() / "Library" / "Developer" / "CoreSimulator" / "Devices"
+        for devices in data.get("devices", {}).values():
+            for d in devices:
+                uid = d.get("udid") or ""
+                nm = d.get("name") or ""
+                if (
+                    uid
+                    and not _is_protected_udid(uid)
+                    and nm.startswith("Markov-baseline-")
+                    and d.get("state") == "Shutdown"
+                    and d.get("isAvailable", True)
+                ):
+                    try:
+                        mtime = (devices_root / uid).stat().st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    candidates.append((mtime, uid))
+        candidates.sort(reverse=True)
+        warmed = 0
+        for _, uid in candidates[:max_snapshots]:
+            cls.ensure_baseline_standby(uid, pool_size=1)
+            warmed += 1
+        return warmed
+
+    async def clone_from(self, baseline_udid: str, run_id: str, suffix: str = "") -> str:
+        """PER-162: clone a pre-configured baseline simulator (fast warm-standby claim or csstore-cleaned clone)."""
+        if _is_protected_udid(baseline_udid):
+            raise RuntimeError(f"Refusing to touch protected simulator {baseline_udid}")
+        self._name = f"TA-{run_id[:8]}{suffix}"
+        self._already_booted = False
+        self._cloned_from_baseline: str | None = baseline_udid
+
+        async with _STANDBY_CLAIM_LOCK:
+            ready_standby = await self._find_ready_baseline_standby(baseline_udid)
+            if ready_standby:
+                try:
+                    await _exec("xcrun", "simctl", "rename", ready_standby, self._name, timeout=10.0)
+                    self.udid = ready_standby
+                    self._already_booted = True
+                    logger.info(
+                        "Claimed pre-booted baseline snapshot standby %s → %s (source=%s)",
+                        ready_standby,
+                        self._name,
+                        baseline_udid,
+                    )
+                    return self.udid
+                except Exception as exc:
+                    logger.warning("Baseline standby claim failed (%s), falling back to cold clone", exc)
+
         # Belt-and-suspenders: shutdown is idempotent on
         # already-stopped sims, so this is safe even when the source
         # is cold.
@@ -389,11 +538,32 @@ class IOSSimulatorManager:
             "xcrun", "simctl", "clone", baseline_udid, self._name,
             timeout=120.0,  # cloning a 3-5 GB sim takes a while
         )
+        _clear_stale_launch_services_cache(self.udid)
         logger.info(
             "Cloned baseline %s → %s (udid=%s)",
             baseline_udid, self._name, self.udid,
         )
         return self.udid
+
+    async def save_baseline_clone(self, run_id: str) -> str:
+        """Capture a persistent Shutdown baseline clone from this authenticated simulator."""
+        assert self.udid
+        if _is_protected_udid(self.udid):
+            raise RuntimeError(f"Refusing to touch protected simulator {self.udid}")
+        await self.shutdown()
+        self._already_booted = False
+        snap_sim_name = f"Markov-baseline-{run_id[:8]}"
+        snap_udid = await _exec(
+            "xcrun", "simctl", "clone", self.udid, snap_sim_name,
+            timeout=120.0,
+        )
+        _clear_stale_launch_services_cache(snap_udid)
+        logger.info(
+            "Saved authenticated baseline snapshot %s → %s (udid=%s)",
+            self.udid, snap_sim_name, snap_udid,
+        )
+        self.ensure_baseline_standby(snap_udid, pool_size=1)
+        return snap_udid
 
     async def boot(self) -> str | None:
         assert self.udid
@@ -422,17 +592,50 @@ class IOSSimulatorManager:
             raise FileNotFoundError(f"App not found: {app_path}")
         await _exec(
             "xcrun", "simctl", "install", self.udid, app_path,
-            timeout=180.0,
+            timeout=300.0,
         )
         logger.info("Installed %s on %s", Path(app_path).name, self.udid)
 
     async def launch(self, bundle_id: str) -> None:
         assert self.udid
-        result = await _exec(
-            "xcrun", "simctl", "launch", self.udid, bundle_id,
-            timeout=15.0,
-        )
-        logger.info("Launched %s: %s", bundle_id, result)
+        if not self._already_booted:
+            # On freshly cloned cold-booted simulators, bootstatus -b returns
+            # a few seconds before FrontBoardServices/SpringBoard finishes
+            # registering installed bundles (causing rc=3 ESRCH on immediate launch).
+            try:
+                await _exec("xcrun", "simctl", "listapps", self.udid, timeout=60.0)
+            except Exception:
+                pass
+            await asyncio.sleep(1.0)
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                result = await _exec(
+                    "xcrun", "simctl", "launch", self.udid, bundle_id,
+                    timeout=35.0,
+                )
+                logger.info("Launched %s (attempt %d): %s", bundle_id, attempt + 1, result)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "simctl launch %s on %s attempt %d/4 failed (%s); retrying after SpringBoard settle…",
+                    bundle_id,
+                    self.udid,
+                    attempt + 1,
+                    exc,
+                )
+                await asyncio.sleep(2.5)
+        if last_exc is not None:
+            raise last_exc
+        # Refill the standby pool AFTER install+launch so background simctl
+        # clone/boot never contends with heavy app installation I/O.
+        cloned_baseline = getattr(self, "_cloned_from_baseline", None)
+        if cloned_baseline:
+            self.ensure_baseline_standby(cloned_baseline, pool_size=1)
+        elif _STANDBY_POOL_ACTIVE and self.device_identifier and self.runtime_identifier:
+            self.ensure_standby_pool(self.device_identifier, self.runtime_identifier)
 
     async def shutdown(self) -> None:
         if not self.udid:
@@ -500,7 +703,11 @@ class IOSSimulatorManager:
         for runtime, devices in data.get("devices", {}).items():
             for d in devices:
                 name = d.get("name", "")
-                if name.startswith("TA-") and not name.startswith("TA-warm-"):
+                if (
+                    name.startswith("TA-")
+                    and not name.startswith("TA-warm-")
+                    and not _is_protected_udid(d.get("udid"))
+                ):
                     try:
                         udid = d["udid"]
                         if d.get("state") == "Booted":

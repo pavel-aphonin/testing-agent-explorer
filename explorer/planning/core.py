@@ -22,9 +22,12 @@ from explorer.goal_schema import build_elements_block, build_goal_schema
 from explorer.planning.hints import (
     count_digit_taps,
     credential_routing_hint,
+    internal_transfer_hint,
     loop_breaker_hint,
     pin_keypad_hint,
     pin_submit_hint,
+    session_landmarks_hint,
+    subgoal_navigation_hint,
 )
 
 
@@ -60,6 +63,9 @@ def build_planner_inputs(
     memory_block: str = "",
     context_is_pin: bool = False,
     reflection_text: str | None = None,
+    excluded_element_ids: list[str] | None = None,
+    known_app_screens: list[str] | None = None,
+    exclude_scroll: bool = False,
 ) -> dict[str, Any]:
     """Assemble the planner's user prompt + constrained-decode schema.
 
@@ -69,6 +75,17 @@ def build_planner_inputs(
     template body.
     """
     elements_block, element_ids = build_elements_block(elements)
+    if excluded_element_ids:
+        excl_set = set(excluded_element_ids)
+        filtered_ids = [eid for eid in element_ids if eid not in excl_set]
+        if filtered_ids:
+            element_ids = filtered_ids
+            elements_block = (
+                elements_block
+                + "\n  (⛔ Исключены из выбора на этом экране, т.к. нажатие не изменило экран: "
+                + ", ".join(sorted(excl_set))
+                + ")"
+            )
 
     history_block = (
         "\n".join(f"  {i + 1}. {h}" for i, h in enumerate(history[-8:]))
@@ -79,9 +96,22 @@ def build_planner_inputs(
             f"  (на этом экране уже пробовали: {visited_summary})\n" + history_block
         )
 
+    effective_actions = list(actions or [])
+    if exclude_scroll:
+        non_scroll = [
+            a for a in effective_actions
+            if str((a.get("code") if isinstance(a, dict) else a) or "").lower() not in ("scroll", "swipe")
+        ]
+        if non_scroll:
+            effective_actions = non_scroll
+            elements_block = (
+                elements_block
+                + "\n  (⛔ Прокрутка scroll/swipe на этом экране отключена, т.к. экран больше не прокручивается — выбери конкретную кнопку или элемент на экране!)"
+            )
+
     schema = build_goal_schema(
         test_data_keys=list(test_data_keys),
-        actions=actions,
+        actions=effective_actions,
         element_ids=element_ids,
     )
 
@@ -113,6 +143,18 @@ def build_planner_inputs(
         if reflection_text:
             loop = loop + f"\n🧭 РЕКОМЕНДАЦИЯ РЕФЛЕКСИИ: {reflection_text}"
         user_prompt = loop + "\n\n" + user_prompt
+
+    xfer_hint = internal_transfer_hint(goal_text, elements)
+    if xfer_hint:
+        user_prompt = xfer_hint + "\n\n" + user_prompt
+
+    nav_hint = subgoal_navigation_hint(goal_text, elements)
+    if nav_hint:
+        user_prompt = nav_hint + "\n\n" + user_prompt
+
+    landmarks = session_landmarks_hint(known_app_screens)
+    if landmarks:
+        user_prompt = landmarks + "\n\n" + user_prompt
 
     cred = credential_routing_hint(set(test_data_keys))
     if cred:

@@ -12,18 +12,19 @@ from explorer.models import ElementSnapshot
 
 logger = logging.getLogger(__name__)
 
-# When ``test_data`` is supplied, look up these key aliases per field
-# type before falling back to BUILTIN_VARIANTS. This lets a workspace
-# define ``login`` once and have it used for both email and password
-# inputs that don't have an exact match.
+# When ``test_data`` is supplied for the run, look up these key aliases
+# per field type. Never fall back to hardcoded fake credentials or
+# placeholder user data — if the operator did not grant a matching entry
+# from the vault for this run, form filling returns ``None``.
 _TEST_DATA_ALIASES: dict[str, tuple[str, ...]] = {
-    "email":    ("email", "login", "username"),
+    "login":    ("user_login", "login", "test_login", "username", "user", "email"),
+    "email":    ("email", "user_login", "login", "username"),
     "password": ("password", "pass", "pwd"),
     "phone":    ("phone", "tel", "mobile"),
     "otp":      ("sms_code", "otp", "sms", "verification_code"),
-    "name":     ("name", "fullname", "user"),
+    "name":     ("name", "fullname", "fio", "user"),
     "search":   ("search", "query", "q"),
-    "number":   ("number", "amount", "value"),
+    "number":   ("number", "amount", "sum", "value"),
     "url":      ("url", "link", "website"),
 }
 
@@ -36,9 +37,10 @@ FIELD_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("password", re.compile(r"password|pass|пароль", re.IGNORECASE)),
     ("otp", re.compile(r"sms|смс|код\s+(?:из|подтвержд)|otp|verif\w*\s*code|одноразов", re.IGNORECASE)),
     ("phone", re.compile(r"phone|tel\b|тел\b|телефон|мобильный", re.IGNORECASE)),
+    ("login", re.compile(r"\blogin\b|логин|уч[её]тн\w*\s*запис", re.IGNORECASE)),
     ("name", re.compile(r"name|имя|фамилия|фио|lastname|firstname|user.?name", re.IGNORECASE)),
     ("search", re.compile(r"search|поиск|найти|query", re.IGNORECASE)),
-    ("number", re.compile(r"number|amount|количество|число|age|возраст", re.IGNORECASE)),
+    ("number", re.compile(r"number|amount|сумма|количество|число|age|возраст", re.IGNORECASE)),
     ("url", re.compile(r"url|link|ссылка|адрес|website", re.IGNORECASE)),
 ]
 
@@ -126,33 +128,26 @@ def classify_field(element: ElementSnapshot) -> str:
     return "generic"
 
 
-# Pre-defined test data variants per field type.
-#
-# Single source of truth for default field values across the explorer.
-# When a workspace has not provided a value via test_data, this table
-# supplies the placeholder. Anything that needs to know about per-type
-# variants (including the legacy PUCT/MC strategy and the PBT prompt
-# section in llm_loop) imports from here — no parallel copy lives in
-# other modules.
-#
-# Each variant: (value, category_name). "valid" is always first — used
-# for happy-path form filling. Categories beyond "valid" cover negative
-# / boundary cases that property-based testing mode probes; the
-# "Security" and "Boundary" categories below are what the PBT prompt
-# enumerates when PBT mode is enabled.
+# Negative / boundary validation probes used ONLY when Property-Based
+# Testing (``pbt_enabled=True``) is explicitly turned on by the user.
+# Contains ZERO hardcoded fake "valid" credentials or placeholder user
+# data — valid/happy-path values come exclusively from the vault
+# ``test_data`` entries explicitly selected for the run.
 BUILTIN_VARIANTS: dict[str, list[tuple[str, str]]] = {
+    "login": [
+        ("", "empty"),
+        ("a" * 500, "overflow"),
+        ("<script>alert(1)</script>", "xss"),
+        ("' OR 1=1 --", "sql_injection"),
+    ],
     "email": [
-        ("test@test.com", "valid"),
         ("", "empty"),
         ("not-an-email", "invalid_format"),
-        ("a" * 500 + "@test.com", "overflow"),
-        ("<script>alert(1)</script>@test.com", "xss"),
+        ("a" * 500 + "@invalid", "overflow"),
+        ("<script>alert(1)</script>", "xss"),
         ("' OR 1=1 --", "sql_injection"),
-        ("test@test.com test@test.com", "duplicate"),
-        ("ТЕСТ@тест.рф", "unicode"),
     ],
     "password": [
-        ("password123", "valid"),
         ("", "empty"),
         ("ab", "too_short"),
         ("a" * 1000, "overflow"),
@@ -160,19 +155,16 @@ BUILTIN_VARIANTS: dict[str, list[tuple[str, str]]] = {
         ("' OR 1=1 --", "sql_injection"),
     ],
     "phone": [
-        ("+7 900 000-00-00", "valid"),
         ("", "empty"),
         ("abc", "non_numeric"),
         ("12", "too_short"),
-        ("+7 900 000-00-0" * 20, "overflow"),
+        ("9" * 200, "overflow"),
     ],
     "otp": [
-        ("0000", "valid"),
         ("", "empty"),
         ("12", "too_short"),
     ],
     "name": [
-        ("Test User", "valid"),
         ("", "empty"),
         ("  ", "whitespace_only"),
         ("A", "too_short"),
@@ -180,25 +172,21 @@ BUILTIN_VARIANTS: dict[str, list[tuple[str, str]]] = {
         ("<script>alert(1)</script>", "xss"),
     ],
     "search": [
-        ("test query", "valid"),
         ("", "empty"),
         ("<script>alert(1)</script>", "xss"),
         ("' OR 1=1 --", "sql_injection"),
     ],
     "number": [
-        ("42", "valid"),
         ("", "empty"),
         ("abc", "non_numeric"),
         ("-1", "negative"),
         ("0", "zero"),
     ],
     "url": [
-        ("https://example.com", "valid"),
         ("", "empty"),
         ("not a url", "invalid_format"),
     ],
     "generic": [
-        ("test value", "valid"),
         ("", "empty"),
         ("a" * 1000, "overflow"),
         ("<script>alert(1)</script>", "xss"),
@@ -206,35 +194,44 @@ BUILTIN_VARIANTS: dict[str, list[tuple[str, str]]] = {
 }
 
 
+def _norm_key(raw: str) -> str:
+    return re.sub(r"[^a-z0-9а-яё]+", "_", raw.strip().lower()).strip("_")
+
+
 def get_valid_value(
-    field_type: str, test_data: dict[str, str] | None = None
-) -> str:
-    """Get the 'valid' variant for a field type.
+    field_type: str,
+    test_data: dict[str, str] | None = None,
+    raw_key_hints: tuple[str, ...] = (),
+) -> str | None:
+    """Resolve the value for a field exclusively from the run's ``test_data``.
 
     Lookup chain (first match wins):
-      1. ``test_data[field_type]`` — exact match (e.g. ``email``).
-      2. ``test_data[alias]`` for each alias in ``_TEST_DATA_ALIASES``
-         (e.g. ``login`` covers email/password if the workspace named
-         it that way).
-      3. The first ("valid") entry in ``BUILTIN_VARIANTS`` for this
-         field type — what callers used to get unconditionally.
-
-    The function logs which source it picked so a run trace makes it
-    obvious whether form filling came from the workspace's test_data
-    or fell back to the built-in defaults (e.g. ``test@test.com``).
+      1. Direct match on any ``raw_key_hints`` (element ``test_id`` / ``label``)
+         against ``test_data`` keys (case- and separator-insensitive).
+      2. ``test_data[field_type]`` — exact category match (e.g. ``phone``, ``login``).
+      3. ``test_data[alias]`` for each alias in ``_TEST_DATA_ALIASES``.
+      4. ``None`` — NEVER invent hardcoded fake logins, phones, emails, or PINs.
     """
-    # All log calls below redact the value when field_type is in
-    # SENSITIVE_FIELD_TYPES (today: 'password') — operators see the
-    # source and length but not the secret itself. Non-sensitive
-    # fields (name / phone / search / etc.) log verbatim because
-    # debugging form fills needs to see what was typed.
     is_secret = field_type in SENSITIVE_FIELD_TYPES
 
     def _log_value(v: str) -> str:
         return f"***<{len(v)}>" if is_secret else repr(v)
 
     if test_data:
-        # 1. Exact key match.
+        norm_map: dict[str, tuple[str, str]] = {
+            _norm_key(k): (k, v) for k, v in test_data.items() if k and v is not None
+        }
+        # 1. Exact/normalized match against explicit element id/label hints.
+        for hint in raw_key_hints:
+            nh = _norm_key(hint)
+            if nh and nh in norm_map:
+                orig_k, value = norm_map[nh]
+                logger.info(
+                    "[form_filler] field=%s source=test_data:%s (hint) value=%s",
+                    field_type, orig_k, _log_value(value),
+                )
+                return value
+        # 2. Exact field_type match.
         if field_type in test_data:
             value = test_data[field_type]
             logger.info(
@@ -242,7 +239,7 @@ def get_valid_value(
                 field_type, field_type, _log_value(value),
             )
             return value
-        # 2. Alias chain.
+        # 3. Alias chain.
         for alias in _TEST_DATA_ALIASES.get(field_type, ()):
             if alias in test_data and alias != field_type:
                 value = test_data[alias]
@@ -251,14 +248,11 @@ def get_valid_value(
                     field_type, alias, _log_value(value),
                 )
                 return value
-    # 3. Built-in fallback.
-    variants = BUILTIN_VARIANTS.get(field_type, BUILTIN_VARIANTS["generic"])
-    fallback = variants[0][0]  # First variant is always valid
     logger.info(
-        "[form_filler] field=%s source=builtin value=%s",
-        field_type, _log_value(fallback),
+        "[form_filler] field=%s source=none (no matching test_data granted for this run)",
+        field_type,
     )
-    return fallback
+    return None
 
 
 def get_test_variants(field_type: str) -> list[tuple[str, str]]:
@@ -311,14 +305,18 @@ class FormFiller:
     Pass an empty dict (default) to get the legacy behaviour.
     """
 
-    def __init__(self, test_data: dict[str, str] | None = None):
+    def __init__(
+        self,
+        test_data: dict[str, str] | None = None,
+        pbt_enabled: bool = False,
+    ):
         # Cache: element_uid -> field_type
         self._field_types: dict[str, str] = {}
         # Cache: element_uid -> list of variants already tried
         self._tried_variants: dict[str, set[str]] = {}
-        # Workspace-level test_data used as the highest-priority source
-        # for happy-path values (see get_valid_value above).
+        # Run-scoped test_data explicitly selected by the user from the vault.
         self.test_data: dict[str, str] = dict(test_data or {})
+        self.pbt_enabled: bool = bool(pbt_enabled)
 
     def classify(self, element: ElementSnapshot) -> str:
         """Classify a field and cache the result."""
@@ -332,38 +330,46 @@ class FormFiller:
     ) -> tuple[str, str] | None:
         """
         Get the next untried variant for this field.
-        Returns (value, category) or None if all variants exhausted.
+        Valid values come exclusively from ``self.test_data``; negative/boundary
+        variants are returned only when ``self.pbt_enabled`` is True.
         """
         uid = element.uid()
         field_type = self.classify(element)
-        variants = get_test_variants(field_type)
 
         if uid not in self._tried_variants:
             self._tried_variants[uid] = set()
 
-        for value, category in variants:
+        if "valid" not in self._tried_variants[uid]:
+            self._tried_variants[uid].add("valid")
+            valid_val = self.get_valid_value_for(element)
+            if valid_val is not None:
+                return (valid_val, "valid")
+
+        if not self.pbt_enabled:
+            return None
+
+        for value, category in get_test_variants(field_type):
             if category not in self._tried_variants[uid]:
                 self._tried_variants[uid].add(category)
-                if category == "valid":
-                    return (self.get_valid_value_for(element), "valid")
                 return (value, category)
 
         return None  # All variants tried
 
-    def get_valid_value_for(self, element: ElementSnapshot) -> str:
-        """Get the valid/happy-path value for a field.
-
-        Honours ``self.test_data`` so a workspace's seeded credentials
-        win over the hard-coded ``test@test.com`` / ``password123``
-        defaults — see :func:`get_valid_value` for the lookup chain.
-        """
+    def get_valid_value_for(self, element: ElementSnapshot) -> str | None:
+        """Resolve the happy-path value for ``element`` from ``self.test_data``
+        only. Returns ``None`` if no matching vault entry was selected."""
         field_type = self.classify(element)
-        return get_valid_value(field_type, self.test_data)
+        hints = tuple(filter(None, (element.test_id, element.label)))
+        return get_valid_value(field_type, self.test_data, raw_key_hints=hints)
 
     def has_untried_variants(self, element: ElementSnapshot) -> bool:
         """Check if there are untried variants for this field."""
         uid = element.uid()
+        tried = self._tried_variants.get(uid, set())
+        if "valid" not in tried and self.get_valid_value_for(element) is not None:
+            return True
+        if not self.pbt_enabled:
+            return False
         field_type = self.classify(element)
         variants = get_test_variants(field_type)
-        tried = self._tried_variants.get(uid, set())
         return any(cat not in tried for _, cat in variants)

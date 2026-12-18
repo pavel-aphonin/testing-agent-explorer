@@ -39,6 +39,7 @@ from typing import Any
 import httpx
 
 from explorer.axe_client import (
+    dismiss_system_alert_once,
     has_loading_indicator,
     screen_fingerprint,
     screen_fingerprint_structural,
@@ -63,6 +64,7 @@ logger = logging.getLogger("explorer.scenario_runner")
 # the bus planner-runner reuses the identical intelligence. Imported
 # under the old private name to keep call sites unchanged.
 from explorer.planning.hints import (  # noqa: E402
+    _is_digit_tap,
     append_pin_submit as _append_pin_submit,
     count_digit_taps as _count_digit_taps,
     credential_routing_hint as _credential_routing_hint_fn,
@@ -252,8 +254,8 @@ class ScenarioRunner:
         # the worker scans element labels/values for to detect "still
         # loading" screens (e.g. "Секундочку, пожалуйста"). All
         # optional; defaults are conservative.
-        settle_timeout_ms: int = 5000,
-        settle_poll_ms: int = 500,
+        settle_timeout_ms: int = 2500,
+        settle_poll_ms: int = 200,
         loading_indicator_keywords: list[str] | None = None,
         # PER-131-lite: thinking-mode passport. Comes from the
         # backend's claim_next, sourced from the LLMModel row. When
@@ -305,18 +307,13 @@ class ScenarioRunner:
         sampling_top_p: float = 0.9,
         sampling_top_k: int | None = None,
         sampling_min_p: float | None = None,
-        # PER-169: episodic memory layer (Graphiti + FalkorDB). When
-        # set, every dispatched action is written into the agent's
-        # knowledge graph (fire-and-forget) and each goal-decide
-        # call queries the graph for relevant past actions to
-        # inject as a memory_block into the prompt. None disables —
-        # the worker falls back to history_block + visited hints
-        # (pre-PER-169 behaviour). One EpisodicMemory instance is
-        # shared across runs; group_id scoping inside the wrapper
-        # isolates each run+goal.
         memory: Any | None = None,
+        app_bundle_id: str | None = None,
+        graph_recorder: Callable[..., Awaitable[None]] | None = None,
     ) -> None:
         self.controller = controller
+        self._app_bundle_id = (app_bundle_id or "").strip() or None
+        self.graph_recorder = graph_recorder
         self.scenarios = scenarios or []
         self.test_data = test_data or {}
         self.event_callback = event_callback
@@ -341,6 +338,9 @@ class ScenarioRunner:
         # detects the agent is stuck, to produce a specific «try this
         # instead» recommendation. Set externally by the worker.
         self.reflection_agent: Any | None = None
+        # Compact cross-goal memory of distinct screens & key controls visited
+        # earlier in the same scenario session (structural_fp -> human summary).
+        self._session_landmarks: dict[str, str] = {}
         # PER-203 Phase 4: when TA_BUS_MODE=1, the goal loop publishes
         # screen.captured and awaits ground.produced from the bus
         # runners instead of calling _goal_decide + per-action grounding
@@ -374,8 +374,16 @@ class ScenarioRunner:
         #                       to phone logical points by
         #                       ``raw * screen_logical / image_dim``,
         #                       NOT by retina factor.
-        allowed_spaces = {"points", "normalized_1000", "pixels", "image_pixels"}
+        allowed_spaces = {
+            "points",
+            "normalized_1000",
+            "normalized_0_1000",
+            "pixels",
+            "image_pixels",
+        }
         space = (tap_at_coord_space or "points").lower()
+        if space == "normalized_0_1000":
+            space = "normalized_1000"
         self._tap_at_coord_space: str = space if space in allowed_spaces else "points"
         # PER-163 retry: forward to controller.take_screenshot(max_dim=N).
         self._screenshot_max_dim: int | None = (
@@ -395,32 +403,6 @@ class ScenarioRunner:
         )
         # PER-169: episodic memory layer.
         self._memory = memory
-
-    async def _take_screenshot_bytes(self) -> tuple[bytes, int, int]:
-        """PER-164: capture screenshot + return (raw_bytes, width_px, height_px).
-
-        ``controller.take_screenshot`` returns base64-encoded PNG
-        (the chat-LLM wants it that way for image_url inlining).
-        The grounder wants raw bytes so it can do its own encoding,
-        AND when the grounder's coord_space is ``image_pixels``
-        the dispatcher needs the actual image dimensions to scale
-        UI-TARS-style "pixel of the input image" coordinates back
-        to phone logical points. We decode once here and probe
-        PIL for the dims — keeps that knowledge out of the
-        grounder client.
-        """
-        import base64 as _b64
-        import io as _io
-        from PIL import Image as _Image
-        b64 = await self.controller.take_screenshot(
-            max_dim=self._screenshot_max_dim,
-        )
-        if not isinstance(b64, str):
-            raise RuntimeError("take_screenshot returned non-string payload")
-        raw = _b64.b64decode(b64)
-        with _Image.open(_io.BytesIO(raw)) as img:
-            w, h = img.width, img.height
-        return raw, w, h
         # PER-85: cache (screen-fingerprint, description) → (matches, reason)
         # so each unique description is only verified once per visited
         # screen. Reset per scenario in _run_graph.
@@ -454,6 +436,32 @@ class ScenarioRunner:
             "last_action_result": None,
             "last_screen": None,
         }
+
+    async def _take_screenshot_bytes(self) -> tuple[bytes, int, int]:
+        """PER-164: capture screenshot + return (raw_bytes, width_px, height_px).
+
+        ``controller.take_screenshot`` returns base64-encoded PNG
+        (the chat-LLM wants it that way for image_url inlining).
+        The grounder wants raw bytes so it can do its own encoding,
+        AND when the grounder's coord_space is ``image_pixels``
+        the dispatcher needs the actual image dimensions to scale
+        UI-TARS-style "pixel of the input image" coordinates back
+        to phone logical points. We decode once here and probe
+        PIL for the dims — keeps that knowledge out of the
+        grounder client.
+        """
+        import base64 as _b64
+        import io as _io
+        from PIL import Image as _Image
+        b64 = await self.controller.take_screenshot(
+            max_dim=self._screenshot_max_dim,
+        )
+        if not isinstance(b64, str):
+            raise RuntimeError("take_screenshot returned non-string payload")
+        raw = _b64.b64decode(b64)
+        with _Image.open(_io.BytesIO(raw)) as img:
+            w, h = img.width, img.height
+        return raw, w, h
 
     async def run_all(self) -> dict[str, Any]:
         """Execute every scenario in order. Returns a summary dict so
@@ -720,8 +728,20 @@ class ScenarioRunner:
                     completed += 1
                 else:
                     failed += 1
+                    next_edges = edges_from.get(current, [])
+                    has_error_branch = bool(step.get("continue_on_failure")) or any(
+                        (nodes_by_id.get(e.get("target")) or {}).get("type") == "decision"
+                        or ((e.get("data") or {}).get("condition") or "").strip()
+                        for e in next_edges
+                    )
+                    if not has_error_branch:
+                        logger.warning(
+                            "[scenario] prerequisite goal %s failed (%s) with no decision branch — stopping scenario",
+                            current, reason,
+                        )
+                        break
                     logger.warning(
-                        "[scenario] goal %s failed (%s) — continuing",
+                        "[scenario] goal %s failed (%s) — continuing to conditional branch",
                         current, reason,
                     )
                 self._cond_ctx["last_action_result"] = {
@@ -1003,11 +1023,51 @@ class ScenarioRunner:
                 await self._emit(fail_evt)
                 return False, f"screen_mismatch: {reason}"
 
+        _before_step_els: list[dict] | None = None
+        _before_step_shot: str | None = None
+        if self.graph_recorder is not None:
+            try:
+                _before_step_els = await asyncio.wait_for(self.controller.get_ui_elements(), timeout=8)
+            except Exception:
+                _before_step_els = None
+            _ts_fn = getattr(self.controller, "take_screenshot", None)
+            if callable(_ts_fn):
+                try:
+                    _before_step_shot = await asyncio.wait_for(_ts_fn(), timeout=6)
+                except Exception:
+                    _before_step_shot = None
+
         try:
             ok, reason = await self._dispatch(action, label, value)
         except Exception as exc:
             logger.exception("[scenario] step crashed")
             ok, reason = False, f"crash: {exc}"
+
+        if ok and self.graph_recorder is not None:
+            try:
+                _after_els, _ = await self._wait_for_screen_stable()
+                _ts_fn = getattr(self.controller, "take_screenshot", None)
+                _after_shot = await asyncio.wait_for(_ts_fn(), timeout=6) if callable(_ts_fn) else None
+                _raw_val_key = (step.get("value") or "").lower()
+                _safe_val = (
+                    "••••"
+                    if value and any(k in _raw_val_key for k in ("password", "pin", "sms", "secret", "код", "пароль"))
+                    else (value or None)
+                )
+                await self.graph_recorder(
+                    before_elements=_before_step_els,
+                    before_screenshot_b64=_before_step_shot,
+                    action_name=action,
+                    target_label=label,
+                    target_test_id=None,
+                    target_frame=None,
+                    input_value=_safe_val,
+                    after_elements=_after_els,
+                    after_screenshot_b64=_after_shot,
+                    reasoning=f"Шаг сценария: {action} «{label or '—'}»",
+                )
+            except Exception:
+                logger.debug("[scenario] graph_recorder failed on linear step", exc_info=True)
 
         # PER-37: spec verification. Only runs when the action itself
         # succeeded — a tap on a missing button shouldn't ALSO get a
@@ -1149,7 +1209,11 @@ class ScenarioRunner:
     _SCREEN_MATCH_DELAY_SEC = 1.0
 
     async def _verify_screen(
-        self, description: str
+        self,
+        description: str,
+        *,
+        elements: list[dict] | None = None,
+        goal_context: str | None = None,
     ) -> tuple[bool, str]:
         """Ask the LLM whether the current screen matches the user's
         free-form ``description``. Returns (matches, reason).
@@ -1164,48 +1228,47 @@ class ScenarioRunner:
             # ``screen_description`` still run.
             return True, "no LLM configured"
 
-        try:
-            elements = await asyncio.wait_for(
-                self.controller.get_ui_elements(), timeout=10
-            )
-        except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
-            logger.warning("[scenario] get_ui_elements failed: %s", exc)
-            return False, f"could not read screen ({exc})"
+        if elements is None:
+            try:
+                elements = await asyncio.wait_for(
+                    self.controller.get_ui_elements(), timeout=10
+                )
+            except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
+                logger.warning("[scenario] get_ui_elements failed: %s", exc)
+                return False, f"could not read screen ({exc})"
 
-        # Cheap stable fingerprint of the visible screen state. Order
-        # of elements typically reflects render order, which we keep.
-        fingerprint = "|".join(
-            f"{(getattr(el, 'kind', None) or '?')}:{(el.get('label') if isinstance(el, dict) else getattr(el, 'label', '')) or ''}"
-            for el in elements[:50]
-        )
-        cached = self._screen_match_cache.get((fingerprint, description))
+        fingerprint = screen_fingerprint(elements)
+        cache_key = (fingerprint, f"{goal_context or ''}||{description}")
+        cached = self._screen_match_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        prompt_lines = ["Текущий экран:"]
-        for i, el in enumerate(elements[:25]):
-            if isinstance(el, dict):
-                label = el.get("label") or "(без подписи)"
-                kind = el.get("kind") or "element"
-            else:
-                label = getattr(el, "label", "") or "(без подписи)"
-                kind = getattr(el, "kind", "element")
-                if hasattr(kind, "value"):
-                    kind = kind.value
-            prompt_lines.append(f"  {i + 1}. [{kind}] {label}")
-        if len(elements) > 25:
-            prompt_lines.append(f"  …и ещё {len(elements) - 25}.")
-        prompt_lines.append("")
-        prompt_lines.append(f'Ожидание пользователя: "{description}"')
+        elements_block_clean, _ = build_elements_block(elements)
+        prompt_lines = ["Текущий экран (элементы):", elements_block_clean, ""]
+        if goal_context:
+            prompt_lines.append(f'Выполняемая цель шага: "{goal_context}"')
+        prompt_lines.append(f'Ожидаемый результат: "{description}"')
         prompt_lines.append(
-            'Это тот же экран? Ответь строго в формате: первая строка "yes" или "no", '
-            "вторая строка — короткое объяснение (не больше одного предложения, любой язык)."
+            "Выполнен ли «Ожидаемый результат» на текущем экране?\n"
+            "Правила:\n"
+            '- Ответь "yes" ТОЛЬКО если описанное в «Ожидаемый результат» УЖЕ открыто/достигнуто на текущем экране.\n'
+            '- ВАЖНО (авторизация / запуск из слепка сессии): если цель шага — авторизация/вход, а «Ожидаемый результат» — увидеть имя пользователя или личный кабинет, '
+            'и на текущем экране УЖЕ открыт авторизованный кабинет (видно имя пользователя даже на кнопке профиля вроде «Иван, профиль» или «Иван Иванов», счета или нижние вкладки «Главный» / «Платежи», без формы логина) — '
+            'сразу ответь "yes" (повторно искать форму входа не требуется!).\n'
+            "- ВАЖНО (открытие экрана): если «Ожидаемый результат» требует ТОЛЬКО навигационного ОТКРЫТИЯ экрана или раздела без совершения операции (например, «Открылся экран перевода между своими счетами»), "
+            'то как только заголовок `[Heading]` этого экрана и его поля уже отображаются на экране — ответь "yes" (даже если в поле суммы пока стоит `0 ₽` и поля ещё не заполнены!). '
+            'Отвечай "no" только если мы всё ещё на предыдущем экране меню, где название целевого раздела видно лишь на кнопке `[Button]` перехода в этот раздел.\n'
+            "- КРИТИЧЕСКИ ВАЖНО (выполнение / отправка / инициирование операции): если «Ожидаемый результат» содержит глаголы или существительные совершённого действия "
+            "(например, «перевод выполнен», «перевод инициирован / отправлен / подтверждён», «сумма переведена», «суммы на счетах изменились», «объект создан / сохранён») — "
+            'пустая или ещё не отправленная форма ввода (экран «Между счетами» с полями выбора счёта или суммой `0 ₽` / до нажатия «Перевести») КАТЕГОРИЧЕСКИ НЕ подходит (обязательно отвечай "no"!). '
+            'Отвечай "yes" ТОЛЬКО когда виден экран подтверждения успешной операции (чек / «Перевод выполнен») либо реально изменившиеся балансы счетов!\n'
+            '- Ответь "no", если мы всё ещё на предыдущем/промежуточном шаге и «Ожидаемый результат» пока не наступил.\n'
+            'Формат ответа строго: первая строка "yes" или "no", вторая строка — одно короткое предложение-объяснение на русском.'
         )
         user_prompt = "\n".join(prompt_lines)
         system_prompt = (
-            "Ты помогаешь автотесту проверять, что приложение находится на ожидаемом "
-            "экране. Сравнивай по смыслу, а не по точному совпадению слов. Имена "
-            "элементов могут быть на разных языках. Отвечай кратко."
+            "Ты проверяешь для автотеста, соответствует ли текущий экран ожидаемому результату шага. "
+            "Оценивай объективно по списку элементов экрана, без лишнего скептицизма. Отвечай кратко."
         )
 
         try:
@@ -1226,8 +1289,14 @@ class ScenarioRunner:
         verdict_raw = parts[0].lower().rstrip(".:")
         matches = verdict_raw.startswith("yes") or verdict_raw.startswith("да")
         reason = " ".join(parts[1:])[:200] or parts[0][:200]
+        logger.info(
+            "[verify_screen] matches=%s expected=%r reason=%r",
+            matches,
+            description[:70],
+            reason[:140],
+        )
         result = (matches, reason)
-        self._screen_match_cache[(fingerprint, description)] = result
+        self._screen_match_cache[cache_key] = result
         return result
 
     async def _quick_ax_snapshot(self) -> list[dict] | None:
@@ -1286,10 +1355,19 @@ class ScenarioRunner:
         # We need at least two polls separated by poll_ms to declare
         # stability; loop budget is timeout_ms / poll_ms iterations.
         iterations = max(2, int(timeout_ms / poll_ms))
-        for _ in range(iterations):
+        dismissed_alerts = 0
+        from inspect import signature as _get_ui_sig
+        try:
+            _accepts_web = "web" in _get_ui_sig(self.controller.get_ui_elements).parameters
+        except (TypeError, ValueError):
+            _accepts_web = False
+        for _ in range(iterations + 4):
             try:
                 elements = await asyncio.wait_for(
-                    self.controller.get_ui_elements(), timeout=10
+                    self.controller.get_ui_elements(web=False)
+                    if _accepts_web
+                    else self.controller.get_ui_elements(),
+                    timeout=10,
                 )
             except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
                 logger.warning("[settle] get_ui_elements failed: %s", exc)
@@ -1297,18 +1375,77 @@ class ScenarioRunner:
                     return elements, False
                 await asyncio.sleep(poll_ms / 1000.0)
                 continue
+            if dismissed_alerts < 4 and await dismiss_system_alert_once(self.controller, elements):
+                dismissed_alerts += 1
+                last_fingerprint = None
+                deadline = max(deadline, asyncio.get_event_loop().time() + 3.0)
+                await asyncio.sleep(1.2)
+                continue
             fp = screen_fingerprint(elements)
             loading = has_loading_indicator(elements, self._loading_keywords)
             if last_fingerprint == fp and not loading:
+                if _accepts_web:
+                    try:
+                        elements = await asyncio.wait_for(
+                            self.controller.get_ui_elements(web=True), timeout=10
+                        )
+                    except (asyncio.TimeoutError, Exception):
+                        pass
+                    # If the screen is an empty navigation shell (only 'backButton' / 'Назад'
+                    # and zero other interactive controls), give the embedded WebView / async
+                    # network page up to ~5s to populate its DOM before handing a blank shell to LLM.
+                    def _is_bare_back_shell(els: list[dict]) -> bool:
+                        if not els:
+                            return False
+                        non_back_ctrl = 0
+                        has_back = False
+                        for _el in els:
+                            if not isinstance(_el, dict) or _el.get("obscured"):
+                                continue
+                            _k = str(_el.get("kind") or _el.get("type") or "").lower()
+                            _id = str(_el.get("id") or _el.get("test_id") or "").lower()
+                            _lb = str(_el.get("label") or "").strip().lower()
+                            if _k in ("textfield", "securetextfield", "textview", "searchfield", "radiobutton", "tab", "cell", "switch", "checkbox"):
+                                non_back_ctrl += 1
+                            elif _k == "button":
+                                if "back" in _id or _lb in ("назад", "back"):
+                                    has_back = True
+                                else:
+                                    non_back_ctrl += 1
+                        return has_back and non_back_ctrl == 0
+
+                    if _is_bare_back_shell(elements):
+                        from explorer import web_content as _wc
+                        for _w_try in range(6):
+                            await asyncio.sleep(0.85)
+                            try:
+                                _wc.forget(getattr(self.controller, "_udid", ""))
+                                elements = await asyncio.wait_for(
+                                    self.controller.get_ui_elements(web=True), timeout=10
+                                )
+                            except (asyncio.TimeoutError, Exception):
+                                break
+                            if not _is_bare_back_shell(elements):
+                                break
                 return elements, True
             last_fingerprint = fp
             if asyncio.get_event_loop().time() >= deadline:
-                # Timed out — return whatever we have so the caller
-                # can still act, but flag instability so it can
-                # downgrade its confidence (e.g. nudge the LLM toward
-                # ``wait``).
+                if _accepts_web:
+                    try:
+                        elements = await asyncio.wait_for(
+                            self.controller.get_ui_elements(web=True), timeout=10
+                        )
+                    except (asyncio.TimeoutError, Exception):
+                        pass
                 return elements, False
             await asyncio.sleep(poll_ms / 1000.0)
+        if _accepts_web:
+            try:
+                elements = await asyncio.wait_for(
+                    self.controller.get_ui_elements(web=True), timeout=10
+                )
+            except (asyncio.TimeoutError, Exception):
+                pass
         return elements, False
 
     async def _check_screen_with_retries(
@@ -1335,6 +1472,59 @@ class ScenarioRunner:
             "reason": last_reason,
         })
         return False, last_reason
+
+    def _record_session_landmark(self, structural_fp: str, elements: list[dict[str, Any]]) -> None:
+        """Record a compact summary of the current screen's title and top controls for cross-goal planning."""
+        if not structural_fp or not elements:
+            return
+        title = ""
+        priority_labels: list[str] = []
+        regular_labels: list[str] = []
+        seen_lbls: set[str] = set()
+        _HIGH_SIGNAL_KW = (
+            "нов", "открыт", "созда", "добав", "оформ", "все мои",
+            "продукт", "счёт", "счет", "перевод", "платеж", "между",
+            "главн",
+        )
+        for el in elements:
+            if not isinstance(el, dict) or el.get("obscured"):
+                continue
+            kind = str(el.get("type") or el.get("kind") or "").lower()
+            lbl = str(el.get("label") or "").strip()
+            val = str(el.get("value") or "").strip()
+            if not lbl:
+                continue
+            if not title and kind == "heading" and len(lbl) <= 50:
+                title = lbl
+            if not title and kind in ("radiobutton", "tab") and val == "1":
+                title = lbl
+            if kind in ("button", "radiobutton", "tab", "cell") and len(lbl) <= 56:
+                norm = " ".join(lbl.split())
+                if norm in seen_lbls:
+                    continue
+                seen_lbls.add(norm)
+                fr = el.get("frame") or {}
+                try:
+                    ey = float((fr.get("y", 0) if isinstance(fr, dict) else 0) or 0)
+                except (TypeError, ValueError):
+                    ey = 0.0
+                low = norm.lower()
+                if kind in ("radiobutton", "tab") or any(k in low for k in _HIGH_SIGNAL_KW):
+                    priority_labels.append(norm)
+                elif -20.0 <= ey <= 920.0:
+                    regular_labels.append(norm)
+        key_labels = (priority_labels + regular_labels)[:20]
+        if not key_labels and not title:
+            return
+        head = f"Экран «{title or 'Без заголовка'}»"
+        summary = f"{head}: [{', '.join(key_labels)}]"
+        if structural_fp in self._session_landmarks:
+            self._session_landmarks[structural_fp] = summary
+        else:
+            if len(self._session_landmarks) >= 12:
+                oldest = next(iter(self._session_landmarks))
+                self._session_landmarks.pop(oldest, None)
+            self._session_landmarks[structural_fp] = summary
 
     # ─────────────────────────────────────── PER-110: goal node loop
 
@@ -1374,9 +1564,16 @@ class ScenarioRunner:
         actions emit ``scenario.goal_action`` events for the UI's
         verbose log view.
         """
-        description = _substitute_test_data(
-            (data.get("description") or "").strip(), self.test_data
+        raw_goal_template = (data.get("description") or "").strip()
+        description = _substitute_test_data(raw_goal_template, self.test_data)
+        from explorer.planning.subgoals import (
+            SubGoal,
+            has_composite_or_conditional_clauses,
+            plan_subgoals,
         )
+        from explorer.semantic_cache import get_semantic_cache, normalize_goal_signature
+        _sem_cache = get_semantic_cache()
+        _goal_cache_sig = normalize_goal_signature(raw_goal_template, set(self.test_data.keys()))
         expected = (data.get("expected_outcome") or "").strip()
         try:
             max_steps = int(data.get("max_steps") or self._GOAL_DEFAULT_MAX_STEPS)
@@ -1517,6 +1714,14 @@ class ScenarioRunner:
         # element id on it), we synthesize a ``back`` so the agent
         # leaves rather than spamming the LLM for "one more action".
         visited_actions: dict[str, set[tuple[str, str | None]]] = {}
+        noop_elements_by_fp: dict[str, set[str]] = {}
+        noop_scroll_fps: set[str] = set()
+        scroll_count_by_fp: dict[str, int] = {}
+        last_tap_target: tuple[str, str] | None = None
+        last_tap_struct: tuple[str, str, bool] | None = None
+        last_forward_transition: tuple[str, str, str] | None = None
+        prev_structural_fp: str | None = None
+        last_scroll_fp: str | None = None
         seen_fingerprints: set[str] = set()
         plateau_window: deque[str] = deque(maxlen=10)
         backtrack_stack: list[str] = []
@@ -1529,53 +1734,137 @@ class ScenarioRunner:
         # The outer while replaces the old fixed-range for-loop so we
         # can advance the counter from the inner batch loop too.
         inner_step = 0
+        skipped_budget = 0
+        empty_ax_streak = 0
+        hang_relaunches = 0
+        _outcome_pre_verified = False
+        _pending_graph_tx: dict[str, Any] | None = None
+        _goal_trace_candidates: list[tuple[str, list[dict[str, Any]]]] = []
+        _last_step_from_cache: tuple[str, str] | None = None
+        _last_subgoal_sig: str | None = None
+        _subgoal_queue: deque[SubGoal] = deque()
+        _subgoal_total = 0
+        _subgoal_idx = 0
+        _subgoal_checked_initial = False
+        _subgoal_picker_rechecked = False
+        _subgoal_replanned_on_stall = False
+        _is_conditional_goal = has_composite_or_conditional_clauses(description)
+        _premature_done_rejections = 0
+        _verified_content_fps: set[str] = set()
+
+        async def _advance_subgoal_or_finish(verdict_reason: str) -> bool:
+            """Pop completed sub-goal. Returns True if more sub-goals remain."""
+            nonlocal _subgoal_idx, _last_subgoal_sig, last_tap_target, last_tap_struct, last_forward_transition, prev_structural_fp, last_scroll_fp
+            if not _subgoal_queue:
+                return False
+            finished_sg = _subgoal_queue.popleft()
+            _last_subgoal_sig = normalize_goal_signature(finished_sg.goal, set(self.test_data.keys()))
+            if not _subgoal_queue:
+                history.append(
+                    f"(система) ✓ Финальная подцель {_subgoal_idx}/{_subgoal_total} "
+                    f"«{finished_sg.title}» выполнена ({verdict_reason})"
+                )
+                return False
+            prev_idx = _subgoal_idx
+            _subgoal_idx += 1
+            next_sg = _subgoal_queue[0]
+            # Clear per-phase screen/action loop trackers so returning to hubs
+            # (e.g. Главный -> Платежи -> Между счетами after creating an account)
+            # is treated as fresh progress for the new sub-goal.
+            plateau_window.clear()
+            oscillation_window.clear()
+            recent_attempts.clear()
+            visited_actions.clear()
+            noop_elements_by_fp.clear()
+            noop_scroll_fps.clear()
+            scroll_count_by_fp.clear()
+            last_tap_target = None
+            last_tap_struct = None
+            last_forward_transition = None
+            prev_structural_fp = None
+            last_scroll_fp = None
+            seen_fingerprints.clear()
+            _verified_content_fps.clear()
+            if _goal_trace_candidates:
+                _prev_sig = normalize_goal_signature(finished_sg.goal, set(self.test_data.keys()))
+                await _sem_cache.commit_goal_trace(_prev_sig, list(_goal_trace_candidates))
+                _goal_trace_candidates.clear()
+            history.append(
+                f"(система) ✓ Подцель {prev_idx}/{_subgoal_total} «{finished_sg.title}» "
+                f"выполнена ({verdict_reason}). Переходим к подцели {_subgoal_idx}/{_subgoal_total}: "
+                f"«{next_sg.title}» — {next_sg.goal}"
+            )
+            await self._emit({
+                "type": "scenario.goal_action",
+                "scenario_id": scenario_id,
+                "step_idx": step_idx,
+                "node_id": node_id,
+                "inner_step": inner_step,
+                "action": "subgoal_completed",
+                "element_label": f"Подцель {prev_idx}/{_subgoal_total}: {finished_sg.title}"[:120],
+                "value_source": "none",
+                "reasoning": f"Далее ({_subgoal_idx}/{_subgoal_total}): {next_sg.title}"[:300],
+            })
+            return True
         # Signal from the inner per-item loop that the outer loop must
         # terminate (anti-loop break, max_steps hit, etc.). We can't
         # use plain ``break`` because it only exits the inner ``for``.
         outer_break = False
         while inner_step < max_steps:
-            # 1. Read the current screen. Both representations matter:
-            #   - AXe accessibility dump → element_id enum + the text
-            #     description the LLM uses to ground its decision
-            #   - screenshot PNG → vision input. PER-119 confirmed
-            #     that without the rendered screen Gemma 4 can't tell
-            #     a PIN-entry screen from a login screen when both
-            #     have a button labelled "Войти". A 440×956 q4 vision
-            #     encoder costs ~256 tokens — cheap at goal-node cadence.
-            #
-            # PER-127: replace the flat ``asyncio.sleep(_ACTION_SETTLE_SEC)``
-            # with a screen-stability poll. The poll returns as soon as
-            # two consecutive AXe snapshots match AND no loading
-            # keywords are visible, or when settle_timeout_ms is hit
-            # (whichever first). When the screen times out without
-            # stabilising, we still proceed — but log a warning and
-            # tell the LLM via history so it can choose `wait`.
             elements, stable = await self._wait_for_screen_stable()
             if not elements:
+                empty_ax_streak += 1
                 last_reason = "get_ui_elements failed (empty after settle)"
+                if (
+                    empty_ax_streak >= 2
+                    and hang_relaunches < 2
+                    and self._app_bundle_id
+                    and hasattr(self.controller, "terminate_app")
+                    and hasattr(self.controller, "launch_app")
+                ):
+                    hang_relaunches += 1
+                    empty_ax_streak = 0
+                    logger.warning(
+                        "[goal] UI freeze / unresponsive AX tree detected for %s — relaunching app (%d/2)",
+                        self._app_bundle_id,
+                        hang_relaunches,
+                    )
+                    if self.event_callback is not None:
+                        try:
+                            await self.event_callback({
+                                "type": "log",
+                                "step_idx": 0,
+                                "message": (
+                                    f"⚠️ Обнаружено зависание главного потока приложения "
+                                    f"({self._app_bundle_id}) — автоматически перезапускаем приложение…"
+                                ),
+                            })
+                        except Exception:
+                            pass
+                    try:
+                        await self.controller.terminate_app(self._app_bundle_id)
+                        await asyncio.sleep(0.6)
+                        await self.controller.launch_app(self._app_bundle_id)
+                        await asyncio.sleep(3.0)
+                    except Exception:
+                        logger.exception("[goal] app relaunch after UI freeze failed")
+                    continue
+                if empty_ax_streak >= 4:
+                    logger.error("[goal] AX tree remained unresponsive after retries; aborting goal")
+                    break
                 continue
+            empty_ax_streak = 0
             if not stable:
                 logger.warning(
                     "[goal] screen did not stabilise within %d ms at step %d; "
                     "proceeding anyway",
                     self._settle_timeout_ms, inner_step,
                 )
-                # Hint the LLM that the screen is mid-transition so
-                # it can pick `wait` rather than try to interact with
-                # a half-rendered view. The history block is part of
-                # every goal-decide prompt, so the model sees this
-                # on the next turn.
-                history.append(
-                    "(система) экран ещё грузится — стоит дать ему время или "
-                    "выбрать действие `wait`",
-                )
 
             # PER-128: compare the current fingerprint against the
-            # one we saw before the previous action. If they match,
-            # the last tap/input did NOT change the screen — the LLM
-            # would otherwise be tempted to repeat it. We rewrite
-            # the most recent history entry to flag this so it shows
-            # up in the next goal-decide prompt.
+            # one we saw before the previous action BEFORE appending any
+            # `(система)` settle warning to `history` so `history[-1]`
+            # still points at the last dispatched action!
             current_fingerprint = screen_fingerprint(elements)
             if (
                 last_pre_fingerprint is not None
@@ -1586,6 +1875,24 @@ class ScenarioRunner:
                 history[-1] = history[-1].replace(
                     "[OK]", "[OK, но экран не изменился]"
                 )
+                if last_tap_target is not None:
+                    noop_elements_by_fp.setdefault(last_tap_target[0], set()).add(last_tap_target[1])
+                if last_scroll_fp is not None:
+                    noop_scroll_fps.add(last_scroll_fp)
+                if _last_step_from_cache:
+                    logger.info("[semantic-cache] cached decision did not change screen; invalidating %s", _last_step_from_cache[1][:12])
+                    await _sem_cache.invalidate_goal_decision(_last_step_from_cache[0], _last_step_from_cache[1])
+                    _last_step_from_cache = None
+            if not stable:
+                history.append(
+                    "(система) экран ещё грузится — стоит дать ему время или "
+                    "выбрать действие `wait`",
+                )
+            last_tap_target = None
+            last_tap_struct = None
+            last_forward_transition = None
+            prev_structural_fp = None
+            last_scroll_fp = None
             last_pre_fingerprint = current_fingerprint
 
             # PER-161: structural fingerprint (label-free) for
@@ -1594,6 +1901,30 @@ class ScenarioRunner:
             # that bump screen_fingerprint without us really being on
             # a new screen — structural ignores those.
             structural_fp = screen_fingerprint_structural(elements)
+            if (
+                last_forward_transition is not None
+                and prev_structural_fp == last_forward_transition[2]
+                and structural_fp == last_forward_transition[0]
+            ):
+                _orig_fp, _orig_elem, _dest_fp = last_forward_transition
+                noop_elements_by_fp.setdefault(_orig_fp, set()).add(_orig_elem)
+                logger.info(
+                    "[goal] dead-end backtrack %s -> %s -> %s: excluding %s on origin screen for current sub-goal",
+                    _orig_fp[:12],
+                    _dest_fp[:12],
+                    structural_fp[:12],
+                    _orig_elem,
+                )
+                last_forward_transition = None
+            elif last_tap_struct is not None:
+                _t_fp, _t_elem, _t_escape = last_tap_struct
+                if structural_fp != _t_fp and not _t_escape:
+                    last_forward_transition = (_t_fp, _t_elem, structural_fp)
+                elif structural_fp != _t_fp:
+                    last_forward_transition = None
+            last_tap_struct = None
+            prev_structural_fp = structural_fp
+            self._record_session_landmark(structural_fp, elements)
             is_new_screen = structural_fp not in seen_fingerprints
             seen_fingerprints.add(structural_fp)
             # plateau_window records True for "a screen we'd never
@@ -1603,6 +1934,51 @@ class ScenarioRunner:
             plateau_window.append(structural_fp if is_new_screen else None)
             if not backtrack_stack or backtrack_stack[-1] != structural_fp:
                 backtrack_stack.append(structural_fp)
+
+            # Dynamic recovery sub-goal decomposition if the agent stalls for 4
+            # consecutive steps on the same screens before the 10-step plateau abort.
+            if (
+                mode != "explore"
+                and not _subgoal_queue
+                and not _subgoal_replanned_on_stall
+                and len(plateau_window) >= 4
+                and all(entry is None for entry in list(plateau_window)[-4:])
+            ):
+                _subgoal_replanned_on_stall = True
+                _sgs, _sg_why = await plan_subgoals(
+                    llm_client=self.llm_client,
+                    parent_goal=description,
+                    parent_expected_outcome=expected,
+                    elements=elements,
+                    stuck_history=history[-6:],
+                    supports_json_schema=self._supports_json_schema,
+                    known_app_screens=list(self._session_landmarks.values()),
+                )
+                if len(_sgs) >= 2:
+                    _subgoal_queue.extend(_sgs)
+                    _subgoal_total = len(_sgs)
+                    _subgoal_idx = 1
+                    max_steps = min(55, max(max_steps, inner_step + len(_sgs) * 14))
+                    plateau_window.clear()
+                    oscillation_window.clear()
+                    recent_attempts.clear()
+                    visited_actions.clear()
+                    seen_fingerprints.clear()
+                    seen_fingerprints.add(structural_fp)
+                    plateau_window.append(structural_fp)
+                    _titles = " → ".join(sg.title for sg in _sgs)
+                    logger.info("[subgoals] stall recovery decomposed into %d sub-goals: %s", len(_sgs), _titles)
+                    await self._emit({
+                        "type": "scenario.goal_action",
+                        "scenario_id": scenario_id,
+                        "step_idx": step_idx,
+                        "node_id": node_id,
+                        "inner_step": inner_step,
+                        "action": "subgoal_plan",
+                        "element_label": f"Декомпозиция ({len(_sgs)} фазы): {_titles}"[:120],
+                        "value_source": "none",
+                        "reasoning": _sg_why[:300],
+                    })
 
             # Plateau guard. Cheap, runs every step. The 10-step
             # window mirrors the LLMDroid paper's escalation
@@ -1626,19 +2002,8 @@ class ScenarioRunner:
 
             screenshot_b64: str | None = None
             take_screenshot_fn = getattr(self.controller, "take_screenshot", None)
-            # PER-138: skip the screenshot entirely when the model's
-            # capability passport says it can't accept an image
-            # content block. Saves a controller call + saves wasted
-            # tokens on text-only models like Nemotron.
-            if self._supports_multimodal_image and callable(take_screenshot_fn):
+            if (self._supports_multimodal_image or self.graph_recorder is not None) and callable(take_screenshot_fn):
                 try:
-                    # PER-163 retry: pass max_dim when the model wants
-                    # near-native pixel detail. Probe the controller's
-                    # signature first so FakeController in tests (no
-                    # max_dim kwarg) still works. Accept either an
-                    # explicit ``max_dim`` parameter or a ``**kwargs``
-                    # catch-all (the AXe controller has the explicit
-                    # param; recording fakes use **kwargs).
                     shot_kwargs: dict[str, int] = {}
                     if self._screenshot_max_dim:
                         from inspect import signature as _sig, Parameter
@@ -1652,23 +2017,148 @@ class ScenarioRunner:
                                 )
                             )
                             if accepts_max_dim:
-                                shot_kwargs["max_dim"] = self._screenshot_max_dim
+                                shot_kwargs["max_dim"] = min(self._screenshot_max_dim, 768)
+                        except (TypeError, ValueError):
+                            pass
+                    else:
+                        from inspect import signature as _sig2, Parameter as _Param2
+                        try:
+                            _p2 = _sig2(take_screenshot_fn).parameters
+                            if "max_dim" in _p2 or any(p.kind == _Param2.VAR_KEYWORD for p in _p2.values()):
+                                shot_kwargs["max_dim"] = 768
                         except (TypeError, ValueError):
                             pass
                     screenshot_b64 = await asyncio.wait_for(
                         take_screenshot_fn(**shot_kwargs), timeout=10
                     )
                 except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
-                    # Vision input is best-effort: a flaky screenshot
-                    # shouldn't poison a goal step. Log it and fall
-                    # through to text-only — the LLM still has the
-                    # accessibility dump to work from.
                     logger.warning(
                         "[goal] take_screenshot failed (step %d): %s; "
                         "decision will be text-only",
                         inner_step, exc,
                     )
                     screenshot_b64 = None
+
+            if _pending_graph_tx is not None and self.graph_recorder is not None:
+                _tx = _pending_graph_tx
+                _pending_graph_tx = None
+                try:
+                    await self.graph_recorder(
+                        **_tx,
+                        after_elements=elements,
+                        after_screenshot_b64=screenshot_b64,
+                    )
+                except Exception:
+                    logger.debug("[goal] graph_recorder flush failed", exc_info=True)
+
+            if (
+                mode != "explore"
+                and not _subgoal_queue
+                and _is_conditional_goal
+                and (
+                    not _subgoal_checked_initial
+                    or (
+                        not _subgoal_picker_rechecked
+                        and 1 <= inner_step <= 4
+                        and is_new_screen
+                    )
+                )
+            ):
+                if _subgoal_checked_initial:
+                    _subgoal_picker_rechecked = True
+                _subgoal_checked_initial = True
+                _sgs0, _sg_why0 = await plan_subgoals(
+                    llm_client=self.llm_client,
+                    parent_goal=description,
+                    parent_expected_outcome=expected,
+                    elements=elements,
+                    stuck_history=history[-4:] if history else None,
+                    supports_json_schema=self._supports_json_schema,
+                    screenshot_b64=screenshot_b64 if self._supports_multimodal_image else None,
+                    known_app_screens=list(self._session_landmarks.values()),
+                )
+                if len(_sgs0) >= 2:
+                    _subgoal_queue.extend(_sgs0)
+                    _subgoal_total = len(_sgs0)
+                    _subgoal_idx = 1
+                    max_steps = min(55, max(max_steps, len(_sgs0) * 14))
+                    if inner_step >= 1:
+                        plateau_window.clear()
+                        oscillation_window.clear()
+                        recent_attempts.clear()
+                        visited_actions.clear()
+                        seen_fingerprints.clear()
+                        seen_fingerprints.add(structural_fp)
+                        plateau_window.append(structural_fp)
+                    _titles0 = " → ".join(sg.title for sg in _sgs0)
+                    logger.info("[subgoals] decomposed composite goal into %d sub-goals: %s", len(_sgs0), _titles0)
+                    for _sgi, _sg_obj in enumerate(_sgs0, start=1):
+                        logger.info(
+                            "[subgoals]   #%d %s | goal=%r | expected=%r",
+                            _sgi,
+                            _sg_obj.title,
+                            _sg_obj.goal,
+                            _sg_obj.expected_outcome,
+                        )
+                    await self._emit({
+                        "type": "scenario.goal_action",
+                        "scenario_id": scenario_id,
+                        "step_idx": step_idx,
+                        "node_id": node_id,
+                        "inner_step": inner_step,
+                        "action": "subgoal_plan",
+                        "element_label": f"План ({len(_sgs0)} подцели): {_titles0}"[:120],
+                        "value_source": "none",
+                        "reasoning": _sg_why0[:300],
+                    })
+
+            if _subgoal_queue:
+                _cur_sg = _subgoal_queue[0]
+                _active_goal_text = (
+                    f"[Подцель {_subgoal_idx}/{_subgoal_total}: {_cur_sg.title}] "
+                    f"{_cur_sg.goal}\n(Контекст общей цели: {description})"
+                )
+                _active_expected = _cur_sg.expected_outcome
+                _active_success_criteria = _cur_sg.expected_outcome or success_criteria
+                _active_cache_sig = normalize_goal_signature(_cur_sg.goal, set(self.test_data.keys()))
+            else:
+                _active_goal_text = goal_text
+                _active_expected = expected
+                _active_success_criteria = success_criteria
+                _active_cache_sig = _goal_cache_sig
+
+            if (
+                mode != "explore"
+                and _active_expected
+                and (inner_step >= 1 or (not _is_conditional_goal and not _subgoal_queue))
+                and current_fingerprint not in _verified_content_fps
+            ):
+                _verified_content_fps.add(current_fingerprint)
+                _ok_pre, _why_pre = await self._verify_screen(
+                    _active_expected, elements=elements, goal_context=_active_goal_text
+                )
+                if _ok_pre:
+                    if await _advance_subgoal_or_finish(_why_pre):
+                        continue
+                    logger.info(
+                        "[goal] expected_outcome satisfied on arrival at new screen (step=%d): %s",
+                        inner_step, _why_pre,
+                    )
+                    await self._emit({
+                        "type": "scenario.goal_action",
+                        "scenario_id": scenario_id,
+                        "step_idx": step_idx,
+                        "node_id": node_id,
+                        "inner_step": inner_step,
+                        "action": "verify_outcome",
+                        "element_label": expected[:120],
+                        "value_source": "none",
+                        "reasoning": f"Цель достигнута: {_why_pre}",
+                    })
+                    done = True
+                    _outcome_pre_verified = (_active_expected == expected)
+                    last_reason = f"Цель достигнута: {_why_pre}"[:300]
+                    break
 
             # PER-161: assemble a "уже пробовали на этом экране" hint
             # from visited_actions for the current screen. Empty when
@@ -1702,31 +2192,53 @@ class ScenarioRunner:
                     logger.exception("[memory] recall failed (non-fatal)")
                     memory_block = ""
 
-            # 2. Ask the LLM what to do (or whether we're done).
-            # PER-203 Phase 4: in bus mode the plan+ground happens on the
-            # message bus (context→planner→grounder runners), returning a
-            # decision with pre-resolved coords. Sync path unchanged.
-            _decide_kwargs = dict(
-                goal_text=goal_text,
-                mode=mode,
-                success_criteria=success_criteria,
-                elements=elements,
-                history=history,
-                step_idx=inner_step,
-                max_steps=max_steps,
-                system_prompt=system_prompt,
-                user_template=user_template,
-                actions=actions_dict,
-                actions_block=actions_block,
-                test_data_block=test_data_block,
-                screenshot_b64=screenshot_b64,
-                visited_summary=visited_summary,
-                memory_block=memory_block,
-            )
-            if self._bus_mode:
-                decision = await self._bus_goal_decide(**_decide_kwargs)
-            else:
-                decision = await self._goal_decide(**_decide_kwargs)
+            # 2. Check SemanticActionCache first (<5ms), else ask the LLM/Bus.
+            _last_step_from_cache = None
+            decision = None
+            if mode != "explore" and raw_goal_template:
+                decision = await _sem_cache.lookup_goal_decision(
+                    goal_sig=_active_cache_sig,
+                    structural_fp=structural_fp,
+                    elements=elements,
+                    visited_on_screen=visited_actions.get(structural_fp, set()),
+                    available_test_data=self.test_data,
+                )
+                if decision is not None:
+                    _last_step_from_cache = (_active_cache_sig, structural_fp)
+                    logger.info(
+                        "[semantic-cache] HIT for goal=%s screen=%s (%d actions)",
+                        _active_cache_sig[:10],
+                        structural_fp[:12],
+                        len(decision.get("actions") or []),
+                    )
+            if decision is None:
+                _decide_kwargs = dict(
+                    goal_text=_active_goal_text,
+                    mode=mode,
+                    success_criteria=_active_success_criteria,
+                    elements=elements,
+                    history=history,
+                    step_idx=inner_step,
+                    max_steps=max_steps,
+                    system_prompt=system_prompt,
+                    user_template=user_template,
+                    actions=actions_dict,
+                    actions_block=actions_block,
+                    test_data_block=test_data_block,
+                    screenshot_b64=screenshot_b64,
+                    visited_summary=visited_summary,
+                    memory_block=memory_block,
+                    excluded_element_ids=sorted(noop_elements_by_fp.get(structural_fp, ())),
+                    known_app_screens=list(self._session_landmarks.values()),
+                    exclude_scroll=(
+                        structural_fp in noop_scroll_fps
+                        or scroll_count_by_fp.get(structural_fp, 0) >= 2
+                    ),
+                )
+                if self._bus_mode:
+                    decision = await self._bus_goal_decide(**_decide_kwargs)
+                else:
+                    decision = await self._goal_decide(**_decide_kwargs)
             if decision is None:
                 last_reason = "llm_no_decision"
                 break
@@ -1741,9 +2253,24 @@ class ScenarioRunner:
             # the macro detects it and no-ops; sync path gets the submit
             # appended here and grounded inline at dispatch.
             _context_is_pin = bool(decision.get("context_is_pin"))
+            _has_vis_submit = any(
+                isinstance(_e, dict)
+                and (_e.get("kind") or _e.get("type") or "").lower() == "button"
+                and any(
+                    _kw in f"{_e.get('label') or ''} {_e.get('id') or ''}".lower()
+                    for _kw in (
+                        "вперёд", "вперед", "продолж", "войти", "готово",
+                        "подтверд", "сохран", "далее", "submit", "continue",
+                        "next", "done", "save",
+                    )
+                )
+                for _e in elements
+            )
             decision = normalize_decision(decision)
             decision["actions"] = _append_pin_submit(
-                decision.get("actions"), _context_is_pin
+                decision.get("actions"),
+                _context_is_pin,
+                has_visible_submit=_has_vis_submit if elements else None,
             )
             batch_actions = list(decision.get("actions") or [])
 
@@ -1769,9 +2296,51 @@ class ScenarioRunner:
                         "ignoring and continuing"
                     )
                     continue
+                if (
+                    _active_expected
+                    and _premature_done_rejections < 3
+                    and inner_step + 1 < max_steps
+                ):
+                    _ok_done, _why_done = await self._verify_screen(
+                        _active_expected,
+                        elements=elements,
+                        goal_context=_active_goal_text,
+                    )
+                    if not _ok_done:
+                        _premature_done_rejections += 1
+                        inner_step += 1
+                        logger.info(
+                            "[goal] rejecting premature done=true (%d/3): %s",
+                            _premature_done_rejections,
+                            _why_done,
+                        )
+                        history.append(
+                            f"(система) Завершение отклонено (done=true преждевременно): "
+                            f"ожидаемый результат «{_active_expected}» ещё НЕ достигнут на текущем экране — "
+                            f"{_why_done}. Выполни оставшееся действие (например, нажми «ОК» / «Готово» "
+                            f"для закрытия диалога или заверши переход)."
+                        )
+                        continue
+                    _outcome_pre_verified = (_active_expected == expected)
+                _done_reason = (decision.get("reason") or "goal reported as done")[:300]
+                if await _advance_subgoal_or_finish(_done_reason):
+                    _premature_done_rejections = 0
+                    continue
                 done = True
-                last_reason = (decision.get("reason") or "goal reported as done")[:300]
+                last_reason = _done_reason
                 break
+            if not decision.get("done") and not batch_actions:
+                logger.warning(
+                    "[goal] model returned done=false with empty actions=[]; nudging for concrete action"
+                )
+                history.append(
+                    "(система) при done=false массив actions[] не может быть пустым — "
+                    "выбери конкретное действие (или верни done=true, если критерий успеха уже достигнут)"
+                )
+                skipped_budget += 1
+                if skipped_budget > 8:
+                    inner_step += 1
+                continue
 
             # PER-170 inner loop: dispatch each action in the batch
             # without another LLM call. Between items there's no
@@ -1785,16 +2354,61 @@ class ScenarioRunner:
             # a non-field (heading, label, button) — typing there is a
             # silent device no-op that makes the agent loop.
             _editable_by_id: dict[str, bool] = {}
+            _value_by_id: dict[str, str] = {}
+            _kind_by_id: dict[str, str] = {}
+            _enabled_by_id: dict[str, bool] = {}
+            _caption_by_id: dict[str, str] = {}
+            _keypad_digit_btns: dict[str, str] = {}
+            _keypad_clear_id: str | None = None
+            _non_back_interactive_count = 0
+            _screen_text_low = " ".join(
+                f"{_e.get('label') or ''} {_e.get('value') or ''}"
+                for _e in elements
+                if isinstance(_e, dict)
+            ).lower()
+            _is_sms_otp_screen = (
+                "sms_code" in self.test_data
+                and any(
+                    _tok in _screen_text_low
+                    for _tok in ("код из сообщения", "код из смс", "смс-код", "одноразовый код")
+                )
+            )
+            _is_pin_pad_screen = (
+                "pin_code" in self.test_data
+                and any(
+                    _tok in _screen_text_low
+                    for _tok in ("числовой код", "код от 4 до 8 цифр", "повторите код")
+                )
+            )
+            _running_caption = ""
             for _e in elements:
-                if isinstance(_e, dict):
+                if isinstance(_e, dict) and not _e.get("obscured"):
                     _eid = str(
                         _e.get("id") or _e.get("identifier")
                         or _e.get("test_id") or ""
                     )
+                    _ekind = str(_e.get("kind") or _e.get("type") or "").lower()
+                    _elbl = str(_e.get("label") or "").strip()
+                    if _ekind in ("statictext", "heading", "label", "genericelement") and _elbl:
+                        if _elbl.lower() not in ("optional", "необязательно") and len(_elbl) <= 60:
+                            _running_caption = _elbl
+                    if _ekind in ("textfield", "securetextfield", "textview", "searchfield", "radiobutton", "tab", "cell", "switch", "checkbox"):
+                        _non_back_interactive_count += 1
+                    elif _ekind == "button" and not ("back" in _eid.lower() or _elbl.lower() in ("назад", "back")):
+                        _non_back_interactive_count += 1
                     if _eid:
-                        _editable_by_id[_eid] = _is_editable_kind(
-                            _e.get("kind") or _e.get("type")
-                        )
+                        _editable_by_id[_eid] = _is_editable_kind(_ekind)
+                        _value_by_id[_eid] = str(_e.get("value") or "").strip()
+                        _kind_by_id[_eid] = _ekind
+                        _enabled_by_id[_eid] = bool(_e.get("enabled", True))
+                        _caption_by_id[_eid] = _elbl or _running_caption
+                        if _ekind == "button":
+                            if len(_elbl) == 1 and _elbl.isdigit():
+                                _keypad_digit_btns.setdefault(_elbl, _eid)
+                            elif len(_eid) == 1 and _eid.isdigit():
+                                _keypad_digit_btns.setdefault(_eid, _eid)
+                            elif _elbl.lower() == "очистить":
+                                _keypad_clear_id = _eid
 
             for batch_item_idx, action_item in enumerate(batch_actions):
                 if inner_step >= max_steps:
@@ -1849,27 +2463,235 @@ class ScenarioRunner:
                 # (e.g. a Forward tap whose precondition was a digit
                 # tap that just got skipped).
                 skip_reason: str | None = None
+                _pin_secret = str(self.test_data.get("pin_code") or "").strip()
+                _tapping_empty_pin_submit = (
+                    _is_pin_pad_screen
+                    and action == "tap"
+                    and "введено символов" not in _screen_text_low
+                    and any(
+                        _skw in f"{element_id or ''} {label or ''}".lower()
+                        for _skw in ("sohranit", "сохран", "prodolzh", "продолж")
+                    )
+                )
+                _wants_keypad_pin = (
+                    (
+                        action in ("input", "enter_text")
+                        and element_id
+                        and element_id in _editable_by_id
+                        and not _editable_by_id[element_id]
+                        and bool((value or "").strip())
+                        and (value or "").strip().isdigit()
+                    )
+                    or (
+                        _is_pin_pad_screen
+                        and (_is_digit_tap(action_item) or _tapping_empty_pin_submit)
+                        and bool(_pin_secret)
+                        and _pin_secret.isdigit()
+                    )
+                )
+                _target_keypad_digits = (
+                    (value or "").strip()
+                    if (action in ("input", "enter_text") and (value or "").strip().isdigit())
+                    else _pin_secret
+                )
                 if not action:
                     skip_reason = "action is empty"
+                elif (
+                    _wants_keypad_pin
+                    and _target_keypad_digits
+                    and all(_ch in _keypad_digit_btns for _ch in _target_keypad_digits)
+                ):
+                    # PER-175 Platform Adapter: execute the exact PIN digit sequence
+                    # from test_data via native AX keypad buttons (eliminating VLM
+                    # enum-index drift where reasoning says '8' but element_id='1'),
+                    # then press the active submit button ('Продолжить' / 'Сохранить').
+                    _vsrc = value_source if (value_source and value_source != "none") else "test_data.pin_code"
+                    logger.info(
+                        "[adapter] executing exact AX keypad sequence (%d digits via %s)",
+                        len(_target_keypad_digits), _vsrc,
+                    )
+                    if "введено символов" in _screen_text_low and _keypad_clear_id:
+                        await self._dispatch("tap", "Очистить", "", element_id=_keypad_clear_id)
+                        await asyncio.sleep(0.25)
+                    _pad_ok = True
+                    _pad_err: str | None = None
+                    for _d_ch in _target_keypad_digits:
+                        _d_id = _keypad_digit_btns[_d_ch]
+                        _pad_ok, _pad_err = await self._dispatch(
+                            "tap", _d_ch, "", element_id=_d_id
+                        )
+                        if not _pad_ok:
+                            break
+                        await asyncio.sleep(0.2)
+                    _sub_pressed = ""
+                    if _pad_ok:
+                        await asyncio.sleep(0.4)
+                        try:
+                            from inspect import signature as _pad_sig
+                            _pad_els = await (
+                                self.controller.get_ui_elements(web=False)
+                                if "web" in _pad_sig(self.controller.get_ui_elements).parameters
+                                else self.controller.get_ui_elements()
+                            )
+                        except Exception:
+                            _pad_els = []
+                        for _pe in _pad_els or []:
+                            if not isinstance(_pe, dict) or _pe.get("obscured"):
+                                continue
+                            if str(_pe.get("kind") or _pe.get("type") or "").lower() != "button":
+                                continue
+                            _plbl = str(_pe.get("label") or "").strip()
+                            _pid = str(_pe.get("id") or _pe.get("test_id") or "").strip()
+                            if any(
+                                _kw in _plbl.lower()
+                                for _kw in ("продолж", "сохран", "вперёд", "вперед", "войти", "готово")
+                            ):
+                                logger.info("[adapter] tapping keypad submit button %r (%s)", _plbl, _pid)
+                                await self._dispatch("tap", _plbl, "", element_id=_pid or None)
+                                _sub_pressed = f" + «{_plbl}»"
+                                # If this was step 1 of a 2-step PIN setup («Введите код» → «Повторите код»),
+                                # complete the mandatory confirmation entry immediately with the exact same PIN.
+                                if "продолж" in _plbl.lower():
+                                    await asyncio.sleep(1.0)
+                                    try:
+                                        _rep_els = await (
+                                            self.controller.get_ui_elements(web=False)
+                                            if "web" in _pad_sig(self.controller.get_ui_elements).parameters
+                                            else self.controller.get_ui_elements()
+                                        )
+                                    except Exception:
+                                        _rep_els = []
+                                    _rep_txt = " ".join(
+                                        f"{_re.get('label') or ''} {_re.get('value') or ''}"
+                                        for _re in (_rep_els or [])
+                                        if isinstance(_re, dict)
+                                    ).lower()
+                                    if "повторите код" in _rep_txt:
+                                        logger.info("[adapter] detected 'Повторите код' — repeating PIN + 'Сохранить'")
+                                        for _d_ch2 in _target_keypad_digits:
+                                            await self._dispatch("tap", _d_ch2, "", element_id=_keypad_digit_btns[_d_ch2])
+                                            await asyncio.sleep(0.2)
+                                        await asyncio.sleep(0.45)
+                                        try:
+                                            _rep_els2 = await (
+                                                self.controller.get_ui_elements(web=False)
+                                                if "web" in _pad_sig(self.controller.get_ui_elements).parameters
+                                                else self.controller.get_ui_elements()
+                                            )
+                                        except Exception:
+                                            _rep_els2 = []
+                                        for _pe2 in _rep_els2 or []:
+                                            if not isinstance(_pe2, dict) or _pe2.get("obscured"):
+                                                continue
+                                            if str(_pe2.get("kind") or _pe2.get("type") or "").lower() != "button":
+                                                continue
+                                            _plbl2 = str(_pe2.get("label") or "").strip()
+                                            _pid2 = str(_pe2.get("id") or _pe2.get("test_id") or "").strip()
+                                            if any(_kw2 in _plbl2.lower() for _kw2 in ("сохран", "готово", "продолж", "подтверд")):
+                                                logger.info("[adapter] tapping repeat-PIN confirm %r (%s)", _plbl2, _pid2)
+                                                await self._dispatch("tap", _plbl2, "", element_id=_pid2 or None)
+                                                _sub_pressed += f" + повтор PIN + «{_plbl2}»"
+                                                # Dismiss optional post-PIN confirmation modal ("Вы успешно установили секретный код" -> "ОК")
+                                                await asyncio.sleep(1.3)
+                                                try:
+                                                    _post_pin_els = await (
+                                                        self.controller.get_ui_elements(web=False)
+                                                        if "web" in _pad_sig(self.controller.get_ui_elements).parameters
+                                                        else self.controller.get_ui_elements()
+                                                    )
+                                                except Exception:
+                                                    _post_pin_els = []
+                                                for _pe3 in _post_pin_els or []:
+                                                    if not isinstance(_pe3, dict) or _pe3.get("obscured"):
+                                                        continue
+                                                    if str(_pe3.get("kind") or _pe3.get("type") or "").lower() != "button":
+                                                        continue
+                                                    _plbl3 = str(_pe3.get("label") or "").strip()
+                                                    _pid3 = str(_pe3.get("id") or _pe3.get("test_id") or "").strip()
+                                                    if _plbl3.lower() in ("ок", "ok", "готово", "понятно"):
+                                                        logger.info("[adapter] dismissing post-PIN confirmation alert %r (%s)", _plbl3, _pid3)
+                                                        await self._dispatch("tap", _plbl3, "", element_id=_pid3 or None)
+                                                        _sub_pressed += f" + «{_plbl3}»"
+                                                        break
+                                                break
+                                break
+                    await self._emit({
+                        "type": "scenario.goal_action",
+                        "scenario_id": scenario_id,
+                        "step_idx": step_idx,
+                        "node_id": node_id,
+                        "inner_step": inner_step,
+                        "action": "keypad_input",
+                        "element_label": f"Числовой код ({len(_target_keypad_digits)} цифр){_sub_pressed}",
+                        "value_source": _vsrc,
+                        "reasoning": (action_item.get("reasoning") or "")[:300],
+                    })
+                    history.append(
+                        f"keypad_input «Числовой код» ({len(_target_keypad_digits)} цифр via {_vsrc}){_sub_pressed} "
+                        + ("[OK]" if _pad_ok else f"[FAIL: {_pad_err}]")
+                    )
+                    if _pad_ok and self.graph_recorder is not None:
+                        _pending_graph_tx = {
+                            "before_elements": elements,
+                            "before_screenshot_b64": screenshot_b64,
+                            "action_name": "keypad_input",
+                            "target_label": f"Числовой код ({len(_target_keypad_digits)} цифр){_sub_pressed}",
+                            "target_test_id": element_id,
+                            "target_frame": None,
+                            "input_value": "••••",
+                            "reasoning": (action_item.get("reasoning") or "")[:300] or None,
+                        }
+                    last_reason = _pad_err
+                    inner_step += 1
+                    break
                 elif (
                     action in ("input", "enter_text")
                     and element_id
                     and element_id in _editable_by_id
                     and not _editable_by_id[element_id]
                 ):
-                    # PER-205: the model aimed text entry at a non-field
-                    # element (e.g. a heading). Typing there does nothing
-                    # on the device. Skip with explicit feedback so the
-                    # next LLM turn taps a real field / keypad instead of
-                    # silently looping on a no-op. element_id must be in
-                    # the map (i.e. an element actually on this screen) —
-                    # an unknown id falls through to other validators.
                     skip_reason = (
                         f"{action!r} targets element_id={element_id!r}, "
                         f"which is NOT a text field — typing there does "
-                        f"nothing. Tap a text field first, or for an "
-                        f"on-screen keypad use tap_at on the digit/letter "
-                        f"buttons."
+                        f"nothing. Tap a text field first, or tap the digit buttons '0'..'9'."
+                    )
+                elif (
+                    _is_pin_pad_screen
+                    and action == "tap"
+                    and element_id
+                    and _kind_by_id.get(element_id) == "genericelement"
+                ):
+                    skip_reason = (
+                        f"элемент {element_id!r} — это индикатор введённых точек кода, "
+                        f"нажатие на него ничего не делает; нажимай сразу кнопки цифр '0'..'9' "
+                        f"из test_data.pin_code или кнопкy «Продолжить» / «Сохранить»"
+                    )
+                elif (
+                    action in ("input", "enter_text")
+                    and element_id
+                    and (value or "").strip()
+                    and (
+                        _value_by_id.get(element_id) == (value or "").strip()
+                        or (
+                            (value or "").strip().isdigit()
+                            and re.sub(
+                                r"(?:[.,]00)?$",
+                                "",
+                                re.sub(r"[\s\u00a0\u2009₽$€£¥]", "", _value_by_id.get(element_id) or ""),
+                            )
+                            == (value or "").strip()
+                        )
+                    )
+                ):
+                    if hasattr(self.controller, "dismiss_keyboard_if_covering"):
+                        try:
+                            await self.controller.dismiss_keyboard_if_covering()
+                        except Exception:
+                            pass
+                    skip_reason = (
+                        f"в поле {element_id!r} уже введено требуемое значение ({_value_by_id.get(element_id)!r}) — "
+                        f"повторный ввод запрещён; убедись, что выбраны оба счёта/поля, и нажми кнопку подтверждения "
+                        f"(«Перевести» / «Готово» / «Продолжить»)"
                     )
                 elif action in _ELEMENT_TARGETED_ACTIONS and not element_id:
                     skip_reason = (
@@ -1895,6 +2717,115 @@ class ScenarioRunner:
                         f"{action!r} on container element_id={element_id!r} "
                         f"is forbidden — use tap_at with target_description "
                         f"to localise a non-AX button instead"
+                    )
+                elif (
+                    action in ("input", "enter_text")
+                    and str(value_source or "") in (
+                        "test_data.user_login",
+                        "test_data.login",
+                        "test_data.email",
+                        "test_data.password",
+                        "test_data.pin_code",
+                        "test_data.sms_code",
+                    )
+                    and (
+                        "phone" in (element_id or "").lower()
+                        or "телефон" in (label or "").lower()
+                    )
+                ):
+                    skip_reason = (
+                        f"нельзя вводить {value_source} в поле номера телефона "
+                        f"({element_id!r}); для входа по логину открой меню стенда "
+                        f"(«Switch to test») и введи логин в поле «Login»"
+                    )
+                elif (
+                    action in ("input", "enter_text")
+                    and str(value_source or "") in (
+                        "test_data.user_login",
+                        "test_data.login",
+                        "test_data.email",
+                        "test_data.password",
+                        "test_data.pin_code",
+                        "test_data.sms_code",
+                    )
+                    and any(
+                        _hdr in f"{element_id or ''} {label or ''} {_caption_by_id.get(element_id or '', '')}".lower()
+                        for _hdr in ("x-feature-name", "idpl", "feature-name", "custom host")
+                    )
+                ):
+                    skip_reason = (
+                        f"поле {element_id!r} («{_caption_by_id.get(element_id or '', '')}») — технический "
+                        f"заголовок стенда, туда НЕЛЬЗЯ вводить {value_source}! Для входа по логину "
+                        f"используй только поле «Login» и нажми «Готово»"
+                    )
+                elif (
+                    _non_back_interactive_count == 0
+                    and (
+                        action == "back"
+                        or (
+                            action == "tap"
+                            and (
+                                "back" in (element_id or "").lower()
+                                or "назад" in (label or "").lower()
+                            )
+                        )
+                    )
+                    and not (history and history[-1].startswith("wait"))
+                ):
+                    logger.info("[goal] bare navigation shell still loading — waiting 2.5s instead of tapping Back")
+                    await asyncio.sleep(2.5)
+                    history.append("wait «ожидание загрузки WebView/экрана» [OK]")
+                    break
+                elif (
+                    _is_sms_otp_screen
+                    and (
+                        action == "back"
+                        or (
+                            action == "tap"
+                            and (
+                                "back" in (element_id or "").lower()
+                                or "назад" in (label or "").lower()
+                            )
+                        )
+                    )
+                    and not any("test_data.sms_code" in _h for _h in history[-3:])
+                ):
+                    _otp_tf = next(
+                        (_eid for _eid, _ed in _editable_by_id.items() if _ed),
+                        "TextField",
+                    )
+                    skip_reason = (
+                        f"экран «Введите код из сообщения» — это штатный шаг многофакторного "
+                        f"входа! НЕ нажимай «Назад» ({element_id or 'back'}); введи код из СМС "
+                        f"через action='input', element_id={_otp_tf!r}, value_source='test_data.sms_code'"
+                    )
+                elif (
+                    _is_pin_pad_screen
+                    and (
+                        action == "back"
+                        or (
+                            action == "tap"
+                            and any(
+                                _bad in f"{element_id or ''} {label or ''}".lower()
+                                for _bad in ("smenit_tip", "сменить тип", "otmen", "отмен", "switch_to_test", "switch to test")
+                            )
+                        )
+                    )
+                ):
+                    skip_reason = (
+                        "это экран ввода/установки цифрового ПИН-кода! НЕ уходи с него через "
+                        "«Сменить тип пароля» / «Отменить» / «Switch to test» — нажми 4 цифры "
+                        "кода из test_data.pin_code по кнопкам '0'..'9', затем кнопку «Продолжить» или «Сохранить»"
+                    )
+                elif (
+                    action == "tap"
+                    and element_id
+                    and element_id in _enabled_by_id
+                    and not _enabled_by_id[element_id]
+                ):
+                    skip_reason = (
+                        f"кнопка {element_id!r} сейчас неактивна (disabled) — "
+                        f"сначала заполни обязательные поля или введи код на этом экране"
                     )
                 elif action in _COORD_ONLY_ACTIONS:
                     # tap_at: x,y OR target_description. The
@@ -1930,7 +2861,9 @@ class ScenarioRunner:
                         f"[SKIPPED: {skip_reason}]"
                     )
                     last_reason = f"invalid_batch_item: {skip_reason}"
-                    inner_step += 1
+                    skipped_budget += 1
+                    if skipped_budget > 8:
+                        inner_step += 1
                     # Break batch — don't run dependent siblings against
                     # a now-uncertain screen.
                     break
@@ -2005,6 +2938,46 @@ class ScenarioRunner:
                 )
                 history.append(history_line)
                 last_reason = reason
+                if ok and action in ("scroll", "swipe"):
+                    last_scroll_fp = structural_fp
+                    scroll_count_by_fp[structural_fp] = scroll_count_by_fp.get(structural_fp, 0) + 1
+
+                if ok and self.graph_recorder is not None and action != "wait":
+                    if _pending_graph_tx is not None:
+                        # Previous action in the same multi-action batch ran on `elements`;
+                        # replace with the compound batch representation or flush against quick snapshot.
+                        _pending_graph_tx["target_label"] = (
+                            f"{_pending_graph_tx.get('target_label') or ''} → {label or tap_id or element_id or action}"
+                        )[:200]
+                    else:
+                        _is_secret_vs = any(
+                            _sk in str(value_source or "").lower()
+                            for _sk in ("password", "pin", "sms", "secret")
+                        )
+                        _safe_input_val = (
+                            ("••••" if _is_secret_vs else value)
+                            if (action in ("input", "enter_text") and value)
+                            else None
+                        )
+                        _matched_frame = next(
+                            (
+                                _el.get("frame")
+                                for _el in elements
+                                if isinstance(_el, dict)
+                                and str(_el.get("id") or _el.get("test_id") or "") == str(element_id or "")
+                            ),
+                            None,
+                        )
+                        _pending_graph_tx = {
+                            "before_elements": elements,
+                            "before_screenshot_b64": screenshot_b64,
+                            "action_name": action,
+                            "target_label": label or _caption_by_id.get(element_id or "") or tap_id or element_id,
+                            "target_test_id": element_id,
+                            "target_frame": _matched_frame,
+                            "input_value": _safe_input_val,
+                            "reasoning": (action_item.get("reasoning") or "")[:300] or None,
+                        }
 
                 # PER-169: record the action into episodic memory so the
                 # next decision step can recall "you already tapped digit
@@ -2055,6 +3028,33 @@ class ScenarioRunner:
                     visited_actions.setdefault(structural_fp, set()).add(
                         (action, tap_id)
                     )
+                    if action == "tap" and element_id:
+                        last_tap_target = (structural_fp, element_id)
+                        _t_kind = _kind_by_id.get(element_id, "")
+                        _t_lbl = f"{element_id} {label or ''} {_caption_by_id.get(element_id, '')}".lower()
+                        _t_frame = next(
+                            (
+                                _el.get("frame") or {}
+                                for _el in elements
+                                if isinstance(_el, dict)
+                                and str(_el.get("id") or _el.get("test_id") or "") == element_id
+                            ),
+                            {},
+                        )
+                        _ty = float(_t_frame.get("y", 400) or 400)
+                        _tw = float(_t_frame.get("width", 200) or 200)
+                        _is_nav_escape = (
+                            _t_kind in ("radiobutton", "tab")
+                            or _ty >= 775
+                            or (_ty <= 115 and _tw <= 130)
+                            or any(_kw in _t_lbl for _kw in ("back", "назад", "close", "закрыт", "cancel", "отмен"))
+                        )
+                        last_tap_struct = (structural_fp, element_id, _is_nav_escape)
+                    if mode != "explore" and raw_goal_template and action != "wait":
+                        _goal_trace_candidates.append((structural_fp, [dict(action_item)]))
+                elif _last_step_from_cache:
+                    await _sem_cache.invalidate_goal_decision(_last_step_from_cache[0], _last_step_from_cache[1])
+                    _last_step_from_cache = None
 
                 # Anti-loop check #1: if the same (action, element_id,
                 # value_source) failed `recent_attempts.maxlen` times in
@@ -2092,7 +3092,8 @@ class ScenarioRunner:
                 # PER-163: bucket the coord into the tuple so two
                 # tap_ats at meaningfully different points don't look
                 # identical here either.
-                oscillation_window.append((action, tap_id))
+                if not _is_digit_tap(action_item):
+                    oscillation_window.append((action, tap_id))
                 if (
                     len(oscillation_window) == oscillation_window.maxlen
                     and len(set(oscillation_window)) <= 2
@@ -2112,35 +3113,32 @@ class ScenarioRunner:
                     outer_break = True
                     break
 
-                # PER-170: tick the inner-step counter after each
-                # dispatched action — batch of N consumes N steps of
-                # max_steps budget. Outer ``while`` checks the same
-                # counter so we exit cleanly when budget is depleted.
-                inner_step += 1
+                # Consecutive keypad digit taps in one batch (e.g. 4 digits
+                # of a PIN code) count as a single logical step toward
+                # max_steps and should not break mid-code when a PIN-dot
+                # indicator updates its view hierarchy after digit 1.
+                next_is_digit_continuation = (
+                    batch_item_idx + 1 < len(batch_actions)
+                    and _is_digit_tap(action_item)
+                    and _is_digit_tap(batch_actions[batch_item_idx + 1])
+                )
+                if not next_is_digit_continuation:
+                    inner_step += 1
                 await asyncio.sleep(0)
 
-                # PER-170 retry (Codex QA #2): in-batch screen-change
-                # check. If the structural fingerprint of the screen
-                # drifted significantly from the one we read at the
-                # start of the batch, the LLM's plan is operating on
-                # stale assumptions — break and let the next outer
-                # iteration grab a fresh screenshot + replan.
-                #
-                # We only check when there's a next item to dispatch
-                # (last-item break is meaningless), and only for
-                # actions that can plausibly change the screen
-                # (tap / tap_at / input). Navigation actions like
-                # back/swipe always change the screen — that's their
-                # whole point — so for those we trust the model
-                # planned the follow-up correctly.
-                #
-                # The check uses ``_quick_ax_snapshot`` (a single fast
-                # AXe poll, no settle / no screenshot) and compares
-                # the structural fingerprint that already lives at
-                # the top of the outer loop. Skip on failure — the
-                # check is a tripwire, not a hard requirement.
-                if batch_item_idx + 1 < len(batch_actions) and action in (
-                    "tap", "tap_at", "input", "enter_text"
+                if (
+                    _is_sms_otp_screen
+                    and action in ("input", "enter_text")
+                    and ok
+                    and batch_item_idx + 1 < len(batch_actions)
+                ):
+                    logger.info("[batch] multi-cell SMS OTP filled; breaking batch before sibling OTP box")
+                    break
+
+                if (
+                    not next_is_digit_continuation
+                    and batch_item_idx + 1 < len(batch_actions)
+                    and action in ("tap", "tap_at", "input", "enter_text")
                 ):
                     try:
                         snap = await self._quick_ax_snapshot()
@@ -2172,8 +3170,37 @@ class ScenarioRunner:
             # and the goal terminates on max_steps instead, mirroring
             # the pre-PER-170 behaviour exercised by T13.
             if decision.get("done") and mode != "explore":
+                if (
+                    _active_expected
+                    and _premature_done_rejections < 3
+                    and inner_step + 1 < max_steps
+                ):
+                    _post_batch_els, _ = await self._wait_for_screen_stable()
+                    _ok_done2, _why_done2 = await self._verify_screen(
+                        _active_expected,
+                        elements=_post_batch_els or None,
+                        goal_context=_active_goal_text,
+                    )
+                    if not _ok_done2:
+                        _premature_done_rejections += 1
+                        logger.info(
+                            "[goal] rejecting post-batch premature done=true (%d/3): %s",
+                            _premature_done_rejections,
+                            _why_done2,
+                        )
+                        history.append(
+                            f"(система) Завершение отклонено (done=true преждевременно): "
+                            f"ожидаемый результат «{_active_expected}» ещё НЕ достигнут — "
+                            f"{_why_done2}. Продолжи выполнение."
+                        )
+                        continue
+                    _outcome_pre_verified = (_active_expected == expected)
+                _done_reason2 = (decision.get("reason") or "goal reported as done")[:300]
+                if await _advance_subgoal_or_finish(_done_reason2):
+                    _premature_done_rejections = 0
+                    continue
                 done = True
-                last_reason = (decision.get("reason") or "goal reported as done")[:300]
+                last_reason = _done_reason2
                 break
             elif decision.get("done") and mode == "explore":
                 logger.warning(
@@ -2181,12 +3208,27 @@ class ScenarioRunner:
                     "ignoring and continuing"
                 )
 
+        if _pending_graph_tx is not None and self.graph_recorder is not None:
+            _tx_end = _pending_graph_tx
+            _pending_graph_tx = None
+            try:
+                _end_els, _ = await self._wait_for_screen_stable()
+                _ts_end = getattr(self.controller, "take_screenshot", None)
+                _end_shot = await asyncio.wait_for(_ts_end(), timeout=6) if callable(_ts_end) else None
+                await self.graph_recorder(
+                    **_tx_end,
+                    after_elements=_end_els,
+                    after_screenshot_b64=_end_shot,
+                )
+            except Exception:
+                logger.debug("[goal] final graph_recorder flush failed", exc_info=True)
+
         # 4. Optional expected_outcome verification once the LLM
         # claims done. Mismatch downgrades the result AND opens a
         # defect (PER-129) — when the agent insists "done" but the
         # screen doesn't match the spec, that's a regression worth
         # surfacing, not just a silent failure.
-        if done and expected:
+        if done and expected and not _outcome_pre_verified:
             ok, why = await self._check_screen_with_retries(
                 expected, scenario_id, node_id,
             )
@@ -2235,6 +3277,14 @@ class ScenarioRunner:
                 last_reason
                 or f"explore mode finished after {max_steps} steps"
             )
+
+        if done and mode != "explore" and raw_goal_template and _goal_trace_candidates:
+            try:
+                _target_sig = _last_subgoal_sig or _goal_cache_sig
+                _committed = await _sem_cache.commit_goal_trace(_target_sig, _goal_trace_candidates)
+                logger.info("[semantic-cache] committed %d verified step(s) for goal=%s", _committed, _target_sig[:10])
+            except Exception:
+                logger.debug("[semantic-cache] commit_goal_trace failed", exc_info=True)
 
         evt: dict[str, Any] = {
             "type": "scenario.step_completed" if done else "scenario.step_failed",
@@ -2413,7 +3463,10 @@ class ScenarioRunner:
         if not visited:
             return ""
         parts: list[str] = []
-        for action, element_id in sorted(visited):
+        for action, element_id in sorted(
+            visited,
+            key=lambda pair: (str(pair[0] or ""), str(pair[1] or "")),
+        ):
             if element_id:
                 parts.append(f"{action} «{element_id}»")
             else:
@@ -2435,19 +3488,20 @@ class ScenarioRunner:
         fire one step earlier, which is harmless; under-counting is the
         failure we're fixing.
         """
-        if self.context_agent is None:
-            self._context_is_pin_last = False
-            return None
-        try:
-            result = await self.context_agent.classify(elements_block)
-        except Exception as exc:  # never break the decision loop
-            logger.debug("context classify failed: %s", exc)
-            self._context_is_pin_last = False
-            return None
+        structural_pin = (
+            all(f"[Button] {d}" in elements_block for d in "0123456789")
+            and "✏️[поле ввода" not in elements_block
+        )
+        result = None
+        if self.context_agent is not None:
+            try:
+                result = await self.context_agent.classify(elements_block)
+            except Exception as exc:  # never break the decision loop
+                logger.debug("context classify failed: %s", exc)
         # PER-204: cache the PIN verdict so _goal_decide can stamp the
         # decision and the submit-macro fires in _run_goal_node.
-        self._context_is_pin_last = bool(result and result.is_pin_entry)
-        if result is None or not result.is_pin_entry:
+        self._context_is_pin_last = bool(structural_pin or (result and result.is_pin_entry))
+        if not self._context_is_pin_last:
             return None
 
         # PER-203 Phase 3: counting + hint text now live in the shared
@@ -2495,6 +3549,9 @@ class ScenarioRunner:
         screenshot_b64: str | None = None,
         visited_summary: str = "",
         memory_block: str = "",
+        excluded_element_ids: list[str] | None = None,
+        known_app_screens: list[str] | None = None,
+        exclude_scroll: bool = False,
     ) -> dict[str, Any] | None:
         """PER-203 Phase 4: bus-mode replacement for ``_goal_decide``.
 
@@ -2512,10 +3569,6 @@ class ScenarioRunner:
         if self._bus is None:
             self._bus = BusClient(consumer_name=f"worker-{self.run_id}")
             await self._bus.connect()
-            # PER-175 full chain: the worker awaits the TERMINAL stage,
-            # ground.verified (Grounding Verifier), not ground.produced —
-            # so the whole 13-module pipeline runs before the worker acts.
-            await self._bus.ensure_group(MsgType.GROUND_VERIFIED, "g.worker")
 
         payload = {
             "goal_text": goal_text,
@@ -2534,6 +3587,9 @@ class ScenarioRunner:
             "test_data_keys": list(self.test_data.keys()),
             "visited_summary": visited_summary,
             "memory_block": memory_block,
+            "excluded_element_ids": list(excluded_element_ids or []),
+            "known_app_screens": list(known_app_screens or []),
+            "exclude_scroll": bool(exclude_scroll),
             "screenshot_b64": screenshot_b64,
             # PER-175 Phase C: screen pixel dims so the Context Identifier
             # runner can scale OmniParser's normalized bboxes into the
@@ -2551,9 +3607,10 @@ class ScenarioRunner:
         import time as _time
         deadline = _time.time() + 180.0
         while _time.time() < deadline:
-            got = await self._bus.consume(MsgType.GROUND_VERIFIED, "g.worker", count=5, block_ms=5000)
-            for entry_id, env in got:
-                await self._bus.ack(MsgType.GROUND_VERIFIED, "g.worker", entry_id)
+            got = await self._bus.consume_run_reply(
+                MsgType.GROUND_VERIFIED, str(self.run_id), count=8, block_ms=5000
+            )
+            for _entry_id, env in got:
                 if env.run_id != str(self.run_id) or env.step_id != step_idx:
                     continue
                 ga = env.payload.get("grounded_actions") or env.payload.get("actions") or []
@@ -2564,6 +3621,8 @@ class ScenarioRunner:
                     if coords and len(coords) == 2:
                         aa = a.get("action_args") if isinstance(a.get("action_args"), dict) else {}
                         aa["x"], aa["y"] = coords[0], coords[1]
+                        if a.get("coord_space"):
+                            aa["_coord_space"] = a["coord_space"]
                         a["action_args"] = aa
                 logger.info("[bus] ground.verified step=%d actions=%d", step_idx, len(ga))
                 # PER-175 Phase C: deterministic keypad macro. The vision
@@ -2638,6 +3697,9 @@ class ScenarioRunner:
         # the caller wants prepended to the user prompt. Empty
         # means no memory (no graphiti / no relevant episodes).
         memory_block: str = "",
+        excluded_element_ids: list[str] | None = None,
+        known_app_screens: list[str] | None = None,
+        exclude_scroll: bool = False,
     ) -> dict[str, Any] | None:
         """One LLM round for a goal node (PER-111 v2).
 
@@ -2661,6 +3723,17 @@ class ScenarioRunner:
         # Per-step elements block (and the live id enum the schema
         # depends on).
         elements_block, element_ids = build_elements_block(elements)
+        if excluded_element_ids:
+            excl_set = set(excluded_element_ids)
+            filtered_ids = [eid for eid in element_ids if eid not in excl_set]
+            if filtered_ids:
+                element_ids = filtered_ids
+                elements_block = (
+                    elements_block
+                    + "\n  (⛔ Исключены из выбора на этом экране, т.к. нажатие не изменило экран: "
+                    + ", ".join(sorted(excl_set))
+                    + ")"
+                )
         history_block = (
             "\n".join(
                 f"  {i + 1}. {h}" for i, h in enumerate(history[-8:])
@@ -2677,11 +3750,26 @@ class ScenarioRunner:
                 + history_block
             )
 
+        ctx_hint = await self._context_pin_hint(elements_block, history)
+
         test_data_keys = list(self.test_data.keys())
+        effective_actions = list(actions or [])
+        if exclude_scroll:
+            non_scroll = [
+                a for a in effective_actions
+                if str((a.get("code") if isinstance(a, dict) else a) or "").lower() not in ("scroll", "swipe")
+            ]
+            if non_scroll:
+                effective_actions = non_scroll
+                elements_block = (
+                    elements_block
+                    + "\n  (⛔ Прокрутка scroll/swipe на этом экране отключена, т.к. экран больше не прокручивается — выбери конкретную кнопку или элемент на экране!)"
+                )
         schema = build_goal_schema(
             test_data_keys=test_data_keys,
-            actions=actions,
+            actions=effective_actions,
             element_ids=element_ids,
+            max_actions=6 if self._context_is_pin_last else 2,
         )
 
         user_prompt = _render_template(
@@ -2698,15 +3786,6 @@ class ScenarioRunner:
                 "history_block": history_block,
             },
         )
-        # PER-198: Context Identifier hint. Classify the current screen
-        # (DeBERTa zero-shot microservice); on a PIN/secret-code screen
-        # count how many digit taps already happened this goal and, once
-        # >=4, inject a hard rule that the submit button is mandatory.
-        # This is the behavioural lever for the PER-172 PIN bug: the
-        # Planner now *knows* the screen type and the digit count, so it
-        # stops re-tapping the keypad. Best-effort — failure / unassigned
-        # role just skips the hint (legacy behaviour).
-        ctx_hint = await self._context_pin_hint(elements_block, history)
         if ctx_hint:
             user_prompt = ctx_hint + "\n\n" + user_prompt
 
@@ -2742,6 +3821,17 @@ class ScenarioRunner:
         # PER-200: credential→screen routing. Always-on (cheap) so the
         # model picks the right test_data key per screen type — the
         # direct fix for the «entered sms_code on the PIN screen» bug.
+        from explorer.planning.hints import (
+            session_landmarks_hint as _session_landmarks_hint,
+            subgoal_navigation_hint as _subgoal_navigation_hint,
+        )
+        nav_hint = _subgoal_navigation_hint(goal_text, elements)
+        if nav_hint:
+            user_prompt = nav_hint + "\n\n" + user_prompt
+        landmarks_hint = _session_landmarks_hint(known_app_screens)
+        if landmarks_hint:
+            user_prompt = landmarks_hint + "\n\n" + user_prompt
+
         cred_hint = self._credential_routing_hint()
         if cred_hint:
             user_prompt = cred_hint + "\n\n" + user_prompt
@@ -2815,7 +3905,7 @@ class ScenarioRunner:
             # models the headroom; non-thinking models almost never use
             # more than ~200 tokens for the JSON shape anyway, so the
             # ceiling-bump costs nothing in the dense-instruct case.
-            json_max_tokens = 4000 if self._supports_thinking else 1500
+            json_max_tokens = 4000 if self._supports_thinking else 512
             chat_kwargs = {
                 "system": system_prompt,
                 "user": effective_user,
@@ -2986,7 +4076,49 @@ class ScenarioRunner:
             # phone logical points. Zero = unknown / not applicable.
             grounder_image_w: int = 0
             grounder_image_h: int = 0
-            if target_description and self._grounder is not None:
+            # Fast exact AX match when target_description names a keypad digit 0..9
+            # or a visible named button (e.g. «кнопка Продолжить», «Сохранить», «ОК»).
+            if target_description:
+                _td_low = target_description.lower()
+                _dm = re.search(
+                    r"(?:цифр\w*|кнопк\w*|клавиш\w*|digit|button|key)\s*['\"«]?(\d)['\"»]?|\b(\d)\b",
+                    _td_low,
+                )
+                _want_digit = (_dm.group(1) or _dm.group(2)) if _dm else None
+                try:
+                    from inspect import signature as _ax_sig
+                    _cur_els = await (
+                        self.controller.get_ui_elements(reuse=True, web=False)
+                        if "reuse" in _ax_sig(self.controller.get_ui_elements).parameters
+                        else self.controller.get_ui_elements()
+                    )
+                except Exception:
+                    _cur_els = []
+                for _ce in _cur_els or []:
+                    if not isinstance(_ce, dict) or _ce.get("obscured"):
+                        continue
+                    if str(_ce.get("kind") or _ce.get("type") or "").lower() != "button":
+                        continue
+                    _clbl = str(_ce.get("label") or "").strip()
+                    _cid = str(_ce.get("id") or _ce.get("test_id") or "").strip()
+                    _matched = False
+                    if _want_digit is not None and (_clbl == _want_digit or _cid == _want_digit):
+                        _matched = True
+                    elif _want_digit is None and len(_clbl) >= 2 and _clbl.lower() in _td_low:
+                        _matched = True
+                    if _matched:
+                        _cfr = _ce.get("frame") or {}
+                        if (_cfr.get("width") or 0) > 0 and (_cfr.get("height") or 0) > 0:
+                            raw_x = int(_cfr.get("x", 0) + _cfr.get("width", 0) / 2)
+                            raw_y = int(_cfr.get("y", 0) + _cfr.get("height", 0) / 2)
+                            space = "points"
+                            grounder_used = True
+                            logger.info(
+                                "tap_at: exact AX button %r → (%d,%d) pts (target=%r)",
+                                _clbl or _cid, raw_x, raw_y, target_description,
+                            )
+                            break
+            if not grounder_used and target_description and self._grounder is not None:
                 shot: tuple[bytes, int, int] | None = None
                 try:
                     shot = await self._take_screenshot_bytes()
@@ -3017,6 +4149,8 @@ class ScenarioRunner:
                             target_description,
                         )
             if not grounder_used:
+                if args.get("_coord_space"):
+                    space = str(args.get("_coord_space")).lower()
                 try:
                     raw_x = int(args.get("x"))
                     raw_y = int(args.get("y"))
@@ -3025,6 +4159,8 @@ class ScenarioRunner:
                         "tap_at requires integer x, y "
                         "(or args.target_description when a grounder is active)"
                     )
+            if space == "normalized_0_1000":
+                space = "normalized_1000"
             # PER-145 L1 / PER-164: scale into screen points by space.
             #   ``points``           → pass through (Gemma family)
             #   ``normalized_1000``  → 0–1000 normalized (Qwen2.5/3-VL)
@@ -3059,6 +4195,13 @@ class ScenarioRunner:
             tap_at_fn = getattr(self.controller, "tap_at", None)
             if not callable(tap_at_fn):
                 return False, "controller has no tap_at"
+            if hasattr(self.controller, "dismiss_keyboard_if_covering"):
+                try:
+                    await self.controller.dismiss_keyboard_if_covering(
+                        {"x": x, "y": y, "width": 1, "height": 1}
+                    )
+                except Exception:
+                    logger.warning("dismiss_keyboard_if_covering before tap_at failed", exc_info=True)
             result = await tap_at_fn(x, y)
             ok = bool(result and getattr(result, "ok", True))
             return ok, None if ok else (
@@ -3202,8 +4345,28 @@ class ScenarioRunner:
             kbd_fn = getattr(
                 self.controller, "tap_field_and_type_via_keyboard", None
             )
-            if not bypass and callable(kbd_fn) and (test_id or elem_label):
-                ok, reason = await kbd_fn(test_id, elem_label, value)
+            elem_frame = element.get("frame") if isinstance(element, dict) else None
+            elem_cur_val = str(element.get("value") or "") if isinstance(element, dict) else ""
+            elem_is_web = bool(element.get("web")) if isinstance(element, dict) else False
+            if not bypass and callable(kbd_fn) and (test_id or elem_label or elem_frame):
+                from inspect import signature as _kbd_sig
+                try:
+                    _kparams = _kbd_sig(kbd_fn).parameters
+                    supports_frame = "frame" in _kparams
+                    supports_cur = "current_value" in _kparams
+                    supports_web = "is_web" in _kparams
+                except (TypeError, ValueError):
+                    supports_frame = False
+                    supports_cur = False
+                    supports_web = False
+                kbd_kwargs: dict[str, Any] = {}
+                if supports_frame:
+                    kbd_kwargs["frame"] = elem_frame
+                if supports_cur:
+                    kbd_kwargs["current_value"] = elem_cur_val
+                if supports_web:
+                    kbd_kwargs["is_web"] = elem_is_web
+                ok, reason = await kbd_fn(test_id, elem_label, value, **kbd_kwargs)
                 return bool(ok), None if ok else (
                     reason or "keyboard input returned False"
                 )
@@ -3247,13 +4410,59 @@ class ScenarioRunner:
             return typed, None if typed else "type_text returned False"
 
         if action == "tap":
-            # Prefer the resolved element's label (what the AXe
-            # controller keys on) over the LLM's echo — handles cases
-            # where the model passed only element_id.
-            tap_target = (element.get("label") or label or "")
+            test_id = (element.get("test_id") or element.get("identifier")) if isinstance(element, dict) else None
+            elem_frame = element.get("frame") if isinstance(element, dict) else None
+            elem_type = (element.get("type") or element.get("kind")) if isinstance(element, dict) else None
+            tap_target = (element.get("label") if isinstance(element, dict) else None) or label or ""
+            explicit_test_id = test_id if (test_id and test_id != tap_target) else None
+            if hasattr(self.controller, "dismiss_keyboard_if_covering"):
+                try:
+                    if await self.controller.dismiss_keyboard_if_covering(elem_frame):
+                        # Re-resolve element frame after keyboard slide-down animation
+                        refreshed = await self._find_element(tap_target, element_id=element_id or test_id)
+                        if isinstance(refreshed, dict) and refreshed.get("frame"):
+                            elem_frame = refreshed.get("frame")
+                except Exception:
+                    logger.warning("dismiss_keyboard_if_covering failed", exc_info=True)
+            _did_scroll = False
+            if (
+                isinstance(elem_frame, dict)
+                and hasattr(self.controller, "needs_scroll")
+                and hasattr(self.controller, "scroll_into_view")
+            ):
+                try:
+                    if self.controller.needs_scroll(elem_type, elem_frame):
+                        scrolled_frame = await self.controller.scroll_into_view(
+                            elem_type, tap_target or None, test_id, elem_frame
+                        )
+                        if isinstance(scrolled_frame, dict):
+                            elem_frame = scrolled_frame
+                            _did_scroll = True
+                except Exception:
+                    logger.debug("scroll_into_view before tap skipped", exc_info=True)
+            is_switch = str(elem_type or "").lower() == "switch"
+            if (
+                not is_switch
+                and isinstance(elem_frame, dict)
+                and (elem_frame.get("width") or 0) > 0
+                and (elem_frame.get("height") or 0) > 0
+                and hasattr(self.controller, "tap_at")
+            ):
+                cx = int(round(float(elem_frame.get("x", 0)) + float(elem_frame.get("width", 0)) / 2.0))
+                cy = int(round(float(elem_frame.get("y", 0)) + float(elem_frame.get("height", 0)) / 2.0))
+                sw = int(getattr(self.controller, "_width", 0) or 430)
+                sh = int(getattr(self.controller, "_height", 0) or 932)
+                if 0 <= cx <= sw and 0 <= cy <= sh:
+                    result = await self.controller.tap_at(cx, cy)
+                    if result and getattr(result, "ok", True) and getattr(result, "error", None) is None:
+                        return True, None
+            if not _did_scroll and explicit_test_id and hasattr(self.controller, "tap_by_id"):
+                result = await self.controller.tap_by_id(explicit_test_id)
+                if result and getattr(result, "ok", True) and getattr(result, "error", None) is None:
+                    return True, None
             result = await self.controller.tap_by_label(tap_target)
-            ok = bool(result and getattr(result, "ok", True))
-            return ok, None if ok else "tap_by_label returned not-ok"
+            ok = bool(result and getattr(result, "ok", True) and getattr(result, "error", None) is None)
+            return ok, None if ok else (getattr(result, "error", None) or "tap_by_label returned not-ok")
 
         # Unknown action — treat as soft failure rather than silently
         # tapping. The LLM would otherwise see "OK" for an action the
@@ -3311,14 +4520,28 @@ class ScenarioRunner:
                 )
                 await asyncio.sleep(_LOOKUP_DELAY_SEC)
                 continue
-            # Pass 1: id-first match (stable across re-renders).
+            # Pass 1: exact id-first match (stable across re-renders & disambiguated rows).
             if element_id:
                 for el in elements:
-                    if (
-                        el.get("id") == element_id
-                        or el.get("test_id") == element_id
-                        or el.get("identifier") == element_id
-                    ):
+                    if el.get("id") == element_id:
+                        return el
+                # Pass 1b: if a coordinate-suffixed synthetic id drifted by a few points
+                # between snapshots (e.g. _180 -> _182), match by prefix + closest Y.
+                m_sfx = re.match(r"^(.+)_(-?\d+)$", element_id)
+                if m_sfx:
+                    pref, target_y_s = m_sfx.group(1), int(m_sfx.group(2))
+                    pref_matches: list[tuple[int, dict]] = []
+                    for el in elements:
+                        eid_s = str(el.get("id") or "")
+                        m_el = re.match(r"^(.+)_(-?\d+)$", eid_s)
+                        if m_el and m_el.group(1) == pref:
+                            pref_matches.append((abs(int(m_el.group(2)) - target_y_s), el))
+                    if pref_matches:
+                        pref_matches.sort(key=lambda item: item[0])
+                        if pref_matches[0][0] <= 48:
+                            return pref_matches[0][1]
+                for el in elements:
+                    if el.get("test_id") == element_id or el.get("identifier") == element_id:
                         return el
             # Pass 2: label fallback for legacy scenarios.
             if label:
