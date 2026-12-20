@@ -52,8 +52,8 @@ from explorer.worker import (
 )
 
 
-def test_version_bumped_to_0_16_0() -> None:
-    assert explorer.__version__ == "0.16.0"
+def test_version_bumped_to_current_release() -> None:
+    assert explorer.__version__ == "0.16.4"
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +406,7 @@ def test_detect_host_telemetry_and_mac_agent_json_events(
     for idx, raw_line in enumerate(lines):
         assert "\n" not in raw_line
         parsed = json.loads(raw_line)
-        assert parsed["version"] == "0.16.0"
+        assert parsed["version"] == explorer.__version__
         assert parsed["event"] == parsed["type"]
         if idx == 0:
             assert parsed["event"] == "agent_ready"
@@ -698,3 +698,49 @@ async def test_backend_client_remote_download_heartbeat_claim_and_mirror_pusher(
             await pusher_task
     finally:
         await client.aclose()
+
+
+def test_cloud_eco_backoff_preserves_local_speed_and_scales_neon_to_zero() -> None:
+    from explorer.worker import (
+        CLOUD_ECO_DEEP_IDLE_SEC,
+        compute_adaptive_poll_delay,
+        is_remote_cloud_backend,
+    )
+
+    assert is_remote_cloud_backend("http://127.0.0.1:8000") is False
+    assert is_remote_cloud_backend("http://localhost:8000") is False
+    assert is_remote_cloud_backend("https://localhost:8443") is False
+    assert is_remote_cloud_backend("https://testing-agent-backend.vercel.app") is True
+
+    # Local Docker bench never backs off even after hours of idle
+    assert (
+        compute_adaptive_poll_delay(
+            base_poll=3.0, idle_seconds=3600.0, is_cloud=False
+        )
+        == 3.0
+    )
+    # Fast unit-test sub-second intervals never back off
+    assert (
+        compute_adaptive_poll_delay(
+            base_poll=0.05, idle_seconds=3600.0, is_cloud=True
+        )
+        == 0.05
+    )
+    # Cloud progressive curve: 3s -> 15s -> 60s -> 330s (> 300s Neon suspend, < 420s runner TTL)
+    assert (
+        compute_adaptive_poll_delay(base_poll=3.0, idle_seconds=15.0, is_cloud=True)
+        == 3.0
+    )
+    assert (
+        compute_adaptive_poll_delay(base_poll=3.0, idle_seconds=120.0, is_cloud=True)
+        == 15.0
+    )
+    assert (
+        compute_adaptive_poll_delay(base_poll=3.0, idle_seconds=300.0, is_cloud=True)
+        == 60.0
+    )
+    deep = compute_adaptive_poll_delay(
+        base_poll=3.0, idle_seconds=600.0, is_cloud=True
+    )
+    assert deep == CLOUD_ECO_DEEP_IDLE_SEC
+    assert 300.0 < deep < 420.0

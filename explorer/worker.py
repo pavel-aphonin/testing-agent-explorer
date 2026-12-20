@@ -34,6 +34,8 @@ import re
 import shutil
 import signal
 import stat
+import time
+from urllib.parse import urlsplit
 import zipfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -45,9 +47,61 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_BACKEND_URL = "http://localhost:8000"
 DEFAULT_POLL_INTERVAL = 3.0  # seconds between claim attempts when idle
+CLOUD_ECO_DEEP_IDLE_SEC = 330.0  # 5.5 min > Neon 300s auto-suspend, < backend 420s freshness
 DEFAULT_CACHE_DIR = Path("~/Library/Application Support/Markov/cache")
 MIRROR_PUSH_FPS = 6.0
 MIRROR_HTTP_TIMEOUT_SEC = 1.5
+
+
+def is_remote_cloud_backend(backend_url: str) -> bool:
+    """Return True when connected to a remote HTTPS cloud deployment (e.g. Vercel)
+    where idle query backoff enables serverless DB scale-to-zero ($0/mo)."""
+    if os.environ.get("TA_ECO_BACKOFF", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return False
+    parts = urlsplit((backend_url or "").strip())
+    if parts.scheme.lower() != "https":
+        return False
+    host = (parts.hostname or "").lower()
+    if not host or host in (
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "host.docker.internal",
+    ):
+        return False
+    return True
+
+
+def compute_adaptive_poll_delay(
+    *,
+    base_poll: float,
+    idle_seconds: float,
+    is_cloud: bool,
+) -> float:
+    """Compute progressive idle poll delay.
+
+    * Local Docker / custom sub-second test intervals: always ``base_poll``.
+    * Remote HTTPS cloud (Vercel + Neon Free Tier):
+        - ``0 .. 90s``   warm window: ``base_poll`` (3s) for instant run pickup
+        - ``90 .. 240s`` light idle:  15s
+        - ``240 .. 420s`` pre-sleep:  60s
+        - ``>= 420s``    eco-sleep:   330s (5.5 min -> lets Neon suspend after 300s
+                                      while keeping runner Online inside 420s TTL)
+    """
+    if not is_cloud or base_poll < 1.0:
+        return base_poll
+    if idle_seconds < 90.0:
+        return base_poll
+    if idle_seconds < 240.0:
+        return max(base_poll, 15.0)
+    if idle_seconds < 420.0:
+        return max(base_poll, 60.0)
+    return max(base_poll, CLOUD_ECO_DEEP_IDLE_SEC)
 
 _MACHO_MAGICS: frozenset[bytes] = frozenset(
     {
@@ -2237,41 +2291,55 @@ async def worker_loop(
     # Also refreshes the simulator-config Redis cache every ~3 minutes
     # (well under its 300s TTL) so the admin UI's "Add device" page
     # keeps working long after worker startup.
+    is_cloud_backend = is_remote_cloud_backend(backend_url) and poll_interval >= 1.0
+    last_active_mono = time.monotonic()
+    executing_runs_count = 0
     SIMCONFIG_REFRESH_EVERY = max(1, int(round(180.0 / max(1.0, heartbeat_interval))))
+
+    async def _send_one_heartbeat() -> None:
+        if telemetry_getter is not None:
+            try:
+                telemetry = await telemetry_getter()
+                ok = await client.send_heartbeat(telemetry)
+                if ok:
+                    _emit_lifecycle("heartbeat_ok", telemetry or {})
+                else:
+                    _emit_lifecycle(
+                        "heartbeat_error",
+                        {
+                            "profile_mode": (telemetry or {}).get("profile_mode") or profile_mode,
+                            "error": "Backend rejected or failed heartbeat",
+                        },
+                    )
+            except Exception as hb_exc:
+                _emit_lifecycle(
+                    "heartbeat_error",
+                    {
+                        "profile_mode": profile_mode,
+                        "error": str(hb_exc),
+                    },
+                )
+        else:
+            await client.post_heartbeat()
 
     async def _heartbeat_loop() -> None:
         tick = 0
         while not stop_event.is_set():
-            if telemetry_getter is not None:
-                try:
-                    telemetry = await telemetry_getter()
-                    ok = await client.send_heartbeat(telemetry)
-                    if ok:
-                        _emit_lifecycle("heartbeat_ok", telemetry or {})
-                    else:
-                        _emit_lifecycle(
-                            "heartbeat_error",
-                            {
-                                "profile_mode": (telemetry or {}).get("profile_mode") or profile_mode,
-                                "error": "Backend rejected or failed heartbeat",
-                            },
-                        )
-                except Exception as hb_exc:
-                    _emit_lifecycle(
-                        "heartbeat_error",
-                        {
-                            "profile_mode": profile_mode,
-                            "error": str(hb_exc),
-                        },
-                    )
-            else:
-                await client.post_heartbeat()
-            tick += 1
-            if tick % SIMCONFIG_REFRESH_EVERY == 0:
-                # Don't await this — failures are best-effort, and the
-                # heartbeat shouldn't block on simctl. But we DO want to
-                # see exceptions in the log.
-                asyncio.create_task(_report_simulator_config())
+            # On remote cloud backends, skip out-of-band heartbeats while idle
+            # after the initial registration tick: `claim_next(claim_payload)`
+            # updates `RunnerNode.last_heartbeat_at` atomically in the same
+            # query, keeping the 330s eco-sleep window completely quiet so Neon
+            # Postgres suspends after 300s of zero SQL queries.
+            should_ping = (
+                not is_cloud_backend
+                or tick == 0
+                or executing_runs_count > 0
+            )
+            if should_ping:
+                await _send_one_heartbeat()
+                tick += 1
+                if not is_cloud_backend and tick % SIMCONFIG_REFRESH_EVERY == 0:
+                    asyncio.create_task(_report_simulator_config())
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=heartbeat_interval)
             except asyncio.TimeoutError:
@@ -2308,6 +2376,11 @@ async def worker_loop(
 
     try:
         while not stop_event.is_set():
+            if is_cloud_backend and telemetry_getter is not None and (time.monotonic() - last_active_mono) >= 90.0:
+                try:
+                    await telemetry_getter()
+                except Exception:
+                    pass
             claim_payload = claim_payload_getter() if claim_payload_getter is not None else None
             if max_slots == 1:
                 try:
@@ -2321,19 +2394,33 @@ async def worker_loop(
                     return
 
                 if config is None:
+                    if is_cloud_backend and claim_payload is not None:
+                        _emit_lifecycle("heartbeat_ok", claim_payload)
+                    idle_sec = max(0.0, time.monotonic() - last_active_mono)
+                    sleep_sec = compute_adaptive_poll_delay(
+                        base_poll=poll_interval,
+                        idle_seconds=idle_sec,
+                        is_cloud=is_cloud_backend,
+                    )
                     try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=poll_interval)
+                        await asyncio.wait_for(stop_event.wait(), timeout=sleep_sec)
                     except asyncio.TimeoutError:
                         pass
                     continue
 
+                last_active_mono = time.monotonic()
                 _decorate_claimed_config(config, 0)
-                await execute_one_run(
-                    client,
-                    config,
-                    executor,
-                    on_lifecycle_event=on_lifecycle_event,
-                )
+                executing_runs_count += 1
+                try:
+                    await execute_one_run(
+                        client,
+                        config,
+                        executor,
+                        on_lifecycle_event=on_lifecycle_event,
+                    )
+                finally:
+                    executing_runs_count = max(0, executing_runs_count - 1)
+                    last_active_mono = time.monotonic()
             else:
                 slot_id = await free_slot_ids.get()
                 try:
@@ -2349,15 +2436,30 @@ async def worker_loop(
 
                 if config is None:
                     free_slot_ids.put_nowait(slot_id)
+                    if is_cloud_backend and claim_payload is not None:
+                        _emit_lifecycle("heartbeat_ok", claim_payload)
+                    idle_sec = (
+                        0.0
+                        if executing_runs_count > 0
+                        else max(0.0, time.monotonic() - last_active_mono)
+                    )
+                    sleep_sec = compute_adaptive_poll_delay(
+                        base_poll=poll_interval,
+                        idle_seconds=idle_sec,
+                        is_cloud=is_cloud_backend,
+                    )
                     try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=poll_interval)
+                        await asyncio.wait_for(stop_event.wait(), timeout=sleep_sec)
                     except asyncio.TimeoutError:
                         pass
                     continue
 
+                last_active_mono = time.monotonic()
                 _decorate_claimed_config(config, slot_id)
+                executing_runs_count += 1
 
                 async def _run_slot(cfg: dict[str, Any], sid: int) -> None:
+                    nonlocal executing_runs_count, last_active_mono
                     try:
                         await execute_one_run(
                             client,
@@ -2366,6 +2468,8 @@ async def worker_loop(
                             on_lifecycle_event=on_lifecycle_event,
                         )
                     finally:
+                        executing_runs_count = max(0, executing_runs_count - 1)
+                        last_active_mono = time.monotonic()
                         free_slot_ids.put_nowait(sid)
 
                 t = asyncio.create_task(_run_slot(config, slot_id))
