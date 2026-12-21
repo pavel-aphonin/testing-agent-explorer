@@ -1,9 +1,9 @@
 """Hardware tier profiles & macOS capability telemetry for local execution.
 
 Defines the three v0.16.0 local Mac runtime profiles:
-  * ``core_only``  («Только ядро · 16+ ГБ»)        — deterministic PUCT + Go-Explore, 0 LLM, <250 MB RAM
-  * ``compact_ai`` («Компактный ИИ · 16–24 ГБ»)    — single compact multimodal model (gemma-4-e4b)
-  * ``full_ai``    («Полный ИИ · 13 агентов · 36+ ГБ») — all 13 bus roles in-process over memory://
+  * ``core_only``  («Только ядро · 16+ ГБ»)         — deterministic PUCT + Go-Explore, 0 LLM, <250 MB RAM
+  * ``compact_ai`` («Компактный AI · 16–24 ГБ»)     — single compact multimodal model (gemma-4-e4b)
+  * ``full_ai``    («Только AI · 13 ролей · 36+ ГБ») — all 13 bus roles in-process over memory://
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ PROFILES: dict[ProfileMode, HardwareProfile] = {
     ),
     ProfileMode.COMPACT_AI: HardwareProfile(
         mode=ProfileMode.COMPACT_AI,
-        label_ru="Компактный ИИ · 16–24 ГБ",
+        label_ru="Компактный AI · 16–24 ГБ",
         supported_modes=("deterministic", "hybrid", "llm_only"),
         min_ram_gb=16,
         requires_llm=True,
@@ -119,7 +119,7 @@ PROFILES: dict[ProfileMode, HardwareProfile] = {
     ),
     ProfileMode.FULL_AI: HardwareProfile(
         mode=ProfileMode.FULL_AI,
-        label_ru="Полный ИИ · 13 агентов · 36+ ГБ",
+        label_ru="Только AI · 13 ролей · 36+ ГБ",
         supported_modes=("deterministic", "hybrid", "llm_only"),
         min_ram_gb=36,
         requires_llm=True,
