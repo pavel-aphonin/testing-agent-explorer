@@ -80,12 +80,13 @@ class HeadlessSimMirror:
         self._boot_serve = None
         self._running = False
 
-    async def start(self) -> bool:
-        try:
-            self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
-        except OSError as exc:
-            logger.warning("HeadlessSimMirror could not bind %s:%d (%s)", self.host, self.port, exc)
-            return False
+    async def start(self, *, serve_http: bool = True) -> bool:
+        if serve_http:
+            try:
+                self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
+            except OSError as exc:
+                logger.warning("HeadlessSimMirror could not bind %s:%d (%s)", self.host, self.port, exc)
+                return False
         self._running = True
         _ACTIVE_MIRRORS[self.udid] = self
         if self.platform == "ios":

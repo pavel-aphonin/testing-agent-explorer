@@ -220,6 +220,8 @@ async def run_mac_agent(
     os.environ["TA_SIM_MIRROR_PORT"] = str(mirror_port)
     os.environ["TA_CACHE_DIR"] = str(resolved_cache_dir)
 
+    if os.environ.get("TA_LOCAL_DEMO_ONLY") == "1":
+        profile_arg = "core_only"
     initial_telemetry = await _profiles.detect_host_telemetry_async(
         profile_arg, llm_url=llm_url
     )
@@ -316,6 +318,7 @@ async def run_mac_agent(
             mirror_port=mirror_port,
             cache_dir=resolved_cache_dir,
             profile_mode=active_profile.mode.value,
+            enable_local_demo=True,
         )
     finally:
         stop_event.set()

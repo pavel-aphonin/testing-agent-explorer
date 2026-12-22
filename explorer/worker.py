@@ -624,6 +624,10 @@ class RealExecutor:
         ).expanduser()
         run_cache_dir = cache_root / "apps" / run_id
 
+        if str(app_file_path).startswith("local:"):
+            if "_local_path" not in config:
+                raise ValueError("No local selection for this run")
+            return str(config["_local_path"])
         raw_path = Path(str(app_file_path))
         local_candidate = raw_path if raw_path.is_absolute() else (Path(uploads_base) / raw_path)
         if local_candidate.exists():
@@ -807,7 +811,7 @@ class RealExecutor:
                     config.get("_mirror_port")
                     or os.environ.get("TA_SIM_MIRROR_PORT", "9999")
                 )
-                mirror_bind = os.environ.get("TA_SIM_MIRROR_BIND", "0.0.0.0")
+                mirror_bind = "127.0.0.1" if "_local_path" in config else os.environ.get("TA_SIM_MIRROR_BIND", "0.0.0.0")
                 try:
                     from explorer.sim_mirror_fallback import HeadlessSimMirror
 
@@ -817,8 +821,10 @@ class RealExecutor:
                         port=mirror_port,
                         platform=platform,
                     )
-                    if await hm.start():
+                    if await hm.start(serve_http="_local_path" not in config):
                         headless_mirror = hm
+                        if "_local_path" in config:
+                            config["_demo_mirror"] = hm
                 except Exception:
                     logger.warning("HeadlessSimMirror could not start", exc_info=True)
 
@@ -1297,7 +1303,7 @@ class RealExecutor:
                         resume_from=config.get("resume_from"),
                         mode=mode,
                         max_steps=max_steps,
-                        prior_provider=None,
+                        prior_provider=config.get("_personal_priors"),
                         event_callback=fast_event_sink,
                         test_data=config.get("test_data") or {},
                         forbidden=config.get("forbidden") or [],
@@ -1307,6 +1313,9 @@ class RealExecutor:
                     )
 
                 loop = _build_mc_engine(client, f"worker-{run_id[:8]}-0", output_dir)
+                if config.get("_personal_priors"):
+                    from dataclasses import replace
+                    loop.mode_config = replace(loop.mode_config, use_llm_priors=True)
                 peer_loops = [
                     _build_mc_engine(p_cli, f"worker-{run_id[:8]}-{idx}", output_dir / f"peer_{idx}")
                     for idx, (p_cli, _) in enumerate(extra_clients, start=1)
@@ -1836,7 +1845,10 @@ def _make_event_sink(
                 on_event(event)
             except Exception:
                 pass
-        await client.post_event(run_id, event)
+        if config is not None and "_demo_batch" in config:
+            await config["_demo_batch"].add(event)
+        else:
+            await client.post_event(run_id, event)
 
     return sink
 
@@ -1978,6 +1990,13 @@ async def execute_one_run(
             except Exception:
                 pass
 
+    demo = str(config.get("app_file_path") or "").startswith("local:")
+    bridge = getattr(client, "demo_bridge", None)
+    if demo:
+        from explorer.local_demo import ReportBatch
+        config["_demo_batch"] = ReportBatch(client, run_id, RunCancelled)
+        config["_profile_mode"] = "core_only"
+
     sink = _make_event_sink(
         client,
         run_id,
@@ -2090,7 +2109,7 @@ async def execute_one_run(
         "off",
     )
     mirror_push_task: asyncio.Task | None = None
-    if enable_mirror_push:
+    if enable_mirror_push and not demo:
         mirror_push_task = asyncio.create_task(
             _push_mirror_frames(
                 client,
@@ -2101,6 +2120,10 @@ async def execute_one_run(
         )
 
     try:
+        if demo:
+            if not bridge:
+                raise ValueError("Local agent unavailable")
+            bridge.activate(config)
         await executor.run(config, sink)
         await sink(
             {
@@ -2165,6 +2188,12 @@ async def execute_one_run(
                 {"run_id": run_id, "bundle_id": bundle_id, "error": str(exc)},
             )
     finally:
+        if demo:
+            if bridge:
+                bridge.active = None
+            if config.get("_personal_priors"):
+                config.pop("_personal_priors").close()
+            await config["_demo_batch"].close()
         if mirror_push_task is not None and not mirror_push_task.done():
             mirror_push_task.cancel()
             try:
@@ -2188,12 +2217,42 @@ async def worker_loop(
     mirror_port: int | None = None,
     cache_dir: str | Path | None = None,
     profile_mode: str | None = None,
+    enable_local_demo: bool = False,
 ) -> None:
     # `executor` is an injection hook for integration tests: pass a
     # pre-built RealExecutor(client_factory=<fake controller>) and the
     # loop will use it instead of constructing a fresh one. Production
     # (main()) never passes this.
     client = BackendClient(backend_url, worker_token)
+    bridge = None
+    if enable_local_demo and concurrency == 1:
+        from explorer.local_demo import LocalBridge
+        bridge = LocalBridge(client)
+        try:
+            await bridge.start()
+            client.demo_bridge = bridge
+        except OSError:
+            if bridge.only:
+                await client.aclose()
+                raise
+            logger.warning("Local picker unavailable, continuing normal jobs")
+            bridge = None
+
+    async def wait_for_job(seconds):
+        if not bridge:
+            try:
+                await asyncio.wait_for(stop_event.wait(), seconds)
+            except asyncio.TimeoutError:
+                pass
+            return
+        tasks = [asyncio.create_task(e.wait()) for e in (stop_event, bridge.wake)]
+        try:
+            await asyncio.wait(tasks, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     if executor is None:
         executor = RealExecutor()
 
@@ -2331,7 +2390,7 @@ async def worker_loop(
             # query, keeping the 330s eco-sleep window completely quiet so Neon
             # Postgres suspends after 300s of zero SQL queries.
             should_ping = (
-                not is_cloud_backend
+                (not is_cloud_backend and not (bridge and bridge.only))
                 or tick == 0
                 or executing_runs_count > 0
             )
@@ -2341,7 +2400,7 @@ async def worker_loop(
                 if not is_cloud_backend and tick % SIMCONFIG_REFRESH_EVERY == 0:
                     asyncio.create_task(_report_simulator_config())
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=heartbeat_interval)
+                await asyncio.wait_for(stop_event.wait(), timeout=30.0 if bridge and bridge.active else heartbeat_interval)
             except asyncio.TimeoutError:
                 pass
 
@@ -2382,6 +2441,14 @@ async def worker_loop(
                 except Exception:
                     pass
             claim_payload = claim_payload_getter() if claim_payload_getter is not None else None
+            if bridge:
+                if bridge.only and not bridge.wake.is_set():
+                    await wait_for_job(None)
+                    if stop_event.is_set():
+                        break
+                bridge.wake.clear()
+                claim_payload = {**(claim_payload or {}), "local_demo_v1": True,
+                                 "local_demo_only": bridge.only}
             if max_slots == 1:
                 try:
                     config = await client.claim_next(claim_payload)
@@ -2402,10 +2469,12 @@ async def worker_loop(
                         idle_seconds=idle_sec,
                         is_cloud=is_cloud_backend,
                     )
-                    try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=sleep_sec)
-                    except asyncio.TimeoutError:
-                        pass
+                    if bridge and bridge.only and bridge.selection and bridge.selection.get("attempts", 0) < 2:
+                        bridge.selection["attempts"] = bridge.selection.get("attempts", 0) + 1
+                        await wait_for_job(3)
+                        bridge.wake.set()
+                    elif not (bridge and bridge.only):
+                        await wait_for_job(sleep_sec)
                     continue
 
                 last_active_mono = time.monotonic()
@@ -2418,6 +2487,12 @@ async def worker_loop(
                         executor,
                         on_lifecycle_event=on_lifecycle_event,
                     )
+                except (httpx.HTTPError, RunCancelled) as exc:
+                    if "_demo_batch" not in config:
+                        raise
+                    logger.error("Demo report delivery stopped: %s", exc)
+                    _emit_lifecycle("run_failed", {"run_id": str(config["run_id"]),
+                                                   "error": "Demo report delivery stopped"})
                 finally:
                     executing_runs_count = max(0, executing_runs_count - 1)
                     last_active_mono = time.monotonic()
@@ -2484,6 +2559,8 @@ async def worker_loop(
                 await bg_task
             except (asyncio.CancelledError, Exception):
                 pass
+        if bridge:
+            await bridge.close()
         await client.aclose()
         logger.info("Worker stopped.")
 
