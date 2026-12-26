@@ -1,3 +1,3 @@
-"""App Explorer: automated state graph builder for mobile applications."""
+"""Testing Agent Explorer — automated mobile app explorer via PUCT + Go-Explore."""
 
-__version__ = "0.16.12"
+__version__ = "0.17.0"

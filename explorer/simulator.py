@@ -139,6 +139,31 @@ class IOSSimulatorManager:
         self.udid: str | None = None
         self._name: str | None = None
         self._already_booted: bool = False
+        self.persistent: bool = False
+
+    async def attach_existing(self, target_udid: str) -> str:
+        """Attach to an existing persistent dictionary iOS Simulator without cloning or deleting it."""
+        if _is_protected_udid(target_udid):
+            raise RuntimeError(f"Refusing to touch protected simulator {target_udid}")
+        self.udid = target_udid.strip()
+        self.persistent = True
+        self._already_booted = False
+        try:
+            raw = await _exec("xcrun", "simctl", "list", "devices", "-j", timeout=15.0)
+            data = json.loads(raw)
+            for devices in data.get("devices", {}).values():
+                for d in devices:
+                    if (d.get("udid") or "").upper() == self.udid.upper():
+                        if _is_protected_udid(self.udid, d.get("name")):
+                            raise RuntimeError(f"Refusing to touch protected simulator {d.get('name')}")
+                        self._name = d.get("name")
+                        self._already_booted = d.get("state") == "Booted"
+                        return self.udid
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+        return self.udid
 
     def warm_template_name(self) -> str:
         dev_slug = self.device_identifier.rsplit(".", 1)[-1]
@@ -660,7 +685,9 @@ class IOSSimulatorManager:
             logger.warning("Failed to delete simulator %s", self.udid)
 
     async def cleanup(self) -> None:
-        """Shutdown + delete, swallowing errors. Call from finally blocks."""
+        """Shutdown + delete ephemeral simulators; never delete persistent dictionary targets."""
+        if getattr(self, "persistent", False):
+            return
         await self.shutdown()
         await self.delete()
 
@@ -735,6 +762,28 @@ class AndroidEmulatorManager:
         self.avd_name: str | None = None
         self.serial: str | None = None      # e.g. "emulator-5554"
         self._emulator_proc: asyncio.subprocess.Process | None = None
+        self.persistent: bool = False
+
+    async def attach_existing(self, avd_name: str) -> str:
+        """Attach to an existing persistent dictionary Android AVD (reusing running instance if already booted)."""
+        from explorer.profiles import is_protected_device
+
+        if is_protected_device(name=avd_name, udid=avd_name):
+            raise RuntimeError(f"Refusing to touch protected AVD {avd_name}")
+        self.avd_name = avd_name.strip()
+        self.persistent = True
+        adb = self._sdk_tool("adb")
+        for s in sorted(await self._list_adb_serials()):
+            if not s.startswith("emulator-"):
+                continue
+            try:
+                nm = await _exec(adb, "-s", s, "emu", "avd", "name", timeout=4.0)
+                if nm.splitlines()[0].strip() == self.avd_name:
+                    self.serial = s
+                    return s
+            except Exception:
+                continue
+        return self.avd_name
 
     def _adb_cmd(self, *args: str) -> list[str]:
         adb = self._sdk_tool("adb")
@@ -783,6 +832,8 @@ class AndroidEmulatorManager:
 
     async def boot(self) -> str:
         assert self.avd_name
+        if self.serial:
+            return self.serial
         import sys as _sys
 
         before_serials = await self._list_adb_serials()
@@ -893,7 +944,9 @@ class AndroidEmulatorManager:
             logger.warning("Failed to delete AVD %s", self.avd_name)
 
     async def cleanup(self) -> None:
-        """Shutdown + delete, swallowing errors. Call from finally blocks."""
+        """Shutdown + delete ephemeral AVDs; leave persistent dictionary AVDs intact."""
+        if getattr(self, "persistent", False):
+            return
         await self.shutdown()
         await self.delete()
 

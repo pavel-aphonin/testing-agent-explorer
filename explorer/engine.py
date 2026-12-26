@@ -547,29 +547,6 @@ class ExplorationEngine:
         else:
             self.graph = AppGraph(app_bundle_id=app_bundle_id)
 
-    async def unlock_initial_pin_if_needed(self) -> bool:
-        """When launching from a cloned authenticated baseline snapshot, unlock
-        the fast 4-6 digit PIN lock screen automatically if present."""
-        try:
-            await self._await_stable(max_s=1.2)
-            await self._clear_system_ui_at_start()
-            node = await self._capture_initial_screen()
-            if node.screen_id in self._keypad_screens:
-                is_new = self.graph.add_node(node)
-                if node.screen_id not in self.graph.launch_screens:
-                    self.graph.launch_screens.append(node.screen_id)
-                self.current_screen_id = node.screen_id
-                await self._on_screen_landed(node, is_new=is_new, step=self.step_idx)
-                ok = await self._enter_pin_here(self.step_idx)
-                unlocked = bool(ok) and (self.current_screen_id not in self._keypad_screens)
-                if unlocked:
-                    await asyncio.sleep(1.6)
-                    await self._await_stable(max_s=1.8)
-                return unlocked
-        except Exception:
-            logger.debug("unlock_initial_pin_if_needed skipped", exc_info=True)
-        return False
-
     async def run(self) -> AppGraph:
         """Run the PUCT + Go-Explore loop until all frontiers are exhausted.
 

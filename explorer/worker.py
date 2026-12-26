@@ -390,11 +390,67 @@ class BackendClient:
             await self.post_heartbeat()
             return True
         if 200 <= resp.status_code < 300:
+            try:
+                body = resp.json()
+                if isinstance(body, dict) and body.get("pending_device_ops"):
+                    await self.process_pending_device_ops(body["pending_device_ops"])
+            except Exception:
+                logger.debug("pending_device_ops handling skipped", exc_info=True)
             return True
         logger.warning(
             "send_heartbeat rejected: %s %s", resp.status_code, resp.text[:200]
         )
         return False
+
+    async def process_pending_device_ops(self, ops: list[dict[str, Any]]) -> None:
+        """Execute pending dictionary emulator create/delete ops requested by backend."""
+        from explorer.device_builds import execute_pending_device_op
+
+        for op in ops:
+            dc_id = str(op.get("device_config_id") or "").strip()
+            if not dc_id:
+                continue
+            try:
+                outcome = await execute_pending_device_op(op)
+            except Exception as exc:
+                outcome = {"status": "error", "state_detail": str(exc)[:300]}
+            await self.complete_device_op(dc_id, outcome)
+
+    async def complete_device_op(
+        self, device_config_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        try:
+            resp = await self._client.post(
+                f"{self._base_url}/api/internal/runs/device-ops/{device_config_id}/complete",
+                headers=self._headers,
+                json=payload,
+            )
+            if 200 <= resp.status_code < 300:
+                return resp.json()
+        except httpx.HTTPError as exc:
+            logger.warning("complete_device_op(%s) failed: %s", device_config_id, exc)
+        return None
+
+    async def update_device_installed_apps(
+        self,
+        device_config_id: str,
+        *,
+        target_udid: str | None,
+        state_detail: str | None,
+        installed_apps: list[dict[str, Any]],
+    ) -> None:
+        try:
+            await self._client.post(
+                f"{self._base_url}/api/internal/runs/devices/{device_config_id}/installed-apps",
+                headers=self._headers,
+                json={
+                    "target_udid": target_udid,
+                    "state_detail": state_detail,
+                    "installed_apps": installed_apps,
+                },
+            )
+        except httpx.HTTPError as exc:
+            logger.debug("update_device_installed_apps failed: %s", exc)
 
     async def download_app_archive(
         self,
@@ -510,28 +566,6 @@ class BackendClient:
             logger.warning(
                 "post_defect rejected: %s %s", resp.status_code, resp.text,
             )
-
-    async def post_baseline_snapshot(
-        self, run_id: str, payload: dict[str, Any]
-    ) -> dict[str, Any] | None:
-        """Register an auto-captured authenticated baseline simulator snapshot."""
-        try:
-            resp = await self._client.post(
-                f"{self._base_url}/api/internal/runs/{run_id}/baseline-snapshot",
-                headers=self._headers,
-                json=payload,
-            )
-        except httpx.HTTPError as exc:
-            logger.warning("post_baseline_snapshot failed: %s", exc)
-            return None
-        if resp.status_code >= 300:
-            logger.warning(
-                "post_baseline_snapshot rejected: %s %s",
-                resp.status_code,
-                resp.text,
-            )
-            return None
-        return resp.json()
 
     async def get_module_assignment(self, role: str) -> dict[str, Any] | None:
         """PER-195: resolve a ModuleRole to its assigned LLM passport.
@@ -745,14 +779,12 @@ class RealExecutor:
         os_version = config.get("os_version")
         app_file_path = config.get("app_file_path")
         parallel_workers = max(1, min(4, int(config.get("parallel_workers") or 1)))
-        # PER-162: if the run was created with a baseline UDID, we
-        # clone that pre-configured sim instead of creating fresh
-        # and reinstalling the app. The baseline is operator-managed:
-        # they boot it once, log into the app, dismiss onboarding,
-        # grant permissions — every clone starts in that authorised
-        # state. Mutually exclusive with the create+install path
-        # below (clone wins when both are set).
-        baseline_udid = config.get("baseline_udid")
+        device_config_id = str(config.get("device_config_id") or "").strip() or None
+        device_name = str(config.get("device_name") or "").strip() or None
+        device_kind = str(config.get("device_kind") or "emulator").strip().lower()
+        target_udid = str(config.get("target_udid") or "").strip() or None
+        install_mode = str(config.get("install_mode") or ("side_by_side" if app_file_path else "use_installed")).strip().lower()
+        reset_app_data = bool(config.get("reset_app_data", False))
 
         uploads_base = os.environ.get(
             "TA_APP_UPLOADS_DIR",
@@ -830,87 +862,204 @@ class RealExecutor:
 
             mirror_init_task = asyncio.create_task(_init_mirror_bg())
 
-        if baseline_udid:
-            from explorer.simulator import IOSSimulatorManager
+        if device_config_id or target_udid:
+            from explorer.device_builds import (
+                execute_pending_device_op,
+                list_android_installed_apps,
+                list_ios_installed_apps_sync,
+                prepare_android_side_by_side_apk,
+                prepare_ios_side_by_side_bundle,
+                reset_installed_app_data,
+            )
+            from explorer.simulator import (
+                AndroidEmulatorManager,
+                IOSSimulatorManager,
+            )
 
             try:
-                await event_sink({
-                    "type": "log", "step_idx": 0,
-                    "message": f"Клонирование слепка авторизованной сессии {baseline_udid[:8]}…",
-                })
-                sim_manager = IOSSimulatorManager(device_type or "", os_version or "")
-                device_id = await sim_manager.clone_from(baseline_udid, run_id)
-                await event_sink({
-                    "type": "log", "step_idx": 0,
-                    "message": f"Запуск клона симулятора {device_id[:8]}…",
-                })
-                booted_id = await sim_manager.boot()
-                if booted_id:
-                    device_id = booted_id
-                _launch_live_mirror_now(device_id)
-                full_app_path = await self._resolve_app_path(config, uploads_base, event_sink)
-                try:
-                    await sim_manager.launch(bundle_id)
-                except Exception as launch_exc:
-                    if not full_app_path:
-                        raise
-                    logger.warning(
-                        "Direct bundle launch on snapshot clone failed (%s); falling back to simctl install",
-                        launch_exc,
-                    )
-                    await event_sink({
-                        "type": "log", "step_idx": 0,
-                        "message": "Повторная регистрация бандла поверх слепка сессии…",
-                    })
-                    await sim_manager.install(full_app_path)
-                    await sim_manager.launch(bundle_id)
+                backend_cli: BackendClient | None = config.get("_backend_client")
+                cache_root = Path(
+                    config.get("_cache_dir")
+                    or os.environ.get("TA_CACHE_DIR")
+                    or DEFAULT_CACHE_DIR
+                ).expanduser()
+                sbs_cache_dir = cache_root / "sbs-builds" / run_id
 
-                want_peers = (
-                    parallel_workers > 1
-                    and platform == "ios"
-                    and not (config.get("scenarios") or [])
-                    and not (config.get("replay_actions") or [])
-                )
-                if want_peers:
+                if device_kind == "physical":
+                    if not target_udid:
+                        raise RuntimeError("Для физического устройства не задан UDID / серийный номер")
+                    device_id = target_udid
+                    _launch_live_mirror_now(device_id)
+                    if install_mode in ("side_by_side", "replace") and app_file_path:
+                        full_app_path = await self._resolve_app_path(config, uploads_base, event_sink)
+                        if full_app_path:
+                            await event_sink({"type": "log", "step_idx": 0, "message": "Установка сборки на физическое устройство…"})
+                            if platform == "android":
+                                mgr_tmp = AndroidEmulatorManager(device_type or "", os_version or "")
+                                mgr_tmp.serial = device_id
+                                if install_mode == "side_by_side":
+                                    existing_apps = await list_android_installed_apps(device_id)
+                                    existing_ids = {a["bundle_id"] for a in existing_apps}
+                                    full_app_path, bundle_id, created_sbs = await prepare_android_side_by_side_apk(
+                                        full_app_path, bundle_id, existing_ids, sbs_cache_dir
+                                    )
+                                    config["bundle_id"] = bundle_id
+                                await mgr_tmp.install(full_app_path)
+                            else:
+                                from explorer.device_builds import _run_cmd
+                                rc, _, err = await _run_cmd(
+                                    "xcrun", "devicectl", "device", "install", "app",
+                                    "--device", device_id, full_app_path, timeout=180.0
+                                )
+                                if rc != 0:
+                                    raise RuntimeError(f"Ошибка установки на iOS-устройство: {err}")
+                    if reset_app_data:
+                        await reset_installed_app_data(platform, target_udid=device_id, bundle_id=bundle_id, serial=device_id)
+                        await event_sink({"type": "log", "step_idx": 0, "message": "🧹 Данные предыдущего прогона приложения очищены"})
+                    if platform == "android":
+                        mgr_tmp = AndroidEmulatorManager(device_type or "", os_version or "")
+                        mgr_tmp.serial = device_id
+                        await mgr_tmp.launch(bundle_id)
+                    else:
+                        from explorer.device_builds import _run_cmd
+                        await _run_cmd("xcrun", "devicectl", "device", "process", "launch", "--device", device_id, bundle_id, timeout=30.0)
                     peer_udids = []
-                    for idx in range(1, parallel_workers):
-                        try:
-                            mgr = IOSSimulatorManager(device_type or "", os_version or "")
-                            extra_sim_managers.append(mgr)
-                            p_uid = await mgr.clone_from(baseline_udid, run_id, suffix=f"-w{idx}")
-                            b_uid = await mgr.boot()
-                            if b_uid:
-                                p_uid = b_uid
-                            try:
-                                await mgr.launch(bundle_id)
-                            except Exception:
-                                if full_app_path:
-                                    await mgr.install(full_app_path)
-                                    await mgr.launch(bundle_id)
-                                else:
-                                    raise
-                            peer_udids.append(p_uid)
-                        except Exception as peer_exc:
-                            logger.warning("Baseline peer clone w%d skipped: %s", idx, peer_exc)
                 else:
-                    peer_udids = []
+                    # Persistent dictionary emulator (iOS Simulator or Android AVD)
+                    if not target_udid:
+                        await event_sink({
+                            "type": "log",
+                            "step_idx": 0,
+                            "message": f"Создание эмулятора «{device_name or device_type}» из справочника…",
+                        })
+                        created_op = await execute_pending_device_op(
+                            {
+                                "op": "create",
+                                "device_config_id": device_config_id or run_id,
+                                "name": device_name or f"Markov {device_type}",
+                                "platform": platform,
+                                "device_identifier": device_type or "",
+                                "os_identifier": os_version or "",
+                            }
+                        )
+                        if created_op.get("status") != "ready" or not created_op.get("target_udid"):
+                            raise RuntimeError(
+                                f"Не удалось создать эмулятор: {created_op.get('state_detail') or 'unknown error'}"
+                            )
+                        target_udid = str(created_op["target_udid"])
+                        if backend_cli is not None and device_config_id:
+                            await backend_cli.complete_device_op(device_config_id, created_op)
 
-                await event_sink({
-                    "type": "log", "step_idx": 0,
-                    "message": "Клон симулятора запущен из слепка авторизованной сессии",
-                })
+                    if platform == "android":
+                        sim_manager = AndroidEmulatorManager(device_type or "", os_version or "")
+                        await sim_manager.attach_existing(target_udid)
+                        await event_sink({
+                            "type": "log",
+                            "step_idx": 0,
+                            "message": f"Подготовка Android-эмулятора «{device_name or target_udid}»…",
+                        })
+                        device_id = await sim_manager.boot()
+                    else:
+                        sim_manager = IOSSimulatorManager(device_type or "", os_version or "")
+                        await sim_manager.attach_existing(target_udid)
+                        if not getattr(sim_manager, "_already_booted", False):
+                            await event_sink({
+                                "type": "log",
+                                "step_idx": 0,
+                                "message": f"Запуск эмулятора «{device_name or target_udid[:8]}»…",
+                            })
+                        booted_id = await sim_manager.boot()
+                        device_id = booted_id or target_udid
+
+                    _launch_live_mirror_now(device_id)
+
+                    if platform == "android":
+                        existing_apps = await list_android_installed_apps(device_id)
+                    else:
+                        existing_apps = await asyncio.to_thread(list_ios_installed_apps_sync, device_id)
+                    existing_ids = {a["bundle_id"] for a in existing_apps}
+
+                    if install_mode == "use_installed":
+                        if bundle_id not in existing_ids:
+                            raise RuntimeError(
+                                f"Сборка «{bundle_id}» не установлена на выбранном эмуляторе. "
+                                "Загрузите сборку или выберите другое установленное приложение."
+                            )
+                        await event_sink({
+                            "type": "log",
+                            "step_idx": 0,
+                            "message": f"Запуск уже установленной сборки «{bundle_id}»…",
+                        })
+                    else:
+                        full_app_path = await self._resolve_app_path(config, uploads_base, event_sink)
+                        if not full_app_path:
+                            raise RuntimeError("Файл сборки не найден для установки на эмулятор")
+                        created_sbs = False
+                        if install_mode == "side_by_side":
+                            upload_slug = str(app_file_path or "").split("/", 1)[0] or None
+                            if platform == "android":
+                                full_app_path, bundle_id, created_sbs = await prepare_android_side_by_side_apk(
+                                    full_app_path, bundle_id, existing_ids, sbs_cache_dir
+                                )
+                            else:
+                                full_app_path, bundle_id, created_sbs = await prepare_ios_side_by_side_bundle(
+                                    full_app_path, existing_ids, sbs_cache_dir, upload_id=upload_slug
+                                )
+                            config["bundle_id"] = bundle_id
+
+                        await event_sink({
+                            "type": "log",
+                            "step_idx": 0,
+                            "message": (
+                                f"📦 Установка новой сборки «{bundle_id}» рядом с существующими…"
+                                if created_sbs
+                                else f"Установка сборки «{bundle_id}» на эмулятор…"
+                            ),
+                        })
+                        await sim_manager.install(full_app_path)
+
+                    if reset_app_data:
+                        await reset_installed_app_data(
+                            platform,
+                            target_udid=target_udid,
+                            bundle_id=bundle_id,
+                            serial=device_id,
+                        )
+                        await event_sink({
+                            "type": "log",
+                            "step_idx": 0,
+                            "message": "🧹 Данные предыдущего прогона приложения очищены",
+                        })
+
+                    if backend_cli is not None and device_config_id:
+                        updated_apps = (
+                            await list_android_installed_apps(device_id)
+                            if platform == "android"
+                            else await asyncio.to_thread(list_ios_installed_apps_sync, device_id)
+                        )
+                        await backend_cli.update_device_installed_apps(
+                            device_config_id,
+                            target_udid=target_udid,
+                            state_detail="Booted",
+                            installed_apps=updated_apps,
+                        )
+
+                    await sim_manager.launch(bundle_id)
+                    peer_udids = []
+                    await event_sink({
+                        "type": "log",
+                        "step_idx": 0,
+                        "message": f"Приложение «{bundle_id}» запущено, начинаем прогон…",
+                    })
             except Exception as exc:
-                logger.exception(
-                    "Baseline clone failed for run %s (baseline=%s)",
-                    run_id, baseline_udid,
-                )
+                logger.exception("Persistent target setup failed for run %s", run_id)
                 await _stop_live_mirror()
-                for mgr in ([sim_manager] if sim_manager else []) + list(extra_sim_managers):
+                for mgr in list(extra_sim_managers):
                     try:
                         await mgr.cleanup()
                     except Exception:
-                        logger.exception("Clone cleanup also failed")
-                raise RuntimeError(f"Baseline clone failed: {exc}") from exc
+                        pass
+                raise RuntimeError(f"Ошибка подготовки устройства: {exc}") from exc
 
         elif device_type and os_version:
             from explorer.simulator import (
@@ -1337,69 +1486,7 @@ class RealExecutor:
             # free exploration. Runs in HYBRID/AI/MC alike — works
             # purely off the controller and emits scenario.* events.
             scenarios_cfg = list(config.get("scenarios") or [])
-            save_baseline_name = (config.get("save_baseline_name") or "").strip()
             auth_scenario_id = (config.get("auth_scenario_id") or "").strip()
-
-            _pin_keys_present = any(
-                k in (config.get("test_data") or {}) for k in ("pin", "pin_code")
-            )
-            _ran_initial_pin_check = False
-            if (baseline_udid or _pin_keys_present) and hasattr(loop, "unlock_initial_pin_if_needed"):
-                _ran_initial_pin_check = True
-                unlocked = await loop.unlock_initial_pin_if_needed()
-                if unlocked:
-                    await event_sink({
-                        "type": "log",
-                        "step_idx": 0,
-                        "message": "🔓 Быстрая разблокировка сессии по ПИН-коду из хранилища выполнена",
-                    })
-
-            async def _capture_baseline_snapshot_now() -> None:
-                nonlocal mirror_init_task
-                if (
-                    not save_baseline_name
-                    or sim_manager is None
-                    or platform != "ios"
-                    or not hasattr(sim_manager, "save_baseline_clone")
-                ):
-                    return
-                await event_sink({
-                    "type": "log",
-                    "step_idx": 0,
-                    "message": f"💾 Сохранение слепка авторизованной сессии «{save_baseline_name}»…",
-                })
-                await _stop_live_mirror()
-                mirror_init_task = None
-                if disconnect_fn is not None:
-                    try:
-                        await disconnect_fn()
-                    except Exception:
-                        pass
-                snap_udid = await sim_manager.save_baseline_clone(run_id)
-                post_snap = config.get("_post_baseline_snapshot")
-                if post_snap is not None:
-                    await post_snap(
-                        run_id,
-                        {
-                            "name": save_baseline_name,
-                            "simulator_udid": snap_udid,
-                            "device_type": device_type,
-                            "os_version": os_version,
-                        },
-                    )
-                await event_sink({
-                    "type": "log",
-                    "step_idx": 0,
-                    "message": f"✓ Слепок сессии «{save_baseline_name}» сохранён ({snap_udid[:8]})",
-                })
-                # Reboot and relaunch primary simulator so remaining scenarios / free exploration continue
-                await sim_manager.boot()
-                _launch_live_mirror_now(device_id)
-                await sim_manager.launch(bundle_id)
-                if connect_fn is not None:
-                    await connect_fn(udid=device_id)
-                if hasattr(loop, "unlock_initial_pin_if_needed"):
-                    await loop.unlock_initial_pin_if_needed()
 
             if scenarios_cfg:
                 try:
@@ -1559,39 +1646,7 @@ class RealExecutor:
                     sr.context_agent = _ag.get("context")
                     sr.reflection_agent = _ag.get("reflection")
 
-                    # If a dedicated auth_scenario_id precedes additional post-login
-                    # scenarios AND save_baseline_name is requested, run auth first,
-                    # capture the clean post-auth snapshot, then run business scenarios.
-                    if (
-                        save_baseline_name
-                        and auth_scenario_id
-                        and len(scenarios_cfg) > 1
-                        and str(scenarios_cfg[0].get("id") or "") == auth_scenario_id
-                    ):
-                        sr.scenarios = [scenarios_cfg[0]]
-                        auth_summary = await sr.run_all()
-                        logger.info("[scenario:auth] summary: %s", auth_summary)
-                        if (
-                            isinstance(auth_summary, dict)
-                            and int(auth_summary.get("failed") or 0) > 0
-                            and int(auth_summary.get("completed") or 0) == 0
-                        ):
-                            err_msg = (
-                                "Профиль входа завершился с ошибкой (авторизация не пройдена) — "
-                                "сохранение слепка и дальнейший обход остановлены."
-                            )
-                            await event_sink({
-                                "type": "log",
-                                "step_idx": 0,
-                                "message": f"⛔ {err_msg}",
-                            })
-                            raise RuntimeError(err_msg)
-                        await _capture_baseline_snapshot_now()
-                        save_baseline_name = ""  # already captured
-                        sr.scenarios = scenarios_cfg[1:]
-                        sr_summary = await sr.run_all()
-                    else:
-                        sr_summary = await sr.run_all()
+                    sr_summary = await sr.run_all()
 
                     logger.info("[scenario] summary: %s", sr_summary)
                     if (
@@ -1609,8 +1664,6 @@ class RealExecutor:
                             "message": f"⛔ {err_msg}",
                         })
                         raise RuntimeError(err_msg)
-                    if save_baseline_name and int((sr_summary or {}).get("completed") or 0) > 0:
-                        await _capture_baseline_snapshot_now()
                 except RunCancelled:
                     # PER-110 follow-up: when the run is cancelled
                     # while scenarios are still running, propagate
@@ -2041,7 +2094,6 @@ async def execute_one_run(
     # the BackendClient talks to our backend.
     config["_backend_client"] = client
     config["_post_defect"] = client.post_defect
-    config["_post_baseline_snapshot"] = client.post_baseline_snapshot
     # Same idea for the worker token — ScenarioRunner uses it to call
     # the backend's RAG endpoint to verify expected_result against
     # linked spec documents. Inject so the executor doesn't have to
@@ -2298,6 +2350,7 @@ async def worker_loop(
         after worker startup.
         """
         try:
+            from explorer.device_builds import discover_host_targets
             from explorer.simulator import (
                 AndroidEmulatorManager,
                 IOSSimulatorManager,
@@ -2307,16 +2360,25 @@ async def worker_loop(
             ios_devices = await IOSSimulatorManager.list_device_types()
             android_images = await AndroidEmulatorManager.list_system_images()
             android_devices = await AndroidEmulatorManager.list_device_types()
+            discovered_devices = await discover_host_targets()
 
             config_payload = {
                 "runtimes": ios_runtimes + android_images,
                 "device_types": ios_devices + android_devices,
+                "discovered_devices": discovered_devices,
             }
-            await client._client.post(
+            resp = await client._client.post(
                 f"{backend_url}/api/internal/runs/config",
                 headers={"Authorization": f"Bearer {worker_token}"},
                 json=config_payload,
             )
+            if 200 <= resp.status_code < 300:
+                try:
+                    data = resp.json()
+                    if isinstance(data, dict) and data.get("pending_device_ops"):
+                        await client.process_pending_device_ops(data["pending_device_ops"])
+                except Exception:
+                    pass
             return True
         except Exception:
             logger.exception("Failed to report simulator config")
@@ -2350,9 +2412,6 @@ async def worker_loop(
             warmed_pools = await IOSSimulatorManager.warm_default_pool()
             if warmed_pools:
                 logger.info("Warming standby simulator pool for %d template(s)", warmed_pools)
-            warmed_snaps = await IOSSimulatorManager.warm_baseline_snapshots(max_snapshots=1)
-            if warmed_snaps:
-                logger.info("Warming standby clone for %d baseline snapshot(s)", warmed_snaps)
         except Exception:
             logger.exception("Failed to clean up orphan simulators")
 
