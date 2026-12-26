@@ -122,9 +122,9 @@ OUTCOME_FIRST_POLL_S = 0.21
 OUTCOME_POLL_S = 0.15
 STABLE_POLL_S = 0.15
 OUTCOME_MAX_S = 2.2
-OUTCOME_IDLE_S = 0.21
-OUTCOME_BACK_IDLE_S = 0.52
-OUTCOME_FAST_IDLE_MAX_S = 0.21
+OUTCOME_IDLE_S = 0.20
+OUTCOME_BACK_IDLE_S = 0.50
+OUTCOME_FAST_IDLE_MAX_S = 0.20
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.50
 ROLE_CALL_TIMEOUT_S = 3.5
@@ -175,7 +175,7 @@ MAX_ALTERNATIVE_ROUTES = 2
 
 # Failed navigations in a row, with no action reaching another screen in
 # between, that mean the environment is down rather than one screen being
-# out of reach. aweassist run 8: the test backend answered «no healthy
+# out of reach. sample app run 8: the test backend answered «no healthy
 # upstream» at 01:53, the PIN was «not accepted» twice, and 25 screens (42
 # actions) were written off in 23 minutes. Run 4's genuine failures came
 # two at a time, with working actions in between.
@@ -211,7 +211,7 @@ EventCallback = Callable[[dict], "None | Awaitable[None]"]
 # Actions that open system UI running in its own process — photo picker,
 # camera, share sheet, document picker. It is drawn over the app but is
 # missing from the app's AX tree, so the agent keeps «seeing» the screen
-# underneath and taps blindly into the system UI (aweassist run 3: after
+# underneath and taps blindly into the system UI (sample app run 3: after
 # «Выбрать из галереи» the taps meant for «Справки и выписки», «Договоры»…
 # landed in the Photos picker).
 _SYSTEM_UI_TRIGGER_RE = re.compile(
@@ -241,14 +241,14 @@ async def _yield_once() -> None:
 
 
 # Without priors PUCT breaks ties in AX-tree order — top to bottom — so the
-# tab bar, last in the tree, came last: aweassist run 2 reached «Платежи» at
+# tab bar, last in the tree, came last: sample app run 2 reached «Платежи» at
 # step 50 and «Чаты» at 166, behind a hundred cards on the main screen.
 # Tabs open whole sections; trying them first maps the app breadth-first.
 #
 # A tab leads to the same section from every screen, though, so once it has
 # been tapped it drops below ordinary actions everywhere (TAB_VISITED_WEIGHT):
 # with the boost kept, every screen inside a section re-tried all five tabs
-# first (aweassist run 3, steps 63–69: nothing but tab hops).
+# first (sample app run 3, steps 63–69: nothing but tab hops).
 TAB_BAR_PRIOR_WEIGHT = 10.0
 TAB_VISITED_WEIGHT = 0.1
 FORM_FIELD_PRIOR_WEIGHT = 1.5
@@ -428,6 +428,7 @@ class ExplorationEngine:
         self.defect_callback = defect_callback
         self.pbt_enabled = pbt_enabled
         self._safety_verdicts: dict[tuple[str, str], tuple[bool, list[str]]] = {}
+        self._semantic_safety_cache: dict[tuple[object, str, str], tuple[bool, list[str]]] = {}
         self._critic_scores: dict[tuple[str, str], float] = {}
         self._screen_contexts: dict[str, str] = {}
         self._screen_embeddings: dict[str, list[float]] = {}
@@ -460,7 +461,7 @@ class ExplorationEngine:
         self.form_filler = FormFiller(test_data=test_data, pbt_enabled=pbt_enabled)
         # Labels / accessibility ids the agent must never act on — e.g. an
         # app's debug environment switcher, where exploring would select
-        # «Production» and log in to a live backend (aweassist).
+        # «Production» and log in to a live backend (sample app).
         # Exact labels or ids, and «~part» for any label or id containing
         # «part» (any case): Wikipedia's write actions are many buttons
         # («Edit section», «Publish changes», «Add topic»…) on a live site.
@@ -559,10 +560,11 @@ class ExplorationEngine:
                     self.graph.launch_screens.append(node.screen_id)
                 self.current_screen_id = node.screen_id
                 await self._on_screen_landed(node, is_new=is_new, step=self.step_idx)
-                unlocked = await self._enter_pin_here(self.step_idx)
+                ok = await self._enter_pin_here(self.step_idx)
+                unlocked = bool(ok) and (self.current_screen_id not in self._keypad_screens)
                 if unlocked:
-                    await asyncio.sleep(2.4)
-                    await self._await_stable(max_s=2.0)
+                    await asyncio.sleep(1.6)
+                    await self._await_stable(max_s=1.8)
                 return unlocked
         except Exception:
             logger.debug("unlock_initial_pin_if_needed skipped", exc_info=True)
@@ -746,7 +748,7 @@ class ExplorationEngine:
                             )
                     if frontier is None and not unexplored:
                         if self._pin_failures >= MAX_PIN_FAILURES:
-                            # aweassist run 10: the PIN was «not accepted»
+                            # sample app run 10: the PIN was «not accepted»
                             # twice on the launch screen, two screens were
                             # found and the report said «Stopped early: no».
                             self.graph.stop_reason = PIN_REJECTED_REASON
@@ -964,7 +966,7 @@ class ExplorationEngine:
                 # Stuck detection: this screen's recent actions lead nowhere.
                 # Explore elsewhere first and come back to the rest later —
                 # writing them off (the old behaviour) dropped 99 of 111
-                # actions on aweassist «Счета», most of them below the fold.
+                # actions on sample app «Счета», most of them below the fold.
                 if self._stuck_count >= MAX_STUCK_COUNT:
                     await self._consult_reflection(step)
                     rem_non_back = [
@@ -1389,27 +1391,75 @@ class ExplorationEngine:
             self.puct.update_priors(screen_id, priors)
             self._update_archive_for(screen_id)
 
+    def _semantic_safety_key(
+        self, element: ElementSnapshot
+    ) -> tuple[object, str, str] | None:
+        lbl = (element.label or "").strip()
+        tid = (element.test_id or "").strip()
+        if _RISKY_ACTION_RE.search(f"{lbl} {tid}"):
+            return None
+        return (element.kind, lbl.lower(), tid.lower())
+
     async def _precheck_screen_safety(self, node: ScreenNode) -> None:
         safety_agent = self.agents.get("safety")
         if safety_agent is None:
             return
-        sem = asyncio.Semaphore(4)
         # Prioritize risky-looking labels first so their verdicts arrive earliest.
         ordered = sorted(
             node.interactive_elements,
             key=lambda el: 0 if _RISKY_ACTION_RE.search(f"{el.label or ''} {el.test_id or ''}") else 1,
-        )
+        )[:24]
+        ctx = f"{node.name or node.screen_id[:8]} ({self._screen_contexts.get(node.screen_id, '')})"
 
-        async def _one(el: ElementSnapshot) -> None:
+        uncached: list[tuple[ElementSnapshot, str, str, tuple[object, str, str] | None]] = []
+        for el in ordered:
             aid = action_id_for(el)
+            cache_key = (node.screen_id, aid)
+            if cache_key in self._safety_verdicts:
+                continue
+            sem_key = self._semantic_safety_key(el)
+            if sem_key is not None and sem_key in self._semantic_safety_cache:
+                self._safety_verdicts[cache_key] = self._semantic_safety_cache[sem_key]
+                continue
+            desc = f"{el.kind} on label={el.label!r} id={el.test_id!r}"
+            uncached.append((el, aid, desc, sem_key))
+
+        if not uncached:
+            return
+
+        if hasattr(safety_agent, "check_batch"):
+            batch_items = [(aid, desc) for (_el, aid, desc, _sem) in uncached]
+            try:
+                verdicts = await asyncio.wait_for(
+                    safety_agent.check_batch(batch_items, ctx),
+                    timeout=ROLE_CALL_TIMEOUT_S,
+                )
+            except Exception:
+                return
+            if isinstance(verdicts, dict):
+                for _el, aid, _desc, sem_key in uncached:
+                    verdict = verdicts.get(aid)
+                    if verdict is not None:
+                        pair = (verdict.safe, verdict.categories)
+                        self._safety_verdicts[(node.screen_id, aid)] = pair
+                        if sem_key is not None and verdict.safe:
+                            self._semantic_safety_cache[sem_key] = pair
+            return
+
+        sem = asyncio.Semaphore(4)
+
+        async def _one(
+            _el: ElementSnapshot,
+            aid: str,
+            desc: str,
+            sem_key: tuple[object, str, str] | None,
+        ) -> None:
             cache_key = (node.screen_id, aid)
             if cache_key in self._safety_verdicts:
                 return
             async with sem:
                 if cache_key in self._safety_verdicts:
                     return
-                ctx = f"{node.name or node.screen_id[:8]} ({self._screen_contexts.get(node.screen_id, '')})"
-                desc = f"{el.kind} on label={el.label!r} id={el.test_id!r}"
                 try:
                     verdict = await asyncio.wait_for(
                         safety_agent.check(action_description=desc, screen_context=ctx),
@@ -1418,9 +1468,12 @@ class ExplorationEngine:
                 except Exception:
                     return
                 if verdict is not None:
-                    self._safety_verdicts[cache_key] = (verdict.safe, verdict.categories)
+                    pair = (verdict.safe, verdict.categories)
+                    self._safety_verdicts[cache_key] = pair
+                    if sem_key is not None and verdict.safe:
+                        self._semantic_safety_cache[sem_key] = pair
 
-        await asyncio.gather(*(_one(el) for el in ordered[:24]), return_exceptions=True)
+        await asyncio.gather(*(_one(*entry) for entry in uncached), return_exceptions=True)
 
     async def _classify_screen_context(self, node: ScreenNode) -> None:
         ctx_agent = self.agents.get("context")
@@ -1628,14 +1681,19 @@ class ExplorationEngine:
         if safety_agent is None:
             return True
         cache_key = (screen_id, action_id)
+        sem_key = self._semantic_safety_key(element)
         cached = self._safety_verdicts.get(cache_key)
+        if cached is None and sem_key is not None:
+            cached = self._semantic_safety_cache.get(sem_key)
+            if cached is not None:
+                self._safety_verdicts[cache_key] = cached
         if cached is not None:
             ok, cats = cached
         else:
             node = self.graph.nodes.get(screen_id)
             ctx = f"{node.name or screen_id[:8]} ({self._screen_contexts.get(screen_id, '')})" if node else screen_id[:8]
             desc = f"{element.kind} on label={element.label!r} id={element.test_id!r}"
-            is_risky = bool(_RISKY_ACTION_RE.search(f"{element.label or ''} {element.test_id or ''}"))
+            is_risky = sem_key is None
             if not is_risky:
                 # Benign navigation tap without a cached verdict yet: audit in
                 # background so the tap is not stalled on HTTP round-trip.
@@ -1648,7 +1706,10 @@ class ExplorationEngine:
                     except Exception:
                         return
                     if verdict is not None:
-                        self._safety_verdicts[cache_key] = (verdict.safe, verdict.categories)
+                        pair = (verdict.safe, verdict.categories)
+                        self._safety_verdicts[cache_key] = pair
+                        if sem_key is not None and verdict.safe:
+                            self._semantic_safety_cache[sem_key] = pair
 
                 self._spawn_role_task(_bg_safety())
                 await _yield_once()
@@ -2268,13 +2329,46 @@ class ExplorationEngine:
                 if self.coordinator is not None:
                     await self.coordinator.publish_edge(explored_edge, self.worker_id)
 
+    def _resolve_form_field_value(self, field: ElementSnapshot) -> str | None:
+        """Resolve a happy-path value for ``field``.
+
+        When vault ``test_data`` is explicitly configured for the run, only
+        fields matching ``test_data`` are filled. During unconfigured free
+        exploration (``test_data`` empty), non-sensitive non-credential fields
+        (e.g. profile edit name/email, search, generic inputs) get a benign
+        synthetic sample without restarting the app or inventing credentials.
+        """
+        val = self.form_filler.get_valid_value_for(field)
+        if val is not None:
+            return val
+        from explorer.form_filler import is_sensitive_field
+        if is_sensitive_field(field):
+            return None
+        field_type = self.form_filler.classify(field)
+        if self.form_filler.test_data:
+            # Never fabricate credentials, identity fields, or numeric amounts when
+            # vault test_data is configured; still allow harmless search queries so
+            # post-login Search screens are explored end-to-end.
+            if field_type == "search":
+                return "test query"
+            return None
+        _NON_CREDENTIAL_DEFAULTS = {
+            "name": "Alex",
+            "email": "user@example.test",
+            "search": "test query",
+            "number": "1",
+            "url": "https://example.test",
+            "generic": "sample",
+        }
+        return _NON_CREDENTIAL_DEFAULTS.get(field_type)
+
     async def _fill_and_submit(self, fields: list[ElementSnapshot]) -> ElementSnapshot | None:
-        """Fill fields that have matching ``test_data``, then tap submit if any field was filled."""
+        """Fill fields that have matching ``test_data`` (or non-sensitive free-explore defaults), then submit."""
         pre_node = self.graph.nodes.get(self.current_screen_id) if self.current_screen_id else None
         pre_submit = self._find_submit_button(pre_node) if pre_node is not None else None
         filled_any = False
         for field in fields:
-            valid_value = self.form_filler.get_valid_value_for(field)
+            valid_value = self._resolve_form_field_value(field)
             if valid_value is None:
                 logger.info(
                     "Skipping field %r (%r): no matching test_data selected for run",
@@ -2393,7 +2487,7 @@ class ExplorationEngine:
     async def _await_pin_verdict(self) -> ScreenNode:
         """The screen after the PIN, once the app has decided.
 
-        aweassist checks the code on its server with a spinner over the
+        sample app checks the code on its server with a spinner over the
         keypad. With faster reads (AXe 2, run 10) the agent took the keypad
         under the spinner for a rejection and typed the PIN again over the
         running check, twice: «PIN not accepted» 2/2 and the run was over.
@@ -2423,7 +2517,7 @@ class ExplorationEngine:
 
         tapped_submit = await self._fill_and_submit(all_fields)
         if tapped_submit is None and all(
-            self.form_filler.get_valid_value_for(f) is None for f in all_fields
+            self._resolve_form_field_value(f) is None for f in all_fields
         ):
             self.form_filler._tried_variants.setdefault(trigger_field.uid(), set())
             self.form_filler._tried_variants[trigger_field.uid()].add("valid")
@@ -2461,7 +2555,7 @@ class ExplorationEngine:
         # carries the raw secret. Non-sensitive values (ФИО / phone
         # / search) stay verbatim — diagnosability matters for them.
         from explorer.form_filler import redact_value
-        valid_value = self.form_filler.get_valid_value_for(trigger_field)
+        valid_value = self._resolve_form_field_value(trigger_field)
         redacted_val = redact_value(trigger_field, valid_value)
         self._last_input_value = redacted_val
         action = ActionDetail(
@@ -2663,37 +2757,102 @@ class ExplorationEngine:
     async def _clear_system_ui_at_start(self) -> None:
         """Clear SpringBoard alerts shown on launch, before the first capture.
 
-        Heavy iOS builds (e.g. AWeassist ~1.2 GB) can take 6-12 s after
-        ``simctl launch`` before the AX tree responds and on-launch
-        SpringBoard alerts (notification permission + AX-invisible icon-change
-        notice) appear. Poll until the AX tree comes online, dismiss every
-        SpringBoard overlay, and verify once more after a short settle so
-        ScenarioRunner and free exploration always start on the real app UI.
+        Heavy iOS builds (e.g. ~1.2 GB) can take 6-12 s after ``simctl launch``
+        before the AX tree responds and on-launch SpringBoard alerts
+        (notification permission + AX-invisible icon-change notice) appear.
+        Prefers non-granting dismiss buttons (``Don't Allow`` / ``Not Now`` /
+        ``Cancel``) consistently with ``_dismiss_system_popup`` and bounds
+        poll iterations so mocked ``asyncio.sleep`` never spins on wall clock.
         """
-        from explorer.axe_client import dismiss_system_alert_once
-
+        _SAFE_LAUNCH_DISMISS_PREF = (
+            "Not Now", "Не сейчас", "Cancel", "Отмена",
+            "Don't Allow", "Don’t Allow", "Don't allow", "Don’t allow", "Не разрешать",
+            "OK", "ОК",
+        )
         launch_deadline = _clock() + 18.0
         saw_real_app_once = False
         dismissed_count = 0
-        while _clock() < launch_deadline and dismissed_count < MAX_LAUNCH_ALERTS + 3:
+        polls = 0
+        max_polls = MAX_LAUNCH_ALERTS + 12
+
+        while _clock() < launch_deadline and dismissed_count < MAX_LAUNCH_ALERTS and polls < max_polls:
+            polls += 1
             elements = await self.controller.get_ui_elements()
             if not elements:
                 await asyncio.sleep(1.0)
                 continue
-            if await dismiss_system_alert_once(self.controller, elements):
-                dismissed_count += 1
-                saw_real_app_once = False
-                await asyncio.sleep(1.5)
-                continue
+
+            has_sb_overlay = any(
+                isinstance(e, dict)
+                and (
+                    e.get("test_id") == "SBTransientOverlayWindow"
+                    or e.get("id") == "SBTransientOverlayWindow"
+                )
+                for e in elements
+            )
             root = _root_label(elements)
-            if root:
+            if root is None and not has_sb_overlay:
+                return
+            if root and not has_sb_overlay:
                 if saw_real_app_once:
                     return
                 # Give delayed on-launch UNUserNotificationCenter alerts 1.2 s to fire
                 saw_real_app_once = True
                 await asyncio.sleep(1.2)
                 continue
-            await asyncio.sleep(1.0)
+
+            dismiss_candidates = [
+                e for e in elements
+                if isinstance(e, dict)
+                and (e.get("label") or e.get("title") or "").strip() in self._DISMISS_LABELS
+                and isinstance(e.get("frame"), dict)
+                and (e["frame"].get("width") or 0) > 0
+                and (e["frame"].get("height") or 0) > 0
+            ]
+            if dismiss_candidates:
+                target = dismiss_candidates[0]
+                for c in dismiss_candidates:
+                    lbl = (c.get("label") or c.get("title") or "").strip()
+                    if lbl in _SAFE_LAUNCH_DISMISS_PREF:
+                        target = c
+                        break
+                fr = target["frame"]
+                print(
+                    f"    [launch] Dismissing system alert: {target.get('label')!r}",
+                    flush=True,
+                )
+                await self.controller.tap_at(
+                    int(fr.get("x", 0) + fr.get("width", 0) / 2),
+                    int(fr.get("y", 0) + fr.get("height", 0) / 2),
+                )
+                dismissed_count += 1
+                saw_real_app_once = False
+                await asyncio.sleep(1.5)
+                continue
+
+            if has_sb_overlay:
+                app_el = next(
+                    (e for e in elements if isinstance(e, dict) and e.get("type") == "Application"),
+                    None,
+                )
+                app_fr = (app_el.get("frame") if app_el else None) or {}
+                sw = int(getattr(self.controller, "_width", 0) or app_fr.get("width") or 402)
+                sh = int(getattr(self.controller, "_height", 0) or app_fr.get("height") or 874)
+                await self.controller.tap_at(sw // 2, int(round(sh * 0.585)))
+                dismissed_count += 1
+                saw_real_app_once = False
+                await asyncio.sleep(1.5)
+                continue
+
+            if hasattr(self.controller, "press_return"):
+                print("    [launch] System alert without elements; pressing Return", flush=True)
+                await self.controller.press_return()
+                dismissed_count += 1
+                saw_real_app_once = False
+                await asyncio.sleep(1.5)
+                continue
+
+            return
 
     async def _recover_from_springboard(self) -> None:
         """SpringBoard is in front; dismiss any AX-invisible system alert
@@ -3287,7 +3446,7 @@ class ExplorationEngine:
             # Use cached screenshot from vision client if available. Other
             # screenshots are only taken for screens the graph does not have
             # yet (below): a known screen already has one, and taking it on
-            # every read cost 8.6 of 102 minutes in aweassist run 9.
+            # every read cost 8.6 of 102 minutes in sample app run 9.
             screenshot = getattr(self.controller, '_last_screenshot_b64', None)
             if screenshot:
                 self.controller._last_screenshot_b64 = None
@@ -3313,7 +3472,7 @@ class ExplorationEngine:
                 if el.element_type == "Button" and el.label in KEYPAD_DIGITS
             }
             # Digits next to a text field are the field's keyboard, not a
-            # PIN pad (aweassist run 9: the number pad under «Имя или
+            # PIN pad (sample app run 9: the number pad under «Имя или
             # телефон» got the PIN twice, the PIN budget was spent, and after
             # the next relaunch 14 screens, 482 actions, were written off).
             serves_field = any(el.kind == ElementKind.TEXT_FIELD for el in node.interactive_elements)
@@ -3476,7 +3635,7 @@ class ExplorationEngine:
 
         A fingerprint must change when the structure does, so a card that
         loaded late gives a new one. Left alone, each variant is explored
-        from scratch (aweassist run 4: «Поиск» tapped 12 times, 49 of 118
+        from scratch (sample app run 4: «Поиск» tapped 12 times, 49 of 118
         screens) and can be written off as unreachable.
         """
         if node.screen_id in self.graph.nodes:
@@ -3522,7 +3681,7 @@ class ExplorationEngine:
             self._collection_streaks.pop(streak_key, None)
             return
         # On buttons/cells, self-loops can be non-interactive banners above real
-        # menu actions (aweassist run 1: tiles above «Счета»); MAX_STUCK_COUNT
+        # menu actions (sample app run 1: tiles above «Счета»); MAX_STUCK_COUNT
         # handles self-loops without writing off the rest. Equivalence holds
         # when items actually open the same known target screen (or for Links).
         if landed_id == source_id and group[0] != "Link":
@@ -3805,7 +3964,7 @@ class ExplorationEngine:
         self._mark_screen_fully_explored(screen_id)
         # The archive only refreshes on landing, which never happens for an
         # unreachable screen; without this it stays the best frontier
-        # (aweassist run 2: four more 1–2 min trips after the write-off).
+        # (sample app run 2: four more 1–2 min trips after the write-off).
         self._update_archive_for(screen_id)
 
     def _reachable_sibling(self, screen_id: str) -> ScreenNode | None:

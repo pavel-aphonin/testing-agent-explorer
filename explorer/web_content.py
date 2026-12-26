@@ -167,19 +167,58 @@ def hollow_areas(roots: list, width: float, height: float) -> list[dict]:
     """Scroll views covering a fair part of the screen with no content."""
     found: list[dict] = []
 
-    def walk(node: dict) -> None:
+    def _collect_native_content_rects(node: dict, skip_node: dict, acc: list[dict]) -> None:
+        if node is skip_node:
+            return
+        ntype = node.get("type") or ""
+        if ntype not in _SKIP_TYPES and (
+            ntype in _MODAL_CONTROL_TYPES
+            or (node.get("AXLabel") or "").strip()
+            or (node.get("AXValue") or "").strip()
+        ):
+            fr = _frame(node)
+            if fr.get("width", 0) > 0 and fr.get("height", 0) > 0:
+                acc.append(fr)
+        for ch in node.get("children", []):
+            if isinstance(ch, dict):
+                _collect_native_content_rects(ch, skip_node, acc)
+
+    def _covered_by_native_siblings(scroll_node: dict, scope_root: dict) -> bool:
+        """True when >= 4 native controls/labels already sit inside scroll_node's interior
+        (e.g. a native PIN keypad or overlay rendered over a background ScrollArea)."""
+        sfr = _frame(scroll_node)
+        sx0 = sfr.get("x", 0) + 8
+        sy0 = max(STATUS_BAR_PT, sfr.get("y", 0) + 8)
+        sx1 = sfr.get("x", 0) + sfr.get("width", 0) - 8
+        sy1 = sfr.get("y", 0) + sfr.get("height", 0) - 8
+        if sx1 <= sx0 or sy1 <= sy0:
+            return False
+        rects: list[dict] = []
+        _collect_native_content_rects(scope_root, scroll_node, rects)
+        inside = 0
+        for r in rects:
+            cx = r.get("x", 0) + r.get("width", 0) * 0.5
+            cy = r.get("y", 0) + r.get("height", 0) * 0.5
+            if sx0 <= cx <= sx1 and sy0 <= cy <= sy1:
+                inside += 1
+                if inside >= 4:
+                    return True
+        return False
+
+    def walk(node: dict, scope_root: dict) -> None:
         frame = _frame(node)
         area = max(0.0, frame.get("width", 0)) * max(0.0, frame.get("height", 0))
         if (
             node.get("type") == "ScrollArea"
             and area >= MIN_AREA_SHARE * width * height
             and not _has_content(node)
+            and not _covered_by_native_siblings(node, scope_root)
         ):
             found.append(node)
             return
         for child in node.get("children", []):
             if isinstance(child, dict):
-                walk(child)
+                walk(child, scope_root)
 
     for root in roots:
         # SpringBoard (home screen, system alerts) has a blank root label;
@@ -195,9 +234,9 @@ def hollow_areas(roots: list, width: float, height: float) -> list[dict]:
             covered = set(with_controls[:-1])
             for i, c in enumerate(children):
                 if i not in covered:
-                    walk(c)
+                    walk(c, c)
         else:
-            walk(root)
+            walk(root, root)
     return found
 
 

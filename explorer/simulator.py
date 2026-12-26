@@ -507,22 +507,27 @@ class IOSSimulatorManager:
         self._already_booted = False
         self._cloned_from_baseline: str | None = baseline_udid
 
-        async with _STANDBY_CLAIM_LOCK:
-            ready_standby = await self._find_ready_baseline_standby(baseline_udid)
-            if ready_standby:
-                try:
-                    await _exec("xcrun", "simctl", "rename", ready_standby, self._name, timeout=10.0)
-                    self.udid = ready_standby
-                    self._already_booted = True
-                    logger.info(
-                        "Claimed pre-booted baseline snapshot standby %s → %s (source=%s)",
-                        ready_standby,
-                        self._name,
-                        baseline_udid,
-                    )
-                    return self.udid
-                except Exception as exc:
-                    logger.warning("Baseline standby claim failed (%s), falling back to cold clone", exc)
+        can_use_standby = (
+            not self.runtime_identifier
+            or self.runtime_identifier.startswith(("com.apple.CoreSimulator.", "iOS"))
+        )
+        if can_use_standby:
+            async with _STANDBY_CLAIM_LOCK:
+                ready_standby = await self._find_ready_baseline_standby(baseline_udid)
+                if ready_standby:
+                    try:
+                        await _exec("xcrun", "simctl", "rename", ready_standby, self._name, timeout=10.0)
+                        self.udid = ready_standby
+                        self._already_booted = True
+                        logger.info(
+                            "Claimed pre-booted baseline snapshot standby %s → %s (source=%s)",
+                            ready_standby,
+                            self._name,
+                            baseline_udid,
+                        )
+                        return self.udid
+                    except Exception as exc:
+                        logger.warning("Baseline standby claim failed (%s), falling back to cold clone", exc)
 
         # Belt-and-suspenders: shutdown is idempotent on
         # already-stopped sims, so this is safe even when the source

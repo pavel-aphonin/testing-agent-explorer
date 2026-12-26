@@ -139,6 +139,24 @@ class EpisodicMemory:
                 return self._graphiti
             if self._init_failed:
                 return None
+            cfg = self._config
+            # PER-206: probe the extraction LLM + embedder in parallel BEFORE
+            # importing heavyweight graphiti_core (~20s cold import) so setups
+            # without FalkorDB/Graphiti sidecars fail-fast in ~2ms instead of 21s.
+            extraction_ok, embedding_ok = await asyncio.gather(
+                self._probe_http(cfg.extraction_endpoint, timeout=0.8),
+                self._probe_http(cfg.embedding_endpoint, timeout=0.8),
+            )
+            if not (extraction_ok and embedding_ok):
+                logger.warning(
+                    "Episodic memory disabled: extraction LLM %s reachable=%s, "
+                    "embedder %s reachable=%s. Start these llama-servers or set "
+                    "TA_EPISODIC_MEMORY=0. Agent runs without memory recall.",
+                    cfg.extraction_endpoint, extraction_ok,
+                    cfg.embedding_endpoint, embedding_ok,
+                )
+                self._init_failed = True
+                return None
             try:
                 from graphiti_core import Graphiti
                 from graphiti_core.driver.falkordb_driver import FalkorDriver
@@ -153,27 +171,7 @@ class EpisodicMemory:
                 )
                 self._init_failed = True
                 return None
-            # OpenAI client constructors trip on missing OPENAI_API_KEY
-            # env var even when we pass an explicit api_key. Set a
-            # benign placeholder if not already set.
             os.environ.setdefault("OPENAI_API_KEY", "local-llamacpp")
-            cfg = self._config
-            # PER-206: probe the extraction LLM + embedder before we
-            # commit to memory. If either is unreachable, disable cleanly
-            # with a single actionable warning instead of letting every
-            # add_episode throw an httpx ConnectError + traceback.
-            extraction_ok = await self._probe_http(cfg.extraction_endpoint)
-            embedding_ok = await self._probe_http(cfg.embedding_endpoint)
-            if not (extraction_ok and embedding_ok):
-                logger.warning(
-                    "Episodic memory disabled: extraction LLM %s reachable=%s, "
-                    "embedder %s reachable=%s. Start these llama-servers or set "
-                    "TA_EPISODIC_MEMORY=0. Agent runs without memory recall.",
-                    cfg.extraction_endpoint, extraction_ok,
-                    cfg.embedding_endpoint, embedding_ok,
-                )
-                self._init_failed = True
-                return None
             llm_cfg = LLMConfig(
                 base_url=cfg.extraction_endpoint,
                 model=cfg.extraction_model,

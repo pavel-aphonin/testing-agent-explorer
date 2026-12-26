@@ -1,3 +1,3 @@
 """App Explorer: automated state graph builder for mobile applications."""
 
-__version__ = "0.16.7"
+__version__ = "0.16.12"

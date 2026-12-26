@@ -21,6 +21,10 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from explorer.agents.base import (
+    get_shared_async_client,
+    is_async_client_monkeypatched,
+)
 from explorer.role_resolver import ModuleRole
 
 if TYPE_CHECKING:
@@ -86,8 +90,13 @@ class ContextIdentifierAgent(_PerceptionAgent):
         if candidate_labels:
             body["candidate_labels"] = candidate_labels
         try:
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
-                r = await c.post(f"{base}/classify", json=body)
+            if is_async_client_monkeypatched(httpx.AsyncClient):
+                async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
+                    r = await c.post(f"{base}/classify", json=body)
+            else:
+                r = await get_shared_async_client(trust_env=False).post(
+                    f"{base}/classify", json=body, timeout=timeout
+                )
             r.raise_for_status()
             data = r.json()
         except (httpx.HTTPError, KeyError, ValueError) as exc:
@@ -122,8 +131,13 @@ class ContextIdentifierAgent(_PerceptionAgent):
         if candidate_types:
             body["candidate_types"] = candidate_types
         try:
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
-                r = await c.post(f"{base}/classify_vision", json=body)
+            if is_async_client_monkeypatched(httpx.AsyncClient):
+                async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
+                    r = await c.post(f"{base}/classify_vision", json=body)
+            else:
+                r = await get_shared_async_client(trust_env=False).post(
+                    f"{base}/classify_vision", json=body, timeout=timeout
+                )
             r.raise_for_status()
             data = r.json()
         except (httpx.HTTPError, KeyError, ValueError) as exc:
@@ -166,8 +180,13 @@ class DynamicPerceiverAgent(_PerceptionAgent):
             "changed_threshold": changed_threshold,
         }
         try:
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
-                r = await c.post(f"{base}/compare", json=body)
+            if is_async_client_monkeypatched(httpx.AsyncClient):
+                async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
+                    r = await c.post(f"{base}/compare", json=body)
+            else:
+                r = await get_shared_async_client(trust_env=False).post(
+                    f"{base}/compare", json=body, timeout=timeout
+                )
             r.raise_for_status()
             data = r.json()
         except (httpx.HTTPError, KeyError, ValueError) as exc:
@@ -200,8 +219,13 @@ class ScreenParserAgent(_PerceptionAgent):
             return None
         body = {"png_b64": base64.b64encode(png).decode(), "box_threshold": box_threshold}
         try:
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
-                r = await c.post(f"{base}/parse", json=body)
+            if is_async_client_monkeypatched(httpx.AsyncClient):
+                async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
+                    r = await c.post(f"{base}/parse", json=body)
+            else:
+                r = await get_shared_async_client(trust_env=False).post(
+                    f"{base}/parse", json=body, timeout=timeout
+                )
             r.raise_for_status()
             data = r.json()
         except (httpx.HTTPError, KeyError, ValueError) as exc:

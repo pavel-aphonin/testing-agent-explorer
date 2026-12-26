@@ -28,6 +28,10 @@ from typing import Any
 
 import httpx
 
+from explorer.agents.base import (
+    get_shared_async_client,
+    is_async_client_monkeypatched,
+)
 from explorer.engine import action_id_for
 from explorer.models import ScreenNode
 
@@ -72,13 +76,10 @@ class LLMClient:
         model_name: str = "embeddings",
         timeout: float | None = None,
     ) -> None:
-        # Default bumped from 30s to 180s: MoE models (Nemotron 3 Nano
-        # Omni 30B-A3B, Qwen3-Omni 30B-A3B) take 30-60s on cold start
-        # while llama-server warms up expert layers. With thinking on
-        # and a 1500-token reply budget the worst case is ~120s. 180s
-        # gives us headroom; ``TA_LLM_TIMEOUT`` env var overrides for
-        # tighter setups (CI, dense models). Explicit kwarg still wins
-        # when callers know exactly what they want.
+        # Default 180s gives headroom while llama-server warms up Metal
+        # layers on cold start; ``TA_LLM_TIMEOUT`` env var overrides for
+        # tighter setups (CI, pre-warmed dense models). Explicit kwarg
+        # still wins when callers know exactly what they want.
         if timeout is None:
             timeout = float(os.environ.get("TA_LLM_TIMEOUT", "180"))
         self.base_url = base_url.rstrip("/")
@@ -93,15 +94,12 @@ class LLMClient:
         screenshot_b64: str | None = None,
         response_format: dict | None = None,
         *,
-        # PER-164 followup: per-call sampling. Previously this method
-        # hardcoded ``temperature=0.2`` for every model — bug. Each
-        # family wants its own band: Gemma 4 wants T=0.65/top_p=0.95/
-        # top_k=64/min_p=0.05; Qwen-VL/3.x wants T=0.7/top_p=0.8/
-        # top_k=20/min_p=0. Worker pulls these from the LLMModel row
-        # via the run-claim response and threads them through here.
-        # NULL on top_k / min_p means "omit the field, let server
-        # use its default" — important because not every llama.cpp
-        # build accepts top_k=null on the wire.
+        # PER-164 followup: per-call sampling. Each model family uses its
+        # own sampling band (e.g. Gemma 4 E4B: T=0.65/top_p=0.95/top_k=64/
+        # min_p=0.05; Ministral 3 / Granite 4.1: T=0.2/top_p=0.9). Worker
+        # pulls these from the LLMModel row via the run-claim response and
+        # threads them through here. NULL on top_k / min_p means "omit the
+        # field, let server use its default".
         temperature: float = 0.2,
         top_p: float | None = None,
         top_k: int | None = None,
@@ -111,10 +109,9 @@ class LLMClient:
 
         When ``screenshot_b64`` is provided the user message is sent as
         an OpenAI vision content-list — text + image_url(data:image/png;
-        base64,…). Both Gemma 4 E4B and Qwen 3.5 35B-A3B are vision-
-        capable through llama-server's mmproj sidecar (PER-22), so this
-        unlocks "agent looks at the screen" mode without changing the
-        infrastructure.
+        base64,…). Both Gemma 4 E4B and Ministral 3 8B are vision-capable
+        through llama-server's mmproj sidecar (PER-22), unlocking visual
+        screen grounding on Apple Metal.
 
         PER-111: when ``response_format`` is passed, it goes straight
         into the llama-server payload. llama.cpp compiles JSON schemas
@@ -139,27 +136,23 @@ class LLMClient:
         else:
             user_content = user
 
-        async def _post(client: httpx.AsyncClient, body: dict) -> str | None:
-            response = await client.post(
-                f"{self.base_url}/v1/chat/completions", json=body
-            )
+        async def _post(
+            client: httpx.AsyncClient,
+            body: dict,
+            *,
+            pass_timeout: bool,
+        ) -> str | None:
+            url = f"{self.base_url}/v1/chat/completions"
+            if pass_timeout:
+                response = await client.post(url, json=body, timeout=self.timeout)
+            else:
+                response = await client.post(url, json=body)
             response.raise_for_status()
             data = response.json()
             choice = data["choices"][0]
             content = choice.get("message", {}).get("content")
-            # PER-144 diagnostic: empty content is the symptom of a
-            # thinking-model JSON-pass that ran out of token budget
-            # inside <think>...</think> and never reached the closing
-            # tag. Before this branch we only logged "LLM chat call
-            # failed" with no signal as to why; live debugging was
-            # blind. Now we surface the three fields the operator
-            # needs to triage: finish_reason (length / stop / content
-            # filter), the actual completion_tokens used vs the
-            # max_tokens budget we allowed, and a preview of the
-            # reasoning_content channel (where Qwen-3.6 / DeepSeek-R1
-            # / Nemotron put their <think> when --jinja is on). The
-            # call still returns whatever `content` was — None / "" /
-            # malformed — so the caller can fail it as a no-decision.
+            # PER-144 diagnostic: surface finish_reason, token usage, and
+            # reasoning_content preview when content comes back empty.
             if not (content or "").strip():
                 finish_reason = choice.get("finish_reason")
                 usage = data.get("usage") or {}
@@ -193,30 +186,41 @@ class LLMClient:
             base_payload["top_k"] = int(top_k)
         if min_p is not None:
             base_payload["min_p"] = float(min_p)
+
+        async def _dispatch_with_client(
+            client: httpx.AsyncClient,
+            *,
+            pass_timeout: bool,
+        ) -> str | None:
+            payload = dict(base_payload)
+            if response_format is not None:
+                payload["response_format"] = response_format
+            try:
+                return await _post(client, payload, pass_timeout=pass_timeout)
+            except httpx.HTTPStatusError as exc:
+                if response_format is None or not 400 <= exc.response.status_code < 500:
+                    raise
+                body_text = exc.response.text.lower()
+                if not any(
+                    tok in body_text
+                    for tok in ("response_format", "json_schema", "grammar")
+                ):
+                    raise
+                logger.warning(
+                    "LLM rejected response_format (%s); retrying "
+                    "without grammar — output will be plain text JSON.",
+                    exc.response.status_code,
+                )
+                return await _post(client, base_payload, pass_timeout=pass_timeout)
+
         try:
-            async with httpx.AsyncClient(
-                timeout=self.timeout, trust_env=False
-            ) as client:
-                payload = dict(base_payload)
-                if response_format is not None:
-                    payload["response_format"] = response_format
-                try:
-                    return await _post(client, payload)
-                except httpx.HTTPStatusError as exc:
-                    if response_format is None or not 400 <= exc.response.status_code < 500:
-                        raise
-                    body_text = exc.response.text.lower()
-                    if not any(
-                        tok in body_text
-                        for tok in ("response_format", "json_schema", "grammar")
-                    ):
-                        raise
-                    logger.warning(
-                        "LLM rejected response_format (%s); retrying "
-                        "without grammar — output will be plain text JSON.",
-                        exc.response.status_code,
-                    )
-                    return await _post(client, base_payload)
+            if is_async_client_monkeypatched(httpx.AsyncClient):
+                async with httpx.AsyncClient(
+                    timeout=self.timeout, trust_env=False
+                ) as client:
+                    return await _dispatch_with_client(client, pass_timeout=False)
+            client = get_shared_async_client(trust_env=False)
+            return await _dispatch_with_client(client, pass_timeout=True)
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             logger.warning("LLM chat call failed: %s", exc)
             return None

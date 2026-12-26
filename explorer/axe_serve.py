@@ -35,10 +35,19 @@ SERVE_COMMANDS = frozenset({
     "key-sequence", "key-combo", "touch", "gesture", "slider",
 })
 READY_TIMEOUT_S = 20.0
-# Failed starts in a row before serve is given up for the run.
+# Failed starts in a row before serve enters cooldown.
 MAX_START_FAILURES = 3
+START_RETRY_COOLDOWN_S = 15.0
+# Consecutive unreadable describe-ui answers before disabling serve reads,
+# with a brief per-miss backoff so immediate fallback retries use a subprocess.
+MAX_CONSECUTIVE_READ_FAILURES = 3
+READ_RETRY_COOLDOWN_S = 2.0
 # Bytes of one answer line; a describe-ui of a long page is a few MB.
 LINE_LIMIT = 64 * 1024 * 1024
+
+
+def _clock() -> float:
+    return time.monotonic()
 
 
 class _Unusable(Exception):
@@ -48,9 +57,11 @@ class _Unusable(Exception):
 def _tree(data):
     """The accessibility tree inside a describe-ui envelope's ``data``, as
     plain ``axe describe-ui`` prints it (a list of roots), or None."""
+    if data in (None, "", {}):
+        return []
     if isinstance(data, list):
         return data
-    if not isinstance(data, dict) or not data:
+    if not isinstance(data, dict):
         return None
     if "frame" in data and ("type" in data or "role" in data):
         return [data]
@@ -69,9 +80,11 @@ def _tree(data):
                 parsed = None
             if parsed is not None:
                 return _tree(parsed)
-    # An explicit {"messages": [...], "result": null/""} envelope is an empty
-    # read on one frame, not an unknown protocol that should kill serve forever.
-    if "result" in data and data.get("result") in (None, ""):
+        if value in (None, "", {}):
+            return []
+    # An explicit {"messages": [...], "result": null/""} (or messages-only)
+    # envelope is an empty read on one frame, not an unknown protocol.
+    if set(data.keys()) <= {"messages", "warnings", "info"}:
         return []
     if len(data) == 1:
         return _tree(next(iter(data.values())))
@@ -132,15 +145,26 @@ class AxeServe:
         self._proc = None
         self._lock = asyncio.Lock()
         self.start_failures = 0
+        self._disabled_at = 0.0
         self.starts = 0
-        # describe-ui answers we could not read: tree reads go back to
-        # separate processes for the rest of the run.
+        # describe-ui answers we could not read: transient misses back off
+        # briefly; >= MAX_CONSECUTIVE_READ_FAILURES disables reads_ok.
         self.reads_ok = True
+        self._consecutive_read_failures = 0
+        self._read_backoff_until = 0.0
         self.point_reads_ok = True
+        self._consecutive_point_failures = 0
+        self._point_backoff_until = 0.0
 
     @property
     def disabled(self) -> bool:
-        return self.start_failures >= MAX_START_FAILURES
+        if self.start_failures < MAX_START_FAILURES:
+            return False
+        if self._disabled_at > 0.0 and (_clock() - self._disabled_at) >= START_RETRY_COOLDOWN_S:
+            self.start_failures = 0
+            self._disabled_at = 0.0
+            return False
+        return True
 
     def eligible(self, args: list[str]) -> bool:
         if self.disabled or len(args) < 2 or args[0] != self.binary:
@@ -148,12 +172,21 @@ class AxeServe:
         sub = args[1]
         if sub not in SERVE_COMMANDS:
             return False
-        # describe-ui --point runs 16-wide in web_content.scan; queueing 38
-        # point queries behind one stdin lock took 9.6s vs 2.8s in parallel.
-        # --agent commands run 1 at a time and return raw JSON envelopes in ~320ms
-        # over serve vs ~2.2-3.7s cold subprocesses.
-        if sub == "describe-ui" and (not self.reads_ok or "--point" in args):
-            return False
+        if sub == "describe-ui":
+            now = _clock()
+            if "--point" in args:
+                # All point queries on an already-started serve session serialize over
+                # the open stdin/stdout pipe (~50ms each, 16x faster than ~830ms cold
+                # subprocesses and zero XPC process-spawn thrashing).
+                if (
+                    self._proc is None
+                    or self._proc.returncode is not None
+                    or not self.point_reads_ok
+                    or now < self._point_backoff_until
+                ):
+                    return False
+            elif not self.reads_ok or now < self._read_backoff_until:
+                return False
         if (sub != "screenshot" and "--output" in args) or "--udid" not in args:
             return False
         i = args.index("--udid")
@@ -178,6 +211,8 @@ class AxeServe:
                 await self._ensure_started()
             except _Unusable as e:
                 self.start_failures += 1
+                if self.start_failures >= MAX_START_FAILURES:
+                    self._disabled_at = _clock()
                 logger.warning(
                     "axe serve unavailable (%s; %d/%d)", e, self.start_failures, MAX_START_FAILURES,
                 )
@@ -224,21 +259,35 @@ class AxeServe:
         if "--point" in args:
             ok_point, hit = _point_hit(envelope.get("data"))
             if not ok_point:
-                logger.warning("axe serve: describe-ui --point answer not understood; falling back")
-                self.point_reads_ok = False
+                self._consecutive_point_failures += 1
+                self._point_backoff_until = _clock() + READ_RETRY_COOLDOWN_S
+                if self._consecutive_point_failures >= MAX_CONSECUTIVE_READ_FAILURES:
+                    self.point_reads_ok = False
+                logger.warning(
+                    "axe serve: describe-ui --point answer not understood (%d/%d); falling back",
+                    self._consecutive_point_failures,
+                    MAX_CONSECUTIVE_READ_FAILURES,
+                )
                 return None
+            self._consecutive_point_failures = 0
+            self._point_backoff_until = 0.0
             return 0, json.dumps(hit), ""
         tree = _tree(envelope.get("data"))
         if tree is None:
-            # A read has no side effects: let the caller read it again the
-            # old way, and stop asking serve for trees.
+            self._consecutive_read_failures += 1
+            self._read_backoff_until = _clock() + READ_RETRY_COOLDOWN_S
+            if self._consecutive_read_failures >= MAX_CONSECUTIVE_READ_FAILURES:
+                self.reads_ok = False
             logger.warning(
-                "axe serve: describe-ui answer not understood (data keys %s); "
-                "tree reads use separate processes",
+                "axe serve: describe-ui answer not understood (data keys %s; %d/%d); "
+                "falling back to subprocess",
                 sorted((envelope.get("data") or {}).keys()) if isinstance(envelope.get("data"), dict) else "?",
+                self._consecutive_read_failures,
+                MAX_CONSECUTIVE_READ_FAILURES,
             )
-            self.reads_ok = False
             return None
+        self._consecutive_read_failures = 0
+        self._read_backoff_until = 0.0
         return 0, json.dumps(tree), ""
 
     async def _ensure_started(self) -> None:
@@ -247,7 +296,7 @@ class AxeServe:
         self._proc = None
         if self._on_spawn is not None:
             await self._on_spawn()
-        started = time.monotonic()
+        started = _clock()
         try:
             self._proc = await self._spawn(
                 self.binary, "serve", "--udid", self.udid,
@@ -273,7 +322,8 @@ class AxeServe:
         if isinstance(hello, dict) and hello.get("didError"):
             raise _Unusable(f"refused: {ready[:200]!r}")
         self.start_failures = 0
-        logger.info("axe serve ready for %s in %.1f s", self.udid, time.monotonic() - started)
+        self._disabled_at = 0.0
+        logger.info("axe serve ready for %s in %.1f s", self.udid, _clock() - started)
 
     async def _kill(self) -> None:
         proc, self._proc = self._proc, None

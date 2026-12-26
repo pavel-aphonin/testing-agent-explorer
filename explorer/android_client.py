@@ -37,6 +37,56 @@ DEFAULT_WIDTH_DP = 412
 DEFAULT_HEIGHT_DP = 915
 DEFAULT_SCALE = 2.625  # 420 dpi (Pixel default: 1080 px / 411.4 dp)
 
+LOW_LATENCY_UIAUTOMATOR2_SETTINGS: dict[str, Any] = {
+    "waitForIdleTimeout": 50,
+    "actionAcknowledgmentTimeout": 40,
+    "scrollAcknowledgmentTimeout": 40,
+    "keyInjectionDelay": 0,
+    "ignoreUnimportantViews": True,
+}
+
+# Opt-in warm Appium session pool keyed by (appium_url, udid, app_package)
+# when TA_REUSE_ANDROID_SESSION=1.
+_WARM_ANDROID_SESSIONS: dict[tuple[str, str, str], Any] = {}
+
+
+def _reuse_android_session_enabled() -> bool:
+    import os as _os
+
+    return _os.environ.get("TA_REUSE_ANDROID_SESSION", "").strip() == "1"
+
+
+def _session_pool_key(appium_url: str, udid: str, app_package: str) -> tuple[str, str, str]:
+    return (
+        (appium_url or "").rstrip("/"),
+        (udid or "").strip(),
+        (app_package or "").strip(),
+    )
+
+
+def clear_warm_android_sessions() -> int:
+    """Quit and remove all warm Android drivers from the session reuse pool."""
+    closed = 0
+    while _WARM_ANDROID_SESSIONS:
+        _, drv = _WARM_ANDROID_SESSIONS.popitem()
+        closed += 1
+        try:
+            drv.quit()
+        except Exception:
+            pass
+    return closed
+
+
+def _clone_elements(elements: list[dict]) -> list[dict]:
+    """Fast shallow copy of element dicts (and their frame dicts) so caller
+    mutations never corrupt cached parse results."""
+    return [
+        {**el, "frame": dict(el["frame"])}
+        if isinstance(el.get("frame"), dict)
+        else dict(el)
+        for el in elements
+    ]
+
 _SCROLL_TOP_MARGIN = 80
 _SCROLL_BOTTOM_MARGIN = 90
 _MAX_SCROLL_SWIPES = 6
@@ -380,8 +430,16 @@ class _W3CHttpDriver:
         self.session_id: str = body["sessionId"]
         self.capabilities: dict[str, Any] = body.get("capabilities") or {}
         self.switch_to = _W3CSwitchTo(self)
+        self._low_latency_settings_applied: bool = False
+        self.apply_low_latency_settings()
+
+    def apply_low_latency_settings(self) -> None:
         try:
-            self._post("/appium/settings", {"settings": {"waitForIdleTimeout": 50}})
+            self._post(
+                "/appium/settings",
+                {"settings": dict(LOW_LATENCY_UIAUTOMATOR2_SETTINGS)},
+            )
+            self._low_latency_settings_applied = True
         except Exception:
             pass
 
@@ -661,6 +719,10 @@ class AndroidAppiumClient:
         self.scroll_stuck: bool = False
         self._epoch: int = 0
         self._last_read: tuple[int, float, list[dict]] | None = None
+        self._last_xml_raw: str | None = None
+        self._last_parsed_elements: list[dict] | None = None
+        self._last_parsed_dims: tuple[int, int, float] | None = None
+        self._pool_key: tuple[str, str, str] | None = None
 
     def _bump_epoch(self) -> None:
         self._epoch += 1
@@ -668,6 +730,35 @@ class AndroidAppiumClient:
 
     def _run_sync(self, fn):
         return asyncio.get_running_loop().run_in_executor(None, fn)
+
+    async def _apply_driver_settings(self, drv: Any) -> None:
+        """Apply low-latency UiAutomator2 settings safely on any Appium/W3C driver."""
+        if drv is None or getattr(drv, "_low_latency_settings_applied", False):
+            return
+
+        def _apply() -> None:
+            if hasattr(drv, "apply_low_latency_settings"):
+                drv.apply_low_latency_settings()
+            elif hasattr(drv, "update_settings"):
+                drv.update_settings(dict(LOW_LATENCY_UIAUTOMATOR2_SETTINGS))
+                try:
+                    setattr(drv, "_low_latency_settings_applied", True)
+                except Exception:
+                    pass
+            elif hasattr(drv, "_post"):
+                drv._post(
+                    "/appium/settings",
+                    {"settings": dict(LOW_LATENCY_UIAUTOMATOR2_SETTINGS)},
+                )
+                try:
+                    setattr(drv, "_low_latency_settings_applied", True)
+                except Exception:
+                    pass
+
+        try:
+            await self._run_sync(_apply)
+        except Exception:
+            pass
 
     async def connect(
         self,
@@ -681,58 +772,82 @@ class AndroidAppiumClient:
         if bundle_id:
             self._app_package = bundle_id
         self._udid = udid
-
-        caps: dict[str, Any] = {
-            "platformName": "Android",
-            "appium:automationName": "UiAutomator2",
-            "appium:deviceName": udid if (udid and udid != "BOOTED") else "Android Emulator",
-            "appium:noReset": True,
-            "appium:newCommandTimeout": 300,
-            "appium:uiautomator2ServerInstallTimeout": 60000,
-            "appium:uiautomator2ServerLaunchTimeout": 60000,
-            "appium:waitForIdleTimeout": 100,
-        }
-        if udid and udid != "BOOTED":
-            caps["appium:udid"] = udid
-        if platform_version:
-            caps["appium:platformVersion"] = platform_version
-        if self._app_package:
-            caps["appium:appPackage"] = self._app_package
+        pool_key = _session_pool_key(self.appium_url, udid, self._app_package)
+        self._pool_key = pool_key
 
         t0 = time.monotonic()
-        transport = _os.environ.get("TA_ANDROID_TRANSPORT", "auto").lower()
-        if transport == "adb":
-            self._driver = await self._run_sync(lambda: _AdbDirectDriver(udid))
-        elif transport == "selenium":
-            from appium import webdriver
-            from appium.options.android import UiAutomator2Options
+        reused_size: dict[str, int] | None = None
+        if _reuse_android_session_enabled():
+            warm_drv = _WARM_ANDROID_SESSIONS.pop(pool_key, None)
+            if warm_drv is not None:
+                try:
+                    reused_size = await self._run_sync(warm_drv.get_window_size)
+                    self._driver = warm_drv
+                except Exception as exc:
+                    logger.debug("Discarding stale warm Android session (%s): %s", pool_key, exc)
+                    try:
+                        await self._run_sync(warm_drv.quit)
+                    except Exception:
+                        pass
 
-            options = UiAutomator2Options().load_capabilities(caps)
-            self._driver = await self._run_sync(
-                lambda: webdriver.Remote(self.appium_url, options=options)
-            )
-        else:
-            try:
-                self._driver = await self._run_sync(
-                    lambda: _W3CHttpDriver(self.appium_url, caps)
-                )
-            except Exception as exc:
-                logger.info(
-                    "Appium session unavailable (%s) — falling back to direct ADB driver on %s",
-                    exc,
-                    udid or "default",
-                )
+        if self._driver is None:
+            caps: dict[str, Any] = {
+                "platformName": "Android",
+                "appium:automationName": "UiAutomator2",
+                "appium:deviceName": udid if (udid and udid != "BOOTED") else "Android Emulator",
+                "appium:noReset": True,
+                "appium:newCommandTimeout": 300,
+                "appium:uiautomator2ServerInstallTimeout": 60000,
+                "appium:uiautomator2ServerLaunchTimeout": 60000,
+                "appium:waitForIdleTimeout": 50,
+                "appium:ignoreUnimportantViews": True,
+            }
+            if udid and udid != "BOOTED":
+                caps["appium:udid"] = udid
+            if platform_version:
+                caps["appium:platformVersion"] = platform_version
+            if self._app_package:
+                caps["appium:appPackage"] = self._app_package
+
+            transport = _os.environ.get("TA_ANDROID_TRANSPORT", "auto").lower()
+            if transport == "adb":
                 self._driver = await self._run_sync(lambda: _AdbDirectDriver(udid))
+            elif transport == "selenium":
+                from appium import webdriver
+                from appium.options.android import UiAutomator2Options
+
+                options = UiAutomator2Options().load_capabilities(caps)
+                self._driver = await self._run_sync(
+                    lambda: webdriver.Remote(self.appium_url, options=options)
+                )
+            else:
+                try:
+                    self._driver = await self._run_sync(
+                        lambda: _W3CHttpDriver(self.appium_url, caps)
+                    )
+                except Exception as exc:
+                    logger.info(
+                        "Appium session unavailable (%s) — falling back to direct ADB driver on %s",
+                        exc,
+                        udid or "default",
+                    )
+                    self._driver = await self._run_sync(lambda: _AdbDirectDriver(udid))
+
         timing.record("appium start_session", time.monotonic() - t0)
+        await self._apply_driver_settings(self._driver)
 
         try:
-            caps = self._driver.capabilities or {}
-            density = caps.get("pixelRatio") or (
-                float(caps["displayDensity"]) / 160.0 if caps.get("displayDensity") else None
+            drv_caps = self._driver.capabilities or {}
+            density = drv_caps.get("pixelRatio") or (
+                float(drv_caps["displayDensity"]) / 160.0 if drv_caps.get("displayDensity") else None
             )
             if density and float(density) > 0:
                 self._scale = float(density)
-            size = await self._run_sync(lambda: self._driver.get_window_size())
+            size = (
+                reused_size
+                if reused_size is not None
+                else await self._run_sync(lambda: self._driver.get_window_size())
+            )
             if size and size.get("width") and size.get("height"):
                 self._width = max(1, round(size["width"] / self._scale))
                 self._height = max(1, round(size["height"] / self._scale))
@@ -748,8 +863,24 @@ class AndroidAppiumClient:
         await self.connect(udid=udid, bundle_id=bundle_id, platform_version=platform_version)
 
     async def disconnect(self) -> None:
+        self._last_read = None
+        self._last_xml_raw = None
+        self._last_parsed_elements = None
+        self._last_parsed_dims = None
         if self._driver is not None:
             drv, self._driver = self._driver, None
+            if _reuse_android_session_enabled():
+                key = self._pool_key or _session_pool_key(
+                    self.appium_url, self._udid, self._app_package
+                )
+                prev = _WARM_ANDROID_SESSIONS.get(key)
+                _WARM_ANDROID_SESSIONS[key] = drv
+                if prev is not None and prev is not drv:
+                    try:
+                        await self._run_sync(prev.quit)
+                    except Exception:
+                        pass
+                return
             try:
                 await self._run_sync(drv.quit)
             except Exception as exc:
@@ -761,7 +892,7 @@ class AndroidAppiumClient:
     async def get_ui_elements(self, reuse: bool = False, web: bool = True) -> list[dict]:
         last = self._last_read
         if reuse and last and last[0] == self._epoch and time.monotonic() - last[1] < TREE_REUSE_S:
-            return list(last[2])
+            return _clone_elements(last[2])
         if self._driver is None:
             return []
         epoch = self._epoch
@@ -776,12 +907,27 @@ class AndroidAppiumClient:
         finally:
             timing.record("appium page_source", time.monotonic() - t0)
 
+        if (
+            xml_str
+            and xml_str == self._last_xml_raw
+            and self._last_parsed_elements is not None
+        ):
+            if self._last_parsed_dims is not None:
+                self._width, self._height, self._scale = self._last_parsed_dims
+            cached_elements = self._last_parsed_elements
+            self._last_read = (epoch, time.monotonic(), cached_elements)
+            return _clone_elements(cached_elements)
+
         elements, w_dp, h_dp, eff_scale = parse_uiautomator_xml(
             xml_str, target_package=self._app_package, scale=self._scale
         )
         self._width, self._height, self._scale = w_dp, h_dp, eff_scale
+        if xml_str:
+            self._last_xml_raw = xml_str
+            self._last_parsed_elements = elements
+            self._last_parsed_dims = (w_dp, h_dp, eff_scale)
         self._last_read = (epoch, time.monotonic(), elements)
-        return elements
+        return _clone_elements(elements)
 
     async def tap_at(self, x: int, y: int) -> TapResult:
         self._bump_epoch()
@@ -883,7 +1029,7 @@ class AndroidAppiumClient:
     ) -> bool:
         """Locate the target field in the current tree, focus, clear, and type."""
         ok, _ = await self.tap_field_and_type_via_keyboard(
-            test_id, label, text
+            test_id, label, text, force_clear=True
         )
         return ok
 
@@ -925,6 +1071,7 @@ class AndroidAppiumClient:
         frame: dict | None = None,
         current_value: str = "",
         is_web: bool = False,
+        force_clear: bool = False,
     ) -> tuple[bool, str | None]:
         """Parity with iOS AXeExplorerClient: tap field, wait for IME, clear if needed, type via IME."""
         target_frame = frame
@@ -945,7 +1092,7 @@ class AndroidAppiumClient:
             if tap_res.error:
                 return False, f"field tap failed: {tap_res.error}"
             await self.wait_for_keyboard(1500)
-        if current_value and current_value.strip():
+        if force_clear or (current_value and current_value.strip()):
             await self.erase_text()
         is_multi_cell_otp = (
             text.isdigit()
@@ -1045,6 +1192,10 @@ class AndroidAppiumClient:
     async def launch_app(self, bundle_id: str) -> bool:
         self._bump_epoch()
         pkg = bundle_id or self._app_package
+        if pkg != self._app_package:
+            self._last_xml_raw = None
+            self._last_parsed_elements = None
+            self._last_parsed_dims = None
         self._app_package = pkg
         try:
             await self._run_sync(

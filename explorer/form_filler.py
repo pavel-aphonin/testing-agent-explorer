@@ -248,6 +248,13 @@ def get_valid_value(
                     field_type, alias, _log_value(value),
                 )
                 return value
+        if field_type == "search":
+            # Non-credential search bars can use a harmless discovery query even
+            # when vault test_data only grants login credentials.
+            logger.info(
+                "[form_filler] field=search source=discovery_default value='test query'",
+            )
+            return "test query"
     logger.info(
         "[form_filler] field=%s source=none (no matching test_data granted for this run)",
         field_type,

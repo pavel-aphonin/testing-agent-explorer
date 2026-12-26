@@ -1018,8 +1018,19 @@ class RealExecutor:
                 raise RuntimeError(f"Simulator setup failed: {exc}") from exc
 
         # ── Platform controller ──
+        def _ensure_controller_defaults(ctrl: Any) -> Any:
+            if not hasattr(ctrl, "take_screenshot"):
+                async def _noop_screenshot(max_dim: int | None = None) -> str:
+                    return ""
+
+                try:
+                    setattr(ctrl, "take_screenshot", _noop_screenshot)
+                except Exception:
+                    pass
+            return ctrl
+
         if self._client_factory is not None:
-            client = self._client_factory()
+            client = _ensure_controller_defaults(self._client_factory())
             connect_fn = getattr(client, "connect", None)
             disconnect_fn = getattr(client, "disconnect", None)
         elif platform == "android":
@@ -1055,7 +1066,7 @@ class RealExecutor:
             if "peer_udids" in locals() and peer_udids:
                 for p_udid in peer_udids:
                     if self._client_factory is not None:
-                        p_cli = self._client_factory()
+                        p_cli = _ensure_controller_defaults(self._client_factory())
                         p_conn = getattr(p_cli, "connect", None)
                         p_disc = getattr(p_cli, "disconnect", None)
                     else:
@@ -1073,7 +1084,7 @@ class RealExecutor:
                 and not (config.get("replay_actions") or [])
             ):
                 for idx in range(1, parallel_workers):
-                    p_cli = self._client_factory()
+                    p_cli = _ensure_controller_defaults(self._client_factory())
                     p_conn = getattr(p_cli, "connect", None)
                     p_disc = getattr(p_cli, "disconnect", None)
                     if p_conn is not None:
@@ -1329,7 +1340,12 @@ class RealExecutor:
             save_baseline_name = (config.get("save_baseline_name") or "").strip()
             auth_scenario_id = (config.get("auth_scenario_id") or "").strip()
 
-            if baseline_udid and hasattr(loop, "unlock_initial_pin_if_needed"):
+            _pin_keys_present = any(
+                k in (config.get("test_data") or {}) for k in ("pin", "pin_code")
+            )
+            _ran_initial_pin_check = False
+            if (baseline_udid or _pin_keys_present) and hasattr(loop, "unlock_initial_pin_if_needed"):
+                _ran_initial_pin_check = True
                 unlocked = await loop.unlock_initial_pin_if_needed()
                 if unlocked:
                     await event_sink({
@@ -1388,9 +1404,9 @@ class RealExecutor:
             if scenarios_cfg:
                 try:
                     # Dismiss any SpringBoard launch alerts (push-notification
-                    # permission, AWeassist icon-change notice) BEFORE handing
+                    # permission, sample app icon-change notice) BEFORE handing
                     # control to ScenarioRunner, so step 1 sees the real app UI.
-                    if hasattr(loop, "_clear_system_ui_at_start"):
+                    if hasattr(loop, "_clear_system_ui_at_start") and not _ran_initial_pin_check:
                         await asyncio.sleep(1.5)
                         await loop._clear_system_ui_at_start()
 
@@ -1461,7 +1477,7 @@ class RealExecutor:
                         # the backend pre-dates the migration, so the
                         # ScenarioRunner uses its own conservative defaults.
                         settle_timeout_ms=config.get("settle_timeout_ms") or 5000,
-                        settle_poll_ms=config.get("settle_poll_ms") or 500,
+                        settle_poll_ms=config.get("settle_poll_ms") or 200,
                         loading_indicator_keywords=(
                             config.get("loading_indicator_keywords") or []
                         ),
@@ -1695,11 +1711,11 @@ class RealExecutor:
                         "type": "log",
                         "step_idx": getattr(loop, "step_idx", 0),
                         "message": (
-                            f"Артефакты сохранены: экранов={len(result.nodes)}, "
-                            f"переходов={result.transition_count}, "
-                            f"эквивалентных={result.equivalent_count}, "
-                            f"дефектов={len(result.defects)}, "
-                            f"пик ОЗУ={res.get('agent_mb_peak', 0)} МБ"
+                            f"Artifacts saved: screens={len(result.nodes)}, "
+                            f"transitions={result.transition_count}, "
+                            f"equivalent={result.equivalent_count}, "
+                            f"defects={len(result.defects)}, "
+                            f"peak_ram_mb={res.get('agent_mb_peak', 0)}"
                         ),
                     })
             except RunCancelled as exc:

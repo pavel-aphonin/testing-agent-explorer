@@ -39,6 +39,7 @@ from typing import Any
 import httpx
 
 from explorer.axe_client import (
+    AXeExplorerClient,
     dismiss_system_alert_once,
     has_loading_indicator,
     screen_fingerprint,
@@ -177,6 +178,14 @@ _LOOKUP_DELAY_SEC = 1.0
 # but short enough that 5-step scenarios don't take 30 seconds. Same
 # constant LLMExplorationLoop uses for its own settle (SETTLE_DELAY).
 _ACTION_SETTLE_SEC = 1.2
+
+
+def _norm_kind(raw_kind: Any) -> str:
+    """Normalize AX/UIKit element kinds (e.g. 'AXButton' -> 'button')."""
+    low = str(raw_kind or "").strip().lower()
+    if low.startswith("ax") and len(low) > 2:
+        return low[2:]
+    return low
 
 
 def _substitute_test_data(text: str, test_data: dict[str, str]) -> str:
@@ -349,7 +358,7 @@ class ScenarioRunner:
         import os as _os
         _use_bus_raw = _os.environ.get("TA_USE_BUS", "").strip().lower()
         _bus_mode_raw = _os.environ.get("TA_BUS_MODE", "0").strip().lower()
-        if _use_bus_raw in ("0", "false", "no", "off"):
+        if not self.run_id or _use_bus_raw in ("0", "false", "no", "off"):
             self._bus_mode = False
         else:
             self._bus_mode = (
@@ -1366,9 +1375,22 @@ class ScenarioRunner:
         dismissed_alerts = 0
         from inspect import signature as _get_ui_sig
         try:
-            _accepts_web = "web" in _get_ui_sig(self.controller.get_ui_elements).parameters
+            _ui_params = _get_ui_sig(self.controller.get_ui_elements).parameters
+            _accepts_web = "web" in _ui_params
+            _accepts_reuse = "reuse" in _ui_params
         except (TypeError, ValueError):
             _accepts_web = False
+            _accepts_reuse = False
+
+        async def _upgrade_to_web() -> list[dict]:
+            if _accepts_web and _accepts_reuse:
+                return await asyncio.wait_for(
+                    self.controller.get_ui_elements(reuse=True, web=True), timeout=10
+                )
+            return await asyncio.wait_for(
+                self.controller.get_ui_elements(web=True), timeout=10
+            )
+
         for _ in range(iterations + 4):
             try:
                 elements = await asyncio.wait_for(
@@ -1394,9 +1416,7 @@ class ScenarioRunner:
             if last_fingerprint == fp and not loading:
                 if _accepts_web:
                     try:
-                        elements = await asyncio.wait_for(
-                            self.controller.get_ui_elements(web=True), timeout=10
-                        )
+                        elements = await _upgrade_to_web()
                     except (asyncio.TimeoutError, Exception):
                         pass
                     # If the screen is an empty navigation shell (only 'backButton' / 'Назад'
@@ -1410,7 +1430,7 @@ class ScenarioRunner:
                         for _el in els:
                             if not isinstance(_el, dict) or _el.get("obscured"):
                                 continue
-                            _k = str(_el.get("kind") or _el.get("type") or "").lower()
+                            _k = _norm_kind(_el.get("kind") or _el.get("type"))
                             _id = str(_el.get("id") or _el.get("test_id") or "").lower()
                             _lb = str(_el.get("label") or "").strip().lower()
                             if _k in ("textfield", "securetextfield", "textview", "searchfield", "radiobutton", "tab", "cell", "switch", "checkbox"):
@@ -1440,18 +1460,14 @@ class ScenarioRunner:
             if asyncio.get_event_loop().time() >= deadline:
                 if _accepts_web:
                     try:
-                        elements = await asyncio.wait_for(
-                            self.controller.get_ui_elements(web=True), timeout=10
-                        )
+                        elements = await _upgrade_to_web()
                     except (asyncio.TimeoutError, Exception):
                         pass
                 return elements, False
             await asyncio.sleep(poll_ms / 1000.0)
         if _accepts_web:
             try:
-                elements = await asyncio.wait_for(
-                    self.controller.get_ui_elements(web=True), timeout=10
-                )
+                elements = await _upgrade_to_web()
             except (asyncio.TimeoutError, Exception):
                 pass
         return elements, False
@@ -1497,7 +1513,7 @@ class ScenarioRunner:
         for el in elements:
             if not isinstance(el, dict) or el.get("obscured"):
                 continue
-            kind = str(el.get("type") or el.get("kind") or "").lower()
+            kind = _norm_kind(el.get("type") or el.get("kind"))
             lbl = str(el.get("label") or "").strip()
             val = str(el.get("value") or "").strip()
             if not lbl:
@@ -1580,8 +1596,14 @@ class ScenarioRunner:
             plan_subgoals,
         )
         from explorer.semantic_cache import get_semantic_cache, normalize_goal_signature
+        _use_sem_cache = bool(self._app_bundle_id)
         _sem_cache = get_semantic_cache()
-        _goal_cache_sig = normalize_goal_signature(raw_goal_template, set(self.test_data.keys()))
+
+        def _scoped_goal_sig(goal_tpl: str) -> str:
+            scoped = f"{self._app_bundle_id}::{goal_tpl}" if self._app_bundle_id else goal_tpl
+            return normalize_goal_signature(scoped, set(self.test_data.keys()))
+
+        _goal_cache_sig = _scoped_goal_sig(raw_goal_template)
         expected = (data.get("expected_outcome") or "").strip()
         try:
             max_steps = int(data.get("max_steps") or self._GOAL_DEFAULT_MAX_STEPS)
@@ -1759,6 +1781,7 @@ class ScenarioRunner:
         _is_conditional_goal = has_composite_or_conditional_clauses(description)
         _premature_done_rejections = 0
         _verified_content_fps: set[str] = set()
+        _carryover_settled: tuple[list[dict], bool] | None = None
 
         async def _advance_subgoal_or_finish(verdict_reason: str) -> bool:
             """Pop completed sub-goal. Returns True if more sub-goals remain."""
@@ -1766,7 +1789,7 @@ class ScenarioRunner:
             if not _subgoal_queue:
                 return False
             finished_sg = _subgoal_queue.popleft()
-            _last_subgoal_sig = normalize_goal_signature(finished_sg.goal, set(self.test_data.keys()))
+            _last_subgoal_sig = _scoped_goal_sig(finished_sg.goal)
             if not _subgoal_queue:
                 history.append(
                     f"(система) ✓ Финальная подцель {_subgoal_idx}/{_subgoal_total} "
@@ -1794,8 +1817,9 @@ class ScenarioRunner:
             seen_fingerprints.clear()
             _verified_content_fps.clear()
             if _goal_trace_candidates:
-                _prev_sig = normalize_goal_signature(finished_sg.goal, set(self.test_data.keys()))
-                await _sem_cache.commit_goal_trace(_prev_sig, list(_goal_trace_candidates))
+                if _use_sem_cache:
+                    _prev_sig = _scoped_goal_sig(finished_sg.goal)
+                    await _sem_cache.commit_goal_trace(_prev_sig, list(_goal_trace_candidates))
                 _goal_trace_candidates.clear()
             history.append(
                 f"(система) ✓ Подцель {prev_idx}/{_subgoal_total} «{finished_sg.title}» "
@@ -1819,7 +1843,11 @@ class ScenarioRunner:
         # use plain ``break`` because it only exits the inner ``for``.
         outer_break = False
         while inner_step < max_steps:
-            elements, stable = await self._wait_for_screen_stable()
+            if _carryover_settled is not None:
+                elements, stable = _carryover_settled
+                _carryover_settled = None
+            else:
+                elements, stable = await self._wait_for_screen_stable()
             if not elements:
                 empty_ax_streak += 1
                 last_reason = "get_ui_elements failed (empty after settle)"
@@ -1883,6 +1911,8 @@ class ScenarioRunner:
                 history[-1] = history[-1].replace(
                     "[OK]", "[OK, но экран не изменился]"
                 )
+                if _goal_trace_candidates:
+                    _goal_trace_candidates.pop()
                 if last_tap_target is not None:
                     noop_elements_by_fp.setdefault(last_tap_target[0], set()).add(last_tap_target[1])
                 if last_scroll_fp is not None:
@@ -1949,6 +1979,7 @@ class ScenarioRunner:
                 mode != "explore"
                 and not _subgoal_queue
                 and not _subgoal_replanned_on_stall
+                and (_is_conditional_goal or len(description) >= 35)
                 and len(plateau_window) >= 4
                 and all(entry is None for entry in list(plateau_window)[-4:])
             ):
@@ -2025,15 +2056,7 @@ class ScenarioRunner:
                                 )
                             )
                             if accepts_max_dim:
-                                shot_kwargs["max_dim"] = min(self._screenshot_max_dim, 768)
-                        except (TypeError, ValueError):
-                            pass
-                    else:
-                        from inspect import signature as _sig2, Parameter as _Param2
-                        try:
-                            _p2 = _sig2(take_screenshot_fn).parameters
-                            if "max_dim" in _p2 or any(p.kind == _Param2.VAR_KEYWORD for p in _p2.values()):
-                                shot_kwargs["max_dim"] = 768
+                                shot_kwargs["max_dim"] = self._screenshot_max_dim
                         except (TypeError, ValueError):
                             pass
                     screenshot_b64 = await asyncio.wait_for(
@@ -2128,7 +2151,7 @@ class ScenarioRunner:
                 )
                 _active_expected = _cur_sg.expected_outcome
                 _active_success_criteria = _cur_sg.expected_outcome or success_criteria
-                _active_cache_sig = normalize_goal_signature(_cur_sg.goal, set(self.test_data.keys()))
+                _active_cache_sig = _scoped_goal_sig(_cur_sg.goal)
             else:
                 _active_goal_text = goal_text
                 _active_expected = expected
@@ -2147,6 +2170,7 @@ class ScenarioRunner:
                 )
                 if _ok_pre:
                     if await _advance_subgoal_or_finish(_why_pre):
+                        _carryover_settled = (elements, stable)
                         continue
                     logger.info(
                         "[goal] expected_outcome satisfied on arrival at new screen (step=%d): %s",
@@ -2203,7 +2227,7 @@ class ScenarioRunner:
             # 2. Check SemanticActionCache first (<5ms), else ask the LLM/Bus.
             _last_step_from_cache = None
             decision = None
-            if mode != "explore" and raw_goal_template:
+            if _use_sem_cache and mode != "explore" and raw_goal_template:
                 decision = await _sem_cache.lookup_goal_decision(
                     goal_sig=_active_cache_sig,
                     structural_fp=structural_fp,
@@ -2263,7 +2287,7 @@ class ScenarioRunner:
             _context_is_pin = bool(decision.get("context_is_pin"))
             _has_vis_submit = any(
                 isinstance(_e, dict)
-                and (_e.get("kind") or _e.get("type") or "").lower() == "button"
+                and _norm_kind(_e.get("kind") or _e.get("type")) == "button"
                 and any(
                     _kw in f"{_e.get('label') or ''} {_e.get('id') or ''}".lower()
                     for _kw in (
@@ -2275,6 +2299,17 @@ class ScenarioRunner:
                 for _e in elements
             )
             decision = normalize_decision(decision)
+            if decision.get("done") and decision.get("actions"):
+                # Strip legacy single-action terminal placeholders (done=true,
+                # action='tap', element_id=null) while preserving real final actions.
+                decision["actions"] = [
+                    _act for _act in decision["actions"]
+                    if not (
+                        isinstance(_act, dict)
+                        and str(_act.get("action") or "").strip().lower() in _ELEMENT_TARGETED_ACTIONS
+                        and not str(_act.get("element_id") or "").strip()
+                    )
+                ]
             decision["actions"] = _append_pin_submit(
                 decision.get("actions"),
                 _context_is_pin,
@@ -2303,6 +2338,7 @@ class ScenarioRunner:
                         "[goal] model returned done=true in explore mode; "
                         "ignoring and continuing"
                     )
+                    _carryover_settled = (elements, stable)
                     continue
                 if (
                     _active_expected
@@ -2328,11 +2364,13 @@ class ScenarioRunner:
                             f"{_why_done}. Выполни оставшееся действие (например, нажми «ОК» / «Готово» "
                             f"для закрытия диалога или заверши переход)."
                         )
+                        _carryover_settled = (elements, stable)
                         continue
                     _outcome_pre_verified = (_active_expected == expected)
                 _done_reason = (decision.get("reason") or "goal reported as done")[:300]
                 if await _advance_subgoal_or_finish(_done_reason):
                     _premature_done_rejections = 0
+                    _carryover_settled = (elements, stable)
                     continue
                 done = True
                 last_reason = _done_reason
@@ -2348,6 +2386,7 @@ class ScenarioRunner:
                 skipped_budget += 1
                 if skipped_budget > 8:
                     inner_step += 1
+                _carryover_settled = (elements, stable)
                 continue
 
             # PER-170 inner loop: dispatch each action in the batch
@@ -2395,7 +2434,7 @@ class ScenarioRunner:
                         _e.get("id") or _e.get("identifier")
                         or _e.get("test_id") or ""
                     )
-                    _ekind = str(_e.get("kind") or _e.get("type") or "").lower()
+                    _ekind = _norm_kind(_e.get("kind") or _e.get("type"))
                     _elbl = str(_e.get("label") or "").strip()
                     if _ekind in ("statictext", "heading", "label", "genericelement") and _elbl:
                         if _elbl.lower() not in ("optional", "необязательно") and len(_elbl) <= 60:
@@ -3058,7 +3097,7 @@ class ScenarioRunner:
                             or any(_kw in _t_lbl for _kw in ("back", "назад", "close", "закрыт", "cancel", "отмен"))
                         )
                         last_tap_struct = (structural_fp, element_id, _is_nav_escape)
-                    if mode != "explore" and raw_goal_template and action != "wait":
+                    if _use_sem_cache and mode != "explore" and raw_goal_template and action != "wait":
                         _goal_trace_candidates.append((structural_fp, [dict(action_item)]))
                 elif _last_step_from_cache:
                     await _sem_cache.invalidate_goal_decision(_last_step_from_cache[0], _last_step_from_cache[1])
@@ -3183,7 +3222,8 @@ class ScenarioRunner:
                     and _premature_done_rejections < 3
                     and inner_step + 1 < max_steps
                 ):
-                    _post_batch_els, _ = await self._wait_for_screen_stable()
+                    _post_batch_els, _post_batch_stable = await self._wait_for_screen_stable()
+                    _carryover_settled = (_post_batch_els, _post_batch_stable)
                     _ok_done2, _why_done2 = await self._verify_screen(
                         _active_expected,
                         elements=_post_batch_els or None,
@@ -3286,7 +3326,7 @@ class ScenarioRunner:
                 or f"explore mode finished after {max_steps} steps"
             )
 
-        if done and mode != "explore" and raw_goal_template and _goal_trace_candidates:
+        if _use_sem_cache and done and mode != "explore" and raw_goal_template and _goal_trace_candidates:
             try:
                 _target_sig = _last_subgoal_sig or _goal_cache_sig
                 _committed = await _sem_cache.commit_goal_trace(_target_sig, _goal_trace_candidates)
@@ -3572,11 +3612,34 @@ class ScenarioRunner:
         coordinates and runs the whole batch atomically, no per-action
         grounding, no mid-batch re-planning. None on timeout.
         """
-        from explorer.bus import BusClient, Envelope, MsgType
+        from explorer.bus import BusClient, Envelope, InMemoryBusClient, MsgType
 
         if self._bus is None:
             self._bus = BusClient(consumer_name=f"worker-{self.run_id}")
             await self._bus.connect()
+
+        if isinstance(self._bus, InMemoryBusClient) and len(asyncio.all_tasks()) <= 1:
+            logger.debug("[bus] memory bus has no active runner tasks in loop; falling back to sync _goal_decide")
+            return await self._goal_decide(
+                goal_text=goal_text,
+                mode=mode,
+                success_criteria=success_criteria,
+                elements=elements,
+                history=history,
+                step_idx=step_idx,
+                max_steps=max_steps,
+                system_prompt=system_prompt,
+                user_template=user_template,
+                actions=actions,
+                actions_block=actions_block,
+                test_data_block=test_data_block,
+                screenshot_b64=screenshot_b64,
+                visited_summary=visited_summary,
+                memory_block=memory_block,
+                excluded_element_ids=excluded_element_ids,
+                known_app_screens=known_app_screens,
+                exclude_scroll=exclude_scroll,
+            )
 
         payload = {
             "goal_text": goal_text,
@@ -4105,7 +4168,7 @@ class ScenarioRunner:
                 for _ce in _cur_els or []:
                     if not isinstance(_ce, dict) or _ce.get("obscured"):
                         continue
-                    if str(_ce.get("kind") or _ce.get("type") or "").lower() != "button":
+                    if _norm_kind(_ce.get("kind") or _ce.get("type")) != "button":
                         continue
                     _clbl = str(_ce.get("label") or "").strip()
                     _cid = str(_ce.get("id") or _ce.get("test_id") or "").strip()
@@ -4332,7 +4395,7 @@ class ScenarioRunner:
                 return bool(ok), None if ok else "long_press failed"
             return False, "long_press unsupported by controller"
 
-        if action == "input":
+        if action in ("input", "type"):
             test_id = element.get("test_id") or element.get("identifier")
             elem_label = element.get("label") or label or ""
             # PER-160: the user-facing path. Tap the field so iOS brings
@@ -4417,7 +4480,7 @@ class ScenarioRunner:
             typed = await self.controller.type_text(value)
             return typed, None if typed else "type_text returned False"
 
-        if action == "tap":
+        if action in ("tap", "click", "press"):
             test_id = (element.get("test_id") or element.get("identifier")) if isinstance(element, dict) else None
             elem_frame = element.get("frame") if isinstance(element, dict) else None
             elem_type = (element.get("type") or element.get("kind")) if isinstance(element, dict) else None
@@ -4448,7 +4511,20 @@ class ScenarioRunner:
                             _did_scroll = True
                 except Exception:
                     logger.debug("scroll_into_view before tap skipped", exc_info=True)
-            is_switch = str(elem_type or "").lower() == "switch"
+            is_switch = _norm_kind(elem_type) == "switch"
+            unique_tid = bool(element.get("_unique_test_id", True)) if isinstance(element, dict) else True
+            is_axe_ctrl = isinstance(self.controller, AXeExplorerClient)
+            if (
+                not is_axe_ctrl
+                and not is_switch
+                and not _did_scroll
+                and explicit_test_id
+                and unique_tid
+                and hasattr(self.controller, "tap_by_id")
+            ):
+                result = await self.controller.tap_by_id(explicit_test_id)
+                if result and getattr(result, "ok", True) and getattr(result, "error", None) is None:
+                    return True, None
             if (
                 not is_switch
                 and isinstance(elem_frame, dict)
@@ -4463,6 +4539,8 @@ class ScenarioRunner:
                 if 0 <= cx <= sw and 0 <= cy <= sh:
                     result = await self.controller.tap_at(cx, cy)
                     if result and getattr(result, "ok", True) and getattr(result, "error", None) is None:
+                        if is_axe_ctrl and explicit_test_id:
+                            self.controller._last_focused_test_id = explicit_test_id
                         return True, None
             if not _did_scroll and explicit_test_id and hasattr(self.controller, "tap_by_id"):
                 result = await self.controller.tap_by_id(explicit_test_id)
@@ -4516,10 +4594,31 @@ class ScenarioRunner:
         """
         if not label and not element_id:
             return None
+        from inspect import signature as _find_sig
+        try:
+            _find_accepts_reuse = "reuse" in _find_sig(self.controller.get_ui_elements).parameters
+        except (TypeError, ValueError):
+            _find_accepts_reuse = False
+
+        def _with_uniqueness(matched: dict, all_els: list[dict]) -> dict:
+            tid = matched.get("test_id") or matched.get("identifier")
+            if not tid:
+                return matched
+            cnt = sum(
+                1 for e in all_els
+                if isinstance(e, dict) and (e.get("test_id") or e.get("identifier")) == tid
+            )
+            out = dict(matched)
+            out["_unique_test_id"] = (cnt <= 1)
+            return out
+
         for attempt in range(_LOOKUP_RETRIES):
             try:
                 elements = await asyncio.wait_for(
-                    self.controller.get_ui_elements(), timeout=10
+                    self.controller.get_ui_elements(reuse=(attempt == 0))
+                    if _find_accepts_reuse
+                    else self.controller.get_ui_elements(),
+                    timeout=10,
                 )
             except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
                 logger.warning(
@@ -4532,7 +4631,7 @@ class ScenarioRunner:
             if element_id:
                 for el in elements:
                     if el.get("id") == element_id:
-                        return el
+                        return _with_uniqueness(el, elements)
                 # Pass 1b: if a coordinate-suffixed synthetic id drifted by a few points
                 # between snapshots (e.g. _180 -> _182), match by prefix + closest Y.
                 m_sfx = re.match(r"^(.+)_(-?\d+)$", element_id)
@@ -4547,17 +4646,17 @@ class ScenarioRunner:
                     if pref_matches:
                         pref_matches.sort(key=lambda item: item[0])
                         if pref_matches[0][0] <= 48:
-                            return pref_matches[0][1]
+                            return _with_uniqueness(pref_matches[0][1], elements)
                 for el in elements:
                     if el.get("test_id") == element_id or el.get("identifier") == element_id:
-                        return el
+                        return _with_uniqueness(el, elements)
             # Pass 2: label fallback for legacy scenarios.
             if label:
                 for el in elements:
                     if (el.get("label") or "").strip().lower() == label.strip().lower():
-                        return el
+                        return _with_uniqueness(el, elements)
                     if el.get("test_id") and el.get("test_id") == label:
-                        return el
+                        return _with_uniqueness(el, elements)
             await asyncio.sleep(_LOOKUP_DELAY_SEC)
         return None
 

@@ -682,7 +682,7 @@ async def _note_hid_connection(args: list[str], restart_serve: bool = True) -> N
 SERVE_ENABLED = os.environ.get("TA_AXE_SERVE", "1") != "0"
 # A healthy describe-ui takes ~0.3 s on axe serve (~0.8 s cold); waiting 15 s
 # on a hung WebView cost 35 × 15 s = 8.75 min on step 291 of Wikipedia run 15.
-DESCRIBE_UI_TIMEOUT_S = 10.0
+DESCRIBE_UI_TIMEOUT_S = 4.5
 # udid -> the run's axe serve (registered by AXeExplorerClient.connect).
 _servers: dict[str, AxeServe] = {}
 
@@ -1773,7 +1773,7 @@ class AXeExplorerClient:
         """Room to keep free at the bottom: the tab bar when one is visible
         (as of the last tree read), else just the home indicator. Without a
         tab bar — a sheet or alert covering it — bottom items are fine
-        (aweassist run 2 skipped «Сделать фото» and profile rows)."""
+        (sample app run 2 skipped «Сделать фото» and profile rows)."""
         return _SCROLL_BOTTOM_MARGIN if self._tab_bar_visible else _SCROLL_BOTTOM_MARGIN_NO_TAB_BAR
 
     def _in_scroll_band(self, frame: dict) -> bool:
@@ -1788,7 +1788,7 @@ class AXeExplorerClient:
         """Scroll until the element is on screen; return its new frame.
 
         The AX tree lists a whole long screen, including what lies below the
-        fold (aweassist run 1: 480 of 978 actions off screen). Tapping those
+        fold (sample app run 1: 480 of 978 actions off screen). Tapping those
         coordinates hits nothing or the tab bar. Elements are re-found after
         every swipe by type/label/id and their ordinal among identical ones
         (cards repeat labels like «Кэшбэк 10%»). None when the element
@@ -1798,7 +1798,7 @@ class AXeExplorerClient:
         When the content stops moving with the element still below the
         screen, ``scroll_stuck`` is set: nothing further down is reachable.
         An expanded panel locks scrolling while the page it covers stays in
-        the tree (aweassist «Счета»: 93 of 101 actions). A visible text with
+        the tree (sample app «Счета»: 93 of 101 actions). A visible text with
         the element's label is then tapped instead: the panel's «Настройки»
         is only a text, the button of that name is far below.
         """
@@ -1904,7 +1904,7 @@ class AXeExplorerClient:
                 return current
             # Swipe just far enough to bring the element to the middle of the
             # band. A fixed swipe of more than half a screen overshot short
-            # distances and bounced the content up and down (aweassist run 3,
+            # distances and bounced the content up and down (sample app run 3,
             # profile rows). Positive ``needed``: move content up.
             needed = cy - (top + bottom) / 2
             dist = min(max(abs(needed), _MIN_SCROLL_SWIPE_PT), bottom - top - 80)
@@ -2030,7 +2030,7 @@ class AXeExplorerClient:
     async def go_back(self) -> bool:
         """iOS back: tap the visible back button, else swipe from the left edge.
 
-        Many real screens disable the edge-swipe gesture (aweassist run 1:
+        Many real screens disable the edge-swipe gesture (sample app run 1:
         11 screens where five swipes did nothing and the app was relaunched),
         but nearly all show a back button in the navigation bar.
         """
@@ -2093,7 +2093,7 @@ class AXeExplorerClient:
 
     async def press_return(self) -> bool:
         """Hardware Return key. Confirms the default button of SpringBoard
-        alerts that are missing from the AX tree (aweassist's «You have
+        alerts that are missing from the AX tree (sample app's «You have
         changed the icon» alert has no elements at all)."""
         code, _, _ = await _run([AXE, "key", _HID_KEY_RETURN, "--udid", self._udid])
         return code == 0

@@ -277,7 +277,7 @@ class ModuleRunner:
             # Batch grounding: resolve coords for EVERY tap_at action in
             # the plan, in order, one stage (the "all coords with
             # sequence" requirement). Uses the real GrounderClient
-            # (backend dispatch → UI-TARS); the target_description may
+            # (backend dispatch → Ministral 3 8B); the target_description may
             # live at the top level or inside action_args.
             import base64
             from explorer.grounder_client import GrounderClient
@@ -319,10 +319,15 @@ class ModuleRunner:
             agent = SafetyAgent(resolver)
 
             async def handle(payload: dict) -> dict | None:
-                for act in payload.get("actions") or []:
-                    verdict = await agent.check(str(act), payload.get("elements_block", ""))
-                    if verdict and not verdict.safe:
-                        logger.warning("SAFETY veto on %s: %s", act, verdict.categories)
+                actions = payload.get("actions") or []
+                if actions:
+                    items = [(str(i), str(act)) for i, act in enumerate(actions)]
+                    verdicts = await agent.check_batch(items, payload.get("elements_block", ""))
+                    for idx_str, verdict in (verdicts or {}).items():
+                        if verdict and not verdict.safe:
+                            idx = int(idx_str)
+                            if 0 <= idx < len(actions):
+                                logger.warning("SAFETY veto on %s: %s", actions[idx], verdict.categories)
                 return None  # side-consumer, advances nothing
             return handle
 
@@ -438,8 +443,8 @@ class ModuleRunner:
                     1 for e in els
                     if isinstance(e, dict) and not e.get("obscured") and (e.get("label") or "").strip()
                 )
-                # Only block on OmniParser YOLO+OCR when the AX tree is sparse/canvas (< 4 labelled elements)
-                if shot_b64 and labelled_ax < 4:
+                # Only block on OmniParser YOLO+OCR when the AX tree is sparse/canvas (< 2 labelled elements)
+                if shot_b64 and labelled_ax < 2:
                     parsed = await parser.parse(base64.b64decode(shot_b64))
                     out["parsed_boxes"] = parsed.elements if parsed else []
                 else:
@@ -448,27 +453,79 @@ class ModuleRunner:
             return handle
 
         if self.role is ModuleRole.DYNAMIC_PERCEIVER:
-            # Did the screen actually change vs the previous step? SigLIP2
-            # cosine. Annotates ``screen_changed`` so the planner/critic can
-            # tell a no-op action from real progress. Keeps last screenshot
-            # in closure state (per-runner, single worker → safe).
+            # Did the screen actually change vs the previous step?
+            # Fast-path in ~0.01ms using structural AX hash + raw base64 equality;
+            # only calls SigLIP2 over HTTP when elements_block is unchanged AND
+            # shot_b64 differs (true visual-only delta on canvas / self-loop).
             import base64
+            import hashlib
             from explorer.agents import DynamicPerceiverAgent
             perceiver = DynamicPerceiverAgent(resolver)
-            last_shot: dict[str, bytes] = {}
+            last_shot_b64: dict[str, str] = {}
+            last_struct_sig: dict[str, str] = {}
+            last_struct_lines: dict[str, frozenset[str]] = {}
+
+            def _extract_struct(payload: dict) -> tuple[str, frozenset[str]]:
+                eb = (payload.get("elements_block") or "").strip()
+                if not eb and payload.get("elements"):
+                    lines = [
+                        f"{e.get('kind') or e.get('type')}:{e.get('id') or e.get('test_id')}:{e.get('label')}"
+                        for e in (payload.get("elements") or [])
+                        if isinstance(e, dict)
+                    ]
+                    eb = "\n".join(lines)
+                if not eb:
+                    return "", frozenset()
+                sig = hashlib.blake2b(eb.encode("utf-8"), digest_size=12).hexdigest()
+                tokens = frozenset(ln.strip() for ln in eb.splitlines() if ln.strip())
+                return sig, tokens
 
             async def handle(payload: dict) -> dict | None:
                 out = dict(payload)
-                shot_b64 = payload.get("screenshot_b64")
+                run_key = str(payload.get("run_id") or "")
+                shot_b64 = payload.get("screenshot_b64") or ""
+                cur_sig, cur_tokens = _extract_struct(payload)
+
+                has_prev = run_key in last_struct_sig or run_key in last_shot_b64
+                prev_b64 = last_shot_b64.get(run_key, "")
+                prev_sig = last_struct_sig.get(run_key, "")
+                prev_tokens = last_struct_lines.get(run_key, frozenset())
+
                 changed = True
+                if not has_prev:
+                    changed = True
+                elif shot_b64 and prev_b64 and shot_b64 == prev_b64:
+                    # Byte-identical PNG base64 -> definitely unchanged (0ms, no decode/HTTP)
+                    changed = False
+                elif cur_sig and prev_sig and cur_sig != prev_sig:
+                    # Check whether elements_block changed substantially
+                    union_len = len(cur_tokens | prev_tokens)
+                    jaccard = (len(cur_tokens & prev_tokens) / union_len) if union_len else 0.0
+                    if jaccard < 0.85:
+                        changed = True
+                    elif shot_b64 and prev_b64:
+                        sim = await perceiver.compare(
+                            base64.b64decode(prev_b64),
+                            base64.b64decode(shot_b64),
+                        )
+                        changed = sim.changed if sim is not None else True
+                    else:
+                        changed = True
+                elif shot_b64 and prev_b64:
+                    # Same structural elements (or canvas with empty AX) + different PNG bytes -> SigLIP2
+                    sim = await perceiver.compare(
+                        base64.b64decode(prev_b64),
+                        base64.b64decode(shot_b64),
+                    )
+                    if sim is not None:
+                        changed = sim.changed
+                elif cur_sig and prev_sig:
+                    changed = cur_sig != prev_sig
+
+                last_struct_sig[run_key] = cur_sig
+                last_struct_lines[run_key] = cur_tokens
                 if shot_b64:
-                    shot = base64.b64decode(shot_b64)
-                    prev = last_shot.get(payload.get("run_id", ""))
-                    if prev:
-                        sim = await perceiver.compare(prev, shot)
-                        if sim is not None:
-                            changed = sim.changed
-                    last_shot[payload.get("run_id", "")] = shot
+                    last_shot_b64[run_key] = shot_b64
                 out["screen_changed"] = changed
                 return out
             return handle
@@ -614,8 +671,10 @@ class ModuleRunner:
             return handle
 
         if self.role is ModuleRole.GROUNDING_VERIFIER:
-            # Confidence gate on the grounder's coordinates + optional dedicated
-            # GroundingVerifierAgent model check when assigned.
+            # Confidence gate on the grounder's coordinates + dedicated
+            # GroundingVerifierAgent check ONLY for vision/coordinate-only
+            # actions (no deterministic AX element_id), so AX-grounded steps
+            # advance in 0ms without an extra HTTP LLM roundtrip.
             from explorer.agents import GroundingVerifierAgent
             verifier = GroundingVerifierAgent(resolver)
             _MIN_CONF = 0.4
@@ -626,9 +685,16 @@ class ModuleRunner:
                 ctx = payload.get("elements_block") or ""
                 verified = []
                 for a in ga:
+                    aa = a.get("action_args") if isinstance(a.get("action_args"), dict) else {}
+                    ax_element_id = str(a.get("element_id") or aa.get("element_id") or "").strip()
                     conf = a.get("ground_confidence")
-                    desc = a.get("target_description") or ""
-                    if desc:
+                    desc = a.get("target_description") or aa.get("target_description") or ""
+                    needs_vision_verify = (
+                        bool(desc)
+                        and not ax_element_id
+                        and (a.get("action") == "tap_at" or conf is not None)
+                    )
+                    if needs_vision_verify:
                         v = await verifier.verify(str(desc), ctx)
                         if v is not None:
                             a = {**a, "verifier_confidence": v.confidence, "verifier_ok": v.verified}
@@ -638,7 +704,7 @@ class ModuleRunner:
                         a = {**a, "low_confidence": True}
                         logger.info(
                             "VERIFIER: low grounding confidence %.2f for %r",
-                            conf, desc[:60],
+                            conf, str(desc)[:60],
                         )
                     verified.append(a)
                 out["grounded_actions"] = verified

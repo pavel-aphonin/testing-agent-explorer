@@ -18,10 +18,13 @@ Why a separate module instead of inlining the lookup in each call site:
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
+
+import httpx
 
 if TYPE_CHECKING:
     from explorer.worker import BackendClient
@@ -30,6 +33,32 @@ logger = logging.getLogger("explorer.role_resolver")
 
 
 CACHE_TTL_SEC = 300  # 5 minutes — see module docstring
+DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:8080"
+DEFAULT_LOCAL_PERCEPTION_URL = "http://127.0.0.1:8090"
+
+PERCEPTION_ROLES: frozenset["ModuleRole"]  # populated below ModuleRole
+
+_DOCKER_INTERNAL_HOST_MARKERS: tuple[str, ...] = (
+    "http://llm:",
+    "https://llm:",
+    "http://llm/",
+    "http://llama-swap:",
+    "https://llama-swap:",
+    "http://llama-swap/",
+    "host.docker.internal",
+    "http://perception:",
+    "https://perception:",
+)
+
+
+def is_docker_internal_url(url: str | None) -> bool:
+    """Return True if ``url`` points to an internal Docker container hostname."""
+    if not url:
+        return False
+    low = url.strip().lower()
+    if low in ("http://llm", "https://llm", "http://llama-swap", "https://llama-swap"):
+        return True
+    return any(marker in low for marker in _DOCKER_INTERNAL_HOST_MARKERS)
 
 
 class ModuleRole(str, Enum):
@@ -68,6 +97,11 @@ ALL_MODULE_ROLES: tuple[ModuleRole, ...] = tuple(ModuleRole)
 # per-module config UI treat them as first-class pipeline citizens, but
 # RoleResolver never expects an endpoint for them.
 CODE_ONLY_ROLES = frozenset({ModuleRole.PLATFORM_ADAPTER, ModuleRole.SCREEN_SEEKER})
+PERCEPTION_ROLES = frozenset({
+    ModuleRole.CONTEXT_IDENTIFIER,
+    ModuleRole.DYNAMIC_PERCEIVER,
+    ModuleRole.SCREEN_PARSER,
+})
 
 
 @dataclass
@@ -154,6 +188,126 @@ class RoleNotAssignedError(RuntimeError):
         self.role = role
 
 
+# 100% Western 11-model + 2-algorithmic = 13-role local architecture (strictly 1 role = 1 model):
+#   * 8 GGUF LLM / VLM / Embedding models on Apple Metal llama-server (127.0.0.1:8080)
+#   * 3 PyTorch / MPS Perception models on perception/service.py (127.0.0.1:8090)
+#   * 2 Algorithmic code-only modules (PLATFORM_ADAPTER, SCREEN_SEEKER)
+LOCAL_WESTERN_ROLE_DEFAULTS: dict[ModuleRole, dict[str, Any]] = {
+    ModuleRole.PLANNER: {
+        "model_name": "gemma-4-e4b",
+        "family": "gemma4",
+        "provider": "llama_cpp",
+        "context_length": 32768,
+        "supports_vision": True,
+        "supports_json_schema": True,
+        "default_temperature": 0.65,
+        "default_top_p": 0.95,
+        "default_top_k": 64,
+        "default_min_p": 0.05,
+    },
+    ModuleRole.GROUNDER: {
+        "model_name": "ministral-3-8b-2512",
+        "family": "ministral3",
+        "provider": "llama_cpp",
+        "context_length": 16384,
+        "supports_vision": True,
+        "supports_json_schema": True,
+        "default_temperature": 0.1,
+        "default_top_p": 0.9,
+    },
+    ModuleRole.REWARD_CRITIC: {
+        "model_name": "gemma-4-e4b-critic",
+        "family": "gemma4",
+        "provider": "llama_cpp",
+        "context_length": 16384,
+        "supports_vision": False,
+        "supports_json_schema": True,
+        "default_temperature": 0.2,
+        "default_top_p": 0.95,
+    },
+    ModuleRole.SAFETY_GUARD: {
+        "model_name": "shieldstral-1.0-3b",
+        "family": "shieldstral",
+        "provider": "llama_cpp",
+        "context_length": 8192,
+        "supports_vision": False,
+        "supports_json_schema": True,
+        "default_temperature": 0.0,
+        "default_top_p": 0.9,
+    },
+    ModuleRole.AMBIGUITY_RESOLVER: {
+        "model_name": "granite-4.1-3b",
+        "family": "granite4",
+        "provider": "llama_cpp",
+        "context_length": 16384,
+        "supports_vision": False,
+        "supports_json_schema": True,
+        "default_temperature": 0.2,
+        "default_top_p": 0.9,
+    },
+    ModuleRole.REFLECTION: {
+        "model_name": "ministral-3-3b-2512",
+        "family": "ministral3",
+        "provider": "llama_cpp",
+        "context_length": 16384,
+        "supports_vision": True,
+        "supports_json_schema": True,
+        "default_temperature": 0.3,
+        "default_top_p": 0.9,
+    },
+    ModuleRole.GROUNDING_VERIFIER: {
+        "model_name": "gemma-4-e2b",
+        "family": "gemma4",
+        "provider": "llama_cpp",
+        "context_length": 16384,
+        "supports_vision": True,
+        "supports_json_schema": True,
+        "default_temperature": 0.0,
+        "default_top_p": 0.95,
+    },
+    ModuleRole.CONTEXT_IDENTIFIER: {
+        "model_name": "context-identifier-deberta",
+        "family": "deberta_v3",
+        "provider": "perception",
+        "context_length": 512,
+        "supports_vision": True,
+        "supports_json_schema": False,
+        "default_temperature": 0.0,
+        "default_top_p": 1.0,
+    },
+    ModuleRole.DYNAMIC_PERCEIVER: {
+        "model_name": "dynamic-perceiver-siglip2",
+        "family": "siglip2",
+        "provider": "perception",
+        "context_length": 512,
+        "supports_vision": True,
+        "supports_json_schema": False,
+        "default_temperature": 0.0,
+        "default_top_p": 1.0,
+    },
+    ModuleRole.SCREEN_PARSER: {
+        "model_name": "screen-parser-omniparser",
+        "family": "omniparser_v2",
+        "provider": "perception",
+        "context_length": 512,
+        "supports_vision": True,
+        "supports_json_schema": False,
+        "default_temperature": 0.0,
+        "default_top_p": 1.0,
+    },
+    ModuleRole.MEMORY: {
+        "model_name": "nomic-embed-text-v2-moe",
+        "family": "nomic_embed",
+        "provider": "llama_cpp",
+        "context_length": 8192,
+        "supports_vision": False,
+        "supports_json_schema": False,
+        "default_temperature": 0.0,
+        "default_top_p": 1.0,
+    },
+}
+
+
 class RoleResolver:
     """TTL-cached lookup of role → ModelEndpoint via the backend.
 
@@ -171,6 +325,84 @@ class RoleResolver:
         # None caches the "explicitly unassigned" answer too so we
         # don't re-query a NULL row every step.
         self._cache: dict[str, tuple[float, ModelEndpoint | None]] = {}
+        self._local_models_cache: tuple[float, str, tuple[str, ...]] | None = None
+
+    async def _probe_local_models(self, base_url: str) -> tuple[str, ...]:
+        """Probe ``{base_url}/v1/models`` once per TTL window to detect single-model servers."""
+        now = time.time()
+        if (
+            self._local_models_cache is not None
+            and self._local_models_cache[0] > now
+            and self._local_models_cache[1] == base_url
+        ):
+            return self._local_models_cache[2]
+
+        models: list[str] = []
+        url = f"{base_url.rstrip('/')}/v1/models"
+        try:
+            from explorer.agents.base import (
+                get_shared_async_client,
+                is_async_client_monkeypatched,
+            )
+
+            if is_async_client_monkeypatched(httpx.AsyncClient):
+                async with httpx.AsyncClient(timeout=0.6, trust_env=False) as client:
+                    resp = await client.get(url)
+            else:
+                client = get_shared_async_client(trust_env=False)
+                resp = await client.get(url, timeout=0.6)
+            if resp.status_code == 200:
+                body = resp.json()
+                for item in body.get("data") or []:
+                    if isinstance(item, dict) and item.get("id"):
+                        models.append(str(item["id"]))
+        except Exception:
+            models = []
+
+        result = tuple(models)
+        self._local_models_cache = (now + self._ttl, base_url, result)
+        return result
+
+    async def _build_local_default_endpoint(
+        self,
+        role: ModuleRole,
+        *,
+        profile_mode: str,
+        local_base_url: str,
+        local_perception_url: str | None = None,
+    ) -> ModelEndpoint | None:
+        base_spec = LOCAL_WESTERN_ROLE_DEFAULTS.get(role)
+        if base_spec is None:
+            return None
+        payload = dict(base_spec)
+        perception_url = (
+            local_perception_url
+            or os.environ.get("TA_PERCEPTION_BASE_URL", DEFAULT_LOCAL_PERCEPTION_URL)
+        ).rstrip("/")
+        if role in PERCEPTION_ROLES and profile_mode != "compact_ai":
+            payload["endpoint_url"] = perception_url
+            return ModelEndpoint.from_backend_payload(role, payload)
+
+        payload["endpoint_url"] = local_base_url
+        if profile_mode == "compact_ai":
+            if role in PERCEPTION_ROLES:
+                return None
+            payload["model_name"] = os.environ.get("TA_LLM_MODEL_NAME", "gemma-4-e4b")
+            payload["family"] = "gemma4"
+            payload["supports_vision"] = True
+
+        loaded = await self._probe_local_models(local_base_url)
+        if len(loaded) == 1 and payload["model_name"] not in loaded:
+            payload["model_name"] = loaded[0]
+        elif len(loaded) > 1 and payload["model_name"] not in loaded:
+            if "gemma-4-e4b" in loaded:
+                payload["model_name"] = "gemma-4-e4b"
+            elif "chat" in loaded:
+                payload["model_name"] = "chat"
+            else:
+                payload["model_name"] = loaded[0]
+
+        return ModelEndpoint.from_backend_payload(role, payload)
 
     async def resolve(
         self, role: ModuleRole, *, required: bool = True
@@ -188,12 +420,62 @@ class RoleResolver:
         if cached and cached[0] > now:
             endpoint = cached[1]
         else:
-            payload = await self._backend.get_module_assignment(role.value)
+            profile_mode = os.environ.get("TA_PROFILE_MODE", "").strip().lower()
+            local_override = os.environ.get("TA_LOCAL_LLM_OVERRIDE", "").strip() == "1"
+            local_defaults = os.environ.get("TA_LOCAL_ROLE_DEFAULTS", "").strip() == "1"
+            is_local_mac_mode = (
+                profile_mode in ("full_ai", "compact_ai")
+                or local_override
+                or local_defaults
+            )
+            local_base_url = os.environ.get(
+                "TA_LLM_BASE_URL", DEFAULT_LOCAL_LLM_URL
+            ).rstrip("/")
+            local_perception_url = os.environ.get(
+                "TA_PERCEPTION_BASE_URL", DEFAULT_LOCAL_PERCEPTION_URL
+            ).rstrip("/")
+
+            payload: dict | None = None
+            if is_local_mac_mode:
+                try:
+                    payload = await self._backend.get_module_assignment(role.value)
+                except Exception as exc:
+                    logger.debug(
+                        "RoleResolver[%s] backend assignment fetch failed (%s); using local fallback",
+                        role.value,
+                        exc,
+                    )
+                    payload = None
+            else:
+                payload = await self._backend.get_module_assignment(role.value)
+
             endpoint = (
                 ModelEndpoint.from_backend_payload(role, payload)
                 if payload
                 else None
             )
+
+            if is_local_mac_mode:
+                if endpoint is not None:
+                    target_local_url = (
+                        local_perception_url
+                        if (role in PERCEPTION_ROLES or endpoint.provider == "perception")
+                        else local_base_url
+                    )
+                    if local_override or not endpoint.endpoint_url or is_docker_internal_url(endpoint.endpoint_url):
+                        endpoint.endpoint_url = target_local_url
+                    if endpoint.endpoint_url.rstrip("/") == local_base_url and role not in PERCEPTION_ROLES:
+                        loaded = await self._probe_local_models(local_base_url)
+                        if len(loaded) == 1 and endpoint.model_name not in loaded:
+                            endpoint.model_name = loaded[0]
+                elif local_defaults or profile_mode in ("full_ai", "compact_ai"):
+                    endpoint = await self._build_local_default_endpoint(
+                        role,
+                        profile_mode=profile_mode,
+                        local_base_url=local_base_url,
+                        local_perception_url=local_perception_url,
+                    )
+
             self._cache[role.value] = (now + self._ttl, endpoint)
 
         if endpoint is None and required:
@@ -204,7 +486,7 @@ class RoleResolver:
         """Resolve every role once and return the map.
 
         Used at run startup to log a clear inventory ("PLANNER →
-        gui-owl-1.5-4b, GROUNDER → ui-tars-1.5-7b, …, AMBIGUITY → unset"),
+        gemma-4-e4b, GROUNDER → ministral-3-8b-2512, …, AMBIGUITY → granite-4.1-3b"),
         so an operator can spot a missing assignment before the run
         eats minutes hitting it on a hot path.
         """

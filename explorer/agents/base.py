@@ -4,16 +4,18 @@ A ``RoleAgent`` resolves the assigned model lazily on first use and
 talks to its OpenAI-compatible endpoint. Per-role subclasses override
 ``system_prompt`` and ``parse_response`` and pass their call args in.
 
-The base intentionally does NOT cache the HTTP client — each call uses
-a short-lived httpx.AsyncClient. This is cheap on localhost and lets
-operators change assignments without restarting the worker (the
-RoleResolver's TTL cache governs how soon the change takes effect).
+Uses a per-event-loop shared ``httpx.AsyncClient`` keep-alive pool
+keyed by ``WeakKeyDictionary[AbstractEventLoop, dict[bool, httpx.AsyncClient]]``
+so sequential and concurrent 13-role calls reuse warm localhost TCP sockets
+without leaking clients across closed pytest event loops.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import weakref
 from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
@@ -25,15 +27,63 @@ if TYPE_CHECKING:
 logger = logging.getLogger("explorer.agents")
 
 
-# Where llama-swap listens for chat completions. Used as the default
-# when an ``LLMModel.endpoint_url`` is NULL.
+# Reference to the unpatched httpx.AsyncClient class so monkeypatched
+# httpx.AsyncClient test doubles continue to run through context managers.
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+_CLIENT_LIMITS = httpx.Limits(max_keepalive_connections=32, max_connections=64)
+_LOOP_CLIENT_POOLS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[bool, httpx.AsyncClient]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def is_async_client_monkeypatched(client_cls: Any = None) -> bool:
+    """Return True when a unit test has monkeypatched ``httpx.AsyncClient``."""
+    active = httpx.AsyncClient if client_cls is None else client_cls
+    return active is not _REAL_ASYNC_CLIENT
+
+
+def get_shared_async_client(*, trust_env: bool = False) -> httpx.AsyncClient:
+    """Return a warm keep-alive ``httpx.AsyncClient`` bound to the running event loop."""
+    loop = asyncio.get_running_loop()
+    per_loop = _LOOP_CLIENT_POOLS.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _LOOP_CLIENT_POOLS[loop] = per_loop
+    client = per_loop.get(trust_env)
+    if client is None or client.is_closed:
+        client = _REAL_ASYNC_CLIENT(
+            limits=_CLIENT_LIMITS,
+            trust_env=trust_env,
+            timeout=httpx.Timeout(120.0),
+        )
+        per_loop[trust_env] = client
+    return client
+
+
+async def close_shared_async_clients() -> None:
+    """Explicitly close pooled clients for the running event loop if present."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    per_loop = _LOOP_CLIENT_POOLS.pop(loop, None)
+    if not per_loop:
+        return
+    for client in per_loop.values():
+        if not client.is_closed:
+            await client.aclose()
+
+
+# Where llama-swap / llama-server router listens for chat completions.
+# Used as the default when an ``LLMModel.endpoint_url`` is NULL.
 #
 # PER-201 #3: the worker is a HOST process (it drives the iOS simulator),
-# so llama-swap on the same host is reachable at plain localhost — NOT
-# host.docker.internal (that only resolves from inside a container).
-# Overridable via TA_LLAMA_SWAP_URL for setups that route differently.
+# so the local Metal server on the same host is reachable at plain localhost
+# — NOT host.docker.internal (that only resolves from inside a container).
+# Overridable via TA_LLAMA_SWAP_URL / TA_LLM_BASE_URL.
 DEFAULT_LLAMA_SWAP_URL = os.environ.get(
-    "TA_LLAMA_SWAP_URL", "http://localhost:8080"
+    "TA_LLAMA_SWAP_URL",
+    os.environ.get("TA_LLM_BASE_URL", "http://127.0.0.1:8080"),
 )
 
 
@@ -42,7 +92,7 @@ class RoleAgentResult:
     """Wrap an LLM call result with the role + model that produced it.
 
     Used to enrich diagnostics — when ``planner.decide()`` returns
-    something useful we want to log "Planner (gui-owl-1.5-4b) → tap
+    something useful we want to log "Planner (gemma-4-e4b) → tap
     submit_btn" without callers having to thread the model name
     through.
     """
@@ -58,9 +108,15 @@ class RoleAgent:
 
     role: "ModuleRole"  # set by subclasses
 
-    def __init__(self, resolver: "RoleResolver", llama_swap_url: str = DEFAULT_LLAMA_SWAP_URL):
+    def __init__(self, resolver: "RoleResolver", llama_swap_url: str | None = None):
         self._resolver = resolver
-        self._llama_swap_url = llama_swap_url.rstrip("/")
+        effective_url = (
+            llama_swap_url
+            or os.environ.get("TA_LLAMA_SWAP_URL")
+            or os.environ.get("TA_LLM_BASE_URL")
+            or DEFAULT_LLAMA_SWAP_URL
+        )
+        self._llama_swap_url = effective_url.rstrip("/")
 
     async def _endpoint(self, *, required: bool = True) -> "ModelEndpoint | None":
         return await self._resolver.resolve(self.role, required=required)
@@ -72,8 +128,8 @@ class RoleAgent:
             1. Per-model ``endpoint_url`` from the LLMModel passport
                (set when the model lives behind its own server, not
                llama-swap).
-            2. Default llama-swap URL — llama-swap routes by
-               ``model`` field in the request body.
+            2. Default local router URL — routes by ``model`` field
+               in the request body.
         """
         return f"{(endpoint.endpoint_url or self._llama_swap_url).rstrip('/')}/v1/chat/completions"
 
@@ -116,9 +172,14 @@ class RoleAgent:
         if response_format and endpoint.supports_json_schema:
             body["response_format"] = response_format
 
+        chat_url = self._chat_url(endpoint)
         try:
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-                resp = await client.post(self._chat_url(endpoint), json=body)
+            if is_async_client_monkeypatched(httpx.AsyncClient):
+                async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+                    resp = await client.post(chat_url, json=body)
+            else:
+                client = get_shared_async_client(trust_env=False)
+                resp = await client.post(chat_url, json=body, timeout=timeout)
             resp.raise_for_status()
             data = resp.json()
         except httpx.HTTPError as exc:

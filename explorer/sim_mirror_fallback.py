@@ -73,7 +73,7 @@ class HeadlessSimMirror:
         self.interval_s = interval_s
         self.platform = (platform or "ios").lower()
         self._latest_jpg: bytes | None = None
-        self._last_viewer_at: float = 0.0
+        self._last_viewer_at: float | None = None
         self._last_pushed_at: float = 0.0
         self._server: asyncio.AbstractServer | None = None
         self._capture_task: asyncio.Task | None = None
@@ -198,17 +198,19 @@ class HeadlessSimMirror:
         return None
 
     async def _capture_loop(self) -> None:
+        import os
         import time
 
-        # Capture one initial frame so the first viewer probe gets HTTP 200 immediately,
-        # then only poll while an active viewer has requested frames recently and no
-        # fresh frame was just pushed by take_screenshot().
-        first = await self._capture_once(allow_busy_skip=False)
-        if first:
-            self._latest_jpg = first
+        # Do not run simctl io eagerly on startup when no viewer is connected
+        # unless TA_EAGER_MIRROR_FRAME=1; /snapshot.jpg and /stream.mjpg lazily
+        # capture on first viewer request so headless runs spend 0.0s on simctl io.
+        if os.environ.get("TA_EAGER_MIRROR_FRAME", "").strip() == "1":
+            first = await self._capture_once(allow_busy_skip=False)
+            if first:
+                self._latest_jpg = first
         while self._running:
             now = time.monotonic()
-            if now - self._last_viewer_at <= 4.0:
+            if self._last_viewer_at is not None and (now - self._last_viewer_at) <= 4.0:
                 if now - self._last_pushed_at >= self.interval_s * 0.8:
                     frame = await self._capture_once(allow_busy_skip=True)
                     if frame:
@@ -226,7 +228,6 @@ class HeadlessSimMirror:
         import time
 
         try:
-            self._last_viewer_at = time.monotonic()
             req_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
             if not req_line:
                 return
@@ -237,11 +238,6 @@ class HeadlessSimMirror:
                 if not hdr or hdr in (b"\r\n", b"\n"):
                     break
 
-            if self._latest_jpg is None:
-                frame = await self._capture_once(allow_busy_skip=False)
-                if frame:
-                    self._latest_jpg = frame
-
             if path in ("/health", "/status"):
                 body = b'{"status":"ok"}'
                 writer.write(
@@ -251,6 +247,13 @@ class HeadlessSimMirror:
                 )
                 await writer.drain()
                 return
+
+            if path in ("/snapshot.jpg", "/stream.mjpg"):
+                self._last_viewer_at = time.monotonic()
+                if self._latest_jpg is None:
+                    frame = await self._capture_once(allow_busy_skip=False)
+                    if frame:
+                        self._latest_jpg = frame
 
             if path == "/snapshot.jpg":
                 jpg = self._latest_jpg
