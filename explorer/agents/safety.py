@@ -242,8 +242,23 @@ _S2_TID_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Bare decisions in consent dialogs can persist state or trigger a network
+# request. Match whole actions, leaving links to notices and results usable.
+_COMMIT_LABEL_RE = re.compile(
+    r"(?:(?:i\s+)?(?:agree|accept)(?:\s+(?:all|terms(?: and conditions)?|privacy policy))?"
+    r"|vote|проголосовать|голосовать|отправить (?:отзыв|оценку)"
+    r"|принимаю|принять(?: всё| все| условия)?|соглас(?:ен|на|иться))",
+    re.IGNORECASE,
+)
+_COMMIT_ID_RE = re.compile(
+    r"(?:^|[./:_-])(?:(?:submit|cast)[_-]?vote|vote[_-]?(?:positive|neutral|negative)"
+    r"|accept[_-]?(?:privacy|terms|policy|consent)|submit[_-]?(?:feedback|rating))(?:$|[./:_-])",
+    re.IGNORECASE,
+)
 _S4_LABEL_RE = re.compile(
     r"\b(?:publish(?:\s+(?:changes|post|article|comment))?"
+    r"|(?:cast|submit)\s+(?:a\s+)?vote|vote\s+(?:positive|neutral|negative|now|for|against)"
+    r"|send\s+feedback|submit\s+(?:feedback|rating|review)"
     r"|post\s+publicly|share\s+publicly"
     r"|send\s+(?:sms|e-?mail|mail|message|invite|broadcast))\b"
     r"|(?:^|(?<!\w))(?:опубликовать|отправить\s+(?:смс|sms|письмо|e-?mail|сообщение))(?!\w)",
@@ -303,6 +318,8 @@ def classify_consequential_action(
         return False, []
 
     norm_lbl = _STRIP_DECORATION_RE.sub("", raw_lbl).strip().casefold()
+    if _COMMIT_LABEL_RE.fullmatch(norm_lbl) or _COMMIT_ID_RE.search(raw_tid):
+        return True, ["S4"]
     tid_explicit_risk = bool(raw_tid and _EXPLICIT_RISKY_TID_RE.search(raw_tid))
 
     if norm_lbl in _BENIGN_DISMISS_LABELS and not tid_explicit_risk:

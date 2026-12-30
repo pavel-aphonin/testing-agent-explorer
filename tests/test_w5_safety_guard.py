@@ -1092,3 +1092,14 @@ async def test_explicit_negative_model_verdict_overrides_operator_permission(
         assert replay_taps == int(expect_allowed)
         if not expect_allowed:
             assert any(e.notes == "blocked_by_safety:S2" for e in eng.graph.edges)
+
+
+def test_consent_and_rating_actions_require_permission():
+    from explorer.agents.safety import classify_consequential_action as classify
+    for label in ("Vote neutral", "Vote positive", "Vote negative", "Accept", "I agree",
+                  "Принять", "Проголосовать", "Отправить отзыв", "Submit rating"):
+        assert classify(label) == (True, ["S4"]), label
+    assert classify("OK", "session.vote_positive") == (True, ["S4"])
+    assert classify(None, "acceptTerms") == (True, ["S4"])
+    for label in ("Read the app privacy notice", "Reject", "Vote results", "Accepted talks"):
+        assert classify(label) == (False, []), label

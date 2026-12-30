@@ -1,3 +1,3 @@
 """Testing Agent Explorer — automated mobile app explorer via PUCT + Go-Explore."""
 
-__version__ = "0.17.1"
+__version__ = "0.17.2"

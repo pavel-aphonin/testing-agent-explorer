@@ -53,7 +53,7 @@ from explorer.worker import (
 
 
 def test_version_bumped_to_current_release() -> None:
-    assert explorer.__version__ == "0.17.1"
+    assert explorer.__version__ == "0.17.2"
 
 
 # ---------------------------------------------------------------------------
