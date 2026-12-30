@@ -56,18 +56,41 @@ def generate_mermaid(graph: AppGraph) -> str:
 
 def generate_stats_report(graph: AppGraph) -> str:
     """Generate a human-readable stats report."""
+    total_pairs = graph.total_screen_pairs_count
+    direct_pairs = graph.direct_screen_pairs_count
+    replay_only_pairs = max(0, total_pairs - direct_pairs)
     lines = [
         "=== App Explorer Report ===",
         f"App: {graph.app_bundle_id}",
         f"Screens discovered: {len(graph.nodes)}",
-        f"Transitions recorded: {graph.transition_count}",
+        f"Transitions recorded: {graph.transition_count} (direct: {graph.direct_transition_count}, replay: {graph.replay_count})",
+        f"Confirmed screen pairs: {total_pairs} (direct: {direct_pairs}, replay-only: {replay_only_pairs})",
         f"Written off untried: {graph.written_off_count}",
         f"Out of scroll reach: {graph.unreachable_count}",
         f"Covered by equivalence: {graph.equivalent_count}",
+        f"Blocked by safety: {graph.safety_blocked_count}",
+        f"Entry blocked: {'yes' if graph.entry_blockers else 'no'}",
         f"Stopped early: {graph.stop_reason or 'no'}",
         f"Defects found: {len(graph.defects)}",
         "",
     ]
+
+    if graph.entry_blockers:
+        lines.append("--- Entry Blockers ---")
+        for blocker in graph.entry_blockers:
+            lines.append(f"  [auth] {blocker}")
+        lines.append("")
+
+    if graph.safety_blocked_count:
+        lines.append("--- Blocked by Safety ---")
+        for edge in graph.edges:
+            if not edge.notes.startswith("blocked_by_safety:"):
+                continue
+            src_node = graph.nodes.get(edge.source_screen_id)
+            src = src_node.name if src_node and src_node.name else edge.source_screen_id[:8]
+            act = edge.action.target_label or edge.action.target_test_id or edge.action.action_type
+            lines.append(f"  {src}: {act} [{edge.notes}]")
+        lines.append("")
 
     if graph.defects:
         lines.append("--- Defects ---")

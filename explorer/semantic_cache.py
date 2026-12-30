@@ -20,8 +20,10 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections import OrderedDict
 from typing import Any
+from urllib.parse import urlsplit
 
 logger = logging.getLogger("explorer.semantic_cache")
 
@@ -68,22 +70,98 @@ def _sanitize_action_for_cache(act: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+_REDIS_URL_CRED_RE = re.compile(r"((?:rediss?|unix)://)([^@\s/]+)@")
+
+
 class SemanticActionCache:
     """Process-wide LRU + optional Redis backing for verified UI decisions."""
 
-    def __init__(self, redis_url: str | None = None) -> None:
+    def __init__(
+        self,
+        redis_url: str | None = None,
+        *,
+        allow_local_fallback: bool | None = None,
+    ) -> None:
         self._redis_url = (
             redis_url
             if redis_url is not None
             else os.environ.get("TA_REDIS_URL", "")
         )
+        self._allow_local_fallback = allow_local_fallback
         self._redis: Any | None = None
         self._redis_failed = False
+        self._disabled = False
+        self.local_fallback_used = False
         self._goal_mem: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._explore_mem: OrderedDict[str, list[dict[str, str]]] = OrderedDict()
 
+    def _extract_secret(self) -> str | None:
+        raw = (self._redis_url or "").strip()
+        if not raw or "@" not in raw:
+            return None
+        try:
+            pw = urlsplit(raw).password
+            if pw:
+                return pw
+        except Exception:
+            pass
+        if "://" in raw:
+            _, rest = raw.split("://", 1)
+            if "@" in rest:
+                userinfo, _ = rest.rsplit("@", 1)
+                return userinfo.split(":", 1)[-1] or userinfo
+        return None
+
+    def _redact_exc(self, exc: BaseException) -> str:
+        msg = _REDIS_URL_CRED_RE.sub(r"\1***@", str(exc))
+        pw = self._extract_secret()
+        if pw and pw in msg:
+            msg = msg.replace(pw, "[REDACTED]")
+        return msg
+
+    def _suppress_local_fallback(self, exc: BaseException | None = None) -> bool:
+        """Never silently mask an authenticated or strict Redis failure with local LRU."""
+        if self._allow_local_fallback is False:
+            return True
+        if os.environ.get("TA_REDIS_NO_FALLBACK", "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+        if self._allow_local_fallback is True:
+            return False
+        raw = (self._redis_url or "").strip()
+        if "@" in raw and not raw.lower().startswith("memory://"):
+            return True
+        if exc is not None:
+            ename = type(exc).__name__.lower()
+            emsg = str(exc).upper()
+            if "auth" in ename or "NOAUTH" in emsg or "WRONGPASS" in emsg or "INVALID USERNAME-PASSWORD" in emsg:
+                return True
+        return False
+
+    def _latch_redis_failure(self, exc: BaseException, op: str) -> None:
+        redacted = self._redact_exc(exc)
+        self._redis_failed = True
+        if self._suppress_local_fallback(exc):
+            self._disabled = True
+            self.local_fallback_used = False
+            self._goal_mem.clear()
+            self._explore_mem.clear()
+            logger.warning(
+                "SemanticActionCache disabled on %s (%s: %s) — local LRU fallback suppressed",
+                op,
+                type(exc).__name__,
+                redacted,
+            )
+        else:
+            self.local_fallback_used = True
+            logger.warning(
+                "SemanticActionCache Redis unavailable on %s (%s: %s); using in-memory LRU",
+                op,
+                type(exc).__name__,
+                redacted,
+            )
+
     async def _get_redis(self) -> Any | None:
-        if self._redis_failed or not self._redis_url:
+        if self._disabled or self._redis_failed or not self._redis_url:
             return None
         if self._redis_url.strip().lower().startswith("memory://"):
             self._redis_failed = True
@@ -102,8 +180,7 @@ class SemanticActionCache:
             self._redis = client
             return client
         except Exception as exc:
-            logger.debug("SemanticActionCache Redis unavailable (%s); using in-memory LRU", exc)
-            self._redis_failed = True
+            self._latch_redis_failure(exc, "connect")
             return None
 
     @staticmethod
@@ -121,10 +198,14 @@ class SemanticActionCache:
     ) -> dict[str, Any] | None:
         """Return a validated cached batch decision for (goal_sig, structural_fp),
         or None on miss / stale element / already-visited action."""
+        if self._disabled:
+            return None
         fkey = self._field_key(goal_sig, structural_fp)
         entry = self._goal_mem.get(fkey)
         if entry is None:
             r = await self._get_redis()
+            if self._disabled:
+                return None
             if r is not None:
                 try:
                     raw = await r.hget(_GOAL_REDIS_HASH, fkey)
@@ -133,7 +214,10 @@ class SemanticActionCache:
                         if isinstance(parsed, dict):
                             entry = parsed
                             self._put_goal_mem(fkey, entry)
-                except Exception:
+                except Exception as exc:
+                    self._latch_redis_failure(exc, "hget")
+                    if self._disabled:
+                        return None
                     entry = None
         if not entry:
             return None
@@ -186,8 +270,11 @@ class SemanticActionCache:
     ) -> int:
         """Persist verified ``(structural_fp, actions)`` pairs from a goal that
         succeeded (``done=True``). Returns number of entries stored."""
+        if self._disabled:
+            return 0
         stored = 0
         to_redis: dict[str, str] = {}
+        staged_mem: list[tuple[str, dict[str, Any]]] = []
         for structural_fp, raw_actions in steps:
             if not structural_fp or not raw_actions:
                 continue
@@ -200,38 +287,50 @@ class SemanticActionCache:
                 continue
             fkey = self._field_key(goal_sig, structural_fp)
             payload = {"actions": clean_list}
-            self._put_goal_mem(fkey, payload)
+            staged_mem.append((fkey, payload))
             to_redis[fkey] = json.dumps(payload, ensure_ascii=False)
             stored += 1
 
-        if to_redis:
+        if to_redis and self._redis_url and not self._redis_url.strip().lower().startswith("memory://"):
             r = await self._get_redis()
+            if self._disabled:
+                return 0
             if r is not None:
                 try:
                     await r.hset(_GOAL_REDIS_HASH, mapping=to_redis)
-                except Exception:
-                    logger.debug("SemanticActionCache Redis HSET failed", exc_info=True)
+                except Exception as exc:
+                    self._latch_redis_failure(exc, "hset")
+                    if self._disabled:
+                        return 0
+        for fkey, payload in staged_mem:
+            self._put_goal_mem(fkey, payload)
         return stored
 
     async def invalidate_goal_decision(self, goal_sig: str, structural_fp: str) -> None:
+        if self._disabled:
+            return
         fkey = self._field_key(goal_sig, structural_fp)
         self._goal_mem.pop(fkey, None)
         r = await self._get_redis()
         if r is not None:
             try:
                 await r.hdel(_GOAL_REDIS_HASH, fkey)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._latch_redis_failure(exc, "hdel")
 
     async def lookup_explore_plan(
         self, app_bundle_id: str, screen_sig: str
     ) -> list[dict[str, str]] | None:
+        if self._disabled:
+            return None
         fkey = f"{app_bundle_id}:{screen_sig}"
         cached = self._explore_mem.get(fkey)
         if cached is not None:
             self._explore_mem.move_to_end(fkey)
             return cached
         r = await self._get_redis()
+        if self._disabled:
+            return None
         if r is not None:
             try:
                 raw = await r.hget(_EXPLORE_REDIS_HASH, fkey)
@@ -240,23 +339,30 @@ class SemanticActionCache:
                     if isinstance(parsed, list):
                         self._put_explore_mem(fkey, parsed)
                         return parsed
-            except Exception:
-                pass
+            except Exception as exc:
+                self._latch_redis_failure(exc, "explore_hget")
+                if self._disabled:
+                    return None
         return None
 
     async def store_explore_plan(
         self, app_bundle_id: str, screen_sig: str, ranked_descriptors: list[dict[str, str]]
     ) -> None:
-        if not ranked_descriptors:
+        if not ranked_descriptors or self._disabled:
             return
         fkey = f"{app_bundle_id}:{screen_sig}"
+        if self._redis_url and not self._redis_url.strip().lower().startswith("memory://"):
+            r = await self._get_redis()
+            if self._disabled:
+                return
+            if r is not None:
+                try:
+                    await r.hset(_EXPLORE_REDIS_HASH, fkey, json.dumps(ranked_descriptors, ensure_ascii=False))
+                except Exception as exc:
+                    self._latch_redis_failure(exc, "explore_hset")
+                    if self._disabled:
+                        return
         self._put_explore_mem(fkey, ranked_descriptors)
-        r = await self._get_redis()
-        if r is not None:
-            try:
-                await r.hset(_EXPLORE_REDIS_HASH, fkey, json.dumps(ranked_descriptors, ensure_ascii=False))
-            except Exception:
-                pass
 
     def _put_goal_mem(self, key: str, val: dict[str, Any]) -> None:
         self._goal_mem[key] = val

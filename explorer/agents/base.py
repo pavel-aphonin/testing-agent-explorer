@@ -152,6 +152,8 @@ class RoleAgent:
         """
         endpoint = await self._endpoint(required=False)
         if endpoint is None:
+            from explorer.ai_telemetry import get_ai_telemetry
+            get_ai_telemetry().record_fallback(self.role, "role_unassigned")
             logger.debug("RoleAgent[%s]: role unassigned, returning None", self.role.value)
             return None
 
@@ -173,6 +175,12 @@ class RoleAgent:
             body["response_format"] = response_format
 
         chat_url = self._chat_url(endpoint)
+        effective_base_url = (endpoint.endpoint_url or self._llama_swap_url).rstrip("/")
+        import time as _t
+        from explorer.ai_telemetry import get_ai_telemetry
+        _telem = get_ai_telemetry()
+        _t0 = _t.monotonic()
+        _retries = 0
         try:
             if is_async_client_monkeypatched(httpx.AsyncClient):
                 async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
@@ -180,17 +188,66 @@ class RoleAgent:
             else:
                 client = get_shared_async_client(trust_env=False)
                 resp = await client.post(chat_url, json=body, timeout=timeout)
+            if (
+                resp.status_code >= 400
+                and resp.status_code < 500
+                and "response_format" in body
+                and any(tok in resp.text.lower() for tok in ("response_format", "json_schema", "grammar"))
+            ):
+                _retries += 1
+                plain_body = {k: v for k, v in body.items() if k != "response_format"}
+                if is_async_client_monkeypatched(httpx.AsyncClient):
+                    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+                        resp = await client.post(chat_url, json=plain_body)
+                else:
+                    client = get_shared_async_client(trust_env=False)
+                    resp = await client.post(chat_url, json=plain_body, timeout=timeout)
             resp.raise_for_status()
             data = resp.json()
         except httpx.HTTPError as exc:
+            _telem.record_call(
+                self.role,
+                model_name=endpoint.model_name,
+                provider=endpoint.provider,
+                endpoint_url=effective_base_url,
+                latency_ms=(_t.monotonic() - _t0) * 1000.0,
+                error=True,
+                http_ok=False,
+                useful=False,
+                retries=_retries,
+                fallback=True,
+                outcome="http_error",
+                tariff=endpoint.extras,
+            )
             logger.warning(
                 "RoleAgent[%s] HTTP error against %s: %s",
                 self.role.value, endpoint.model_name, exc,
             )
             return None
         except Exception as exc:
+            _telem.record_call(
+                self.role,
+                model_name=endpoint.model_name,
+                provider=endpoint.provider,
+                endpoint_url=effective_base_url,
+                latency_ms=(_t.monotonic() - _t0) * 1000.0,
+                error=True,
+                http_ok=False,
+                useful=False,
+                retries=_retries,
+                fallback=True,
+                outcome="unexpected_error",
+                tariff=endpoint.extras,
+            )
             logger.warning("RoleAgent[%s] unexpected error: %s", self.role.value, exc)
             return None
+
+        usage = data.get("usage") if isinstance(data, dict) else None
+        usage = usage if isinstance(usage, dict) else {}
+        _pt = int(usage.get("prompt_tokens") or 0)
+        _ct = int(usage.get("completion_tokens") or 0)
+        _tt = int(usage.get("total_tokens") or (_pt + _ct))
+        _dur_ms = (_t.monotonic() - _t0) * 1000.0
 
         # llama-server returns the OpenAI-compatible shape; pluck the
         # first choice's text. Empty response → return None so callers
@@ -199,14 +256,62 @@ class RoleAgent:
         try:
             content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
+            _telem.record_call(
+                self.role,
+                model_name=endpoint.model_name,
+                provider=endpoint.provider,
+                endpoint_url=effective_base_url,
+                latency_ms=_dur_ms,
+                prompt_tokens=_pt,
+                completion_tokens=_ct,
+                total_tokens=_tt,
+                error=True,
+                http_ok=False,
+                useful=False,
+                retries=_retries,
+                fallback=True,
+                outcome="bad_response_shape",
+                tariff=endpoint.extras,
+            )
             logger.warning(
                 "RoleAgent[%s] unexpected response shape: %s",
                 self.role.value, str(data)[:200],
             )
             return None
-        if not content:
+        if not isinstance(content, str) or not content.strip():
+            _telem.record_call(
+                self.role,
+                model_name=endpoint.model_name,
+                provider=endpoint.provider,
+                endpoint_url=effective_base_url,
+                latency_ms=_dur_ms,
+                prompt_tokens=_pt,
+                completion_tokens=_ct,
+                total_tokens=_tt,
+                http_ok=True,
+                useful=False,
+                retries=_retries,
+                fallback=True,
+                outcome="empty_content",
+                tariff=endpoint.extras,
+            )
             return None
 
+        _telem.record_call(
+            self.role,
+            model_name=endpoint.model_name,
+            provider=endpoint.provider,
+            endpoint_url=effective_base_url,
+            latency_ms=_dur_ms,
+            prompt_tokens=_pt,
+            completion_tokens=_ct,
+            total_tokens=_tt,
+            http_ok=True,
+            useful=True,
+            retries=_retries,
+            outcome="ok",
+            tariff=endpoint.extras,
+        )
         return RoleAgentResult(
             role=self.role.value,
             model_name=endpoint.model_name,

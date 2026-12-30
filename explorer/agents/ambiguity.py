@@ -80,17 +80,21 @@ class AmbiguityAgent(RoleAgent):
         if result is None:
             return None
 
+        from explorer.ai_telemetry import get_ai_telemetry
         text = result.content.strip()
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError as exc:
+            get_ai_telemetry().mark_response_discarded(self.role, result.model_name, "parse_error")
             logger.warning("Ambiguity JSON parse failed (%s): %s", exc, text[:200])
             return None
         if not isinstance(parsed, dict):
+            get_ai_telemetry().mark_response_discarded(self.role, result.model_name, "parse_error")
             return None
 
+        get_ai_telemetry().record_application(self.role, result.model_name)
         return CanonicalPath(
             is_ambiguous=bool(parsed.get("is_ambiguous", False)),
             canonical_path=str(parsed.get("canonical_path", "")),

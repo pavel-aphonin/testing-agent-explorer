@@ -28,13 +28,14 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Iterable, Protocol, Sequence, runtime_checkable
 
 from explorer.analyzer import is_variant
-from explorer.go_explore import GoExploreArchive
+from explorer.go_explore import FrontierRecord, GoExploreArchive
 from explorer.mcts import PUCTSelector
-from explorer.models import AppGraph, GraphEdge, ScreenNode
+from explorer.models import ActionType, AppGraph, GraphEdge, ScreenNode
 
 logger = logging.getLogger("explorer.coordinator")
 
@@ -53,6 +54,8 @@ class SharedGraphCoordinator(Protocol):
         puct: PUCTSelector | None = None,
         archive: GoExploreArchive | None = None,
         register_node: Callable[[ScreenNode], None] | None = None,
+        *,
+        keypad_screens: Iterable[str] = (),
     ) -> int: ...
     async def resolve_canonical_node(self, node: ScreenNode) -> ScreenNode: ...
     async def publish_node(self, node: ScreenNode, worker_id: str) -> ScreenNode: ...
@@ -70,6 +73,196 @@ class SharedGraphCoordinator(Protocol):
 
 def _edge_dedup_key(edge: GraphEdge) -> tuple[str, str, str]:
     return (edge.source_screen_id, edge.target_screen_id, edge.action.signature())
+
+
+def _live_reachable_from(graph: AppGraph, start_id: str) -> set[str]:
+    """Return screen IDs reachable from ``start_id`` over live non-stale navigable edges."""
+    if not start_id or start_id not in graph.nodes:
+        return set()
+    seen: set[str] = {start_id}
+    q: deque[str] = deque([start_id])
+    while q:
+        cur = q.popleft()
+        for edge in graph.outgoing_edges(cur):
+            if not edge.navigable or edge.dead or edge.stale:
+                continue
+            tgt = edge.target_screen_id
+            if tgt not in seen and tgt in graph.nodes:
+                seen.add(tgt)
+                q.append(tgt)
+    return seen
+
+
+def _relaunch_cost_for_graph(
+    graph: AppGraph,
+    keypad_screens: Iterable[str] = (),
+) -> float:
+    """Mirror ``ExplorationEngine._relaunch_cost`` over ``graph``."""
+    kp = set(keypad_screens)
+    base = 3.0
+    for lid in graph.launch_screens:
+        if lid in kp:
+            return base + 3.0
+        for e in graph.outgoing_edges(lid):
+            if e.navigable and e.action.action_type == ActionType.INPUT:
+                return base + 3.0
+    return base
+
+
+def _has_exit_affordance_for_node(node: ScreenNode) -> bool:
+    """Mirror ``ExplorationEngine._has_exit_affordance`` over ``node``."""
+    from explorer.engine import _CANCEL_CONFIRM_RE, _is_narrow_nav_back
+
+    for el in node.interactive_elements:
+        if _is_narrow_nav_back(el):
+            return True
+        lbl = (el.label or "").strip()
+        if lbl and _CANCEL_CONFIRM_RE.match(lbl):
+            return True
+    return False
+
+
+def _sync_archive_for_graph(
+    graph: AppGraph,
+    puct: PUCTSelector | None,
+    archive: GoExploreArchive,
+    touched_screens: set[str],
+    *,
+    keypad_screens: Iterable[str] = (),
+) -> None:
+    """Refresh Go-Explore ``FrontierRecord``s after coordinator delta sync without
+    clobbering ``exit_cost``, ``mean_reward``, or ``session_drop_only`` (W7 / A09).
+
+    Preserves local/pre-computed values while legitimately recomputing them
+    whenever newly synced graph topology or action exhaustion changes the truth
+    (matching single-worker ``ExplorationEngine._update_archive_for``).
+    """
+    if not touched_screens:
+        return
+    from explorer.engine import _is_logout_or_session_drop
+
+    prev_records: dict[str, FrontierRecord | None] = {
+        sid: archive.get(sid)
+        for sid in (set(archive._records.keys()) | set(touched_screens))
+    }
+
+    # Pass 1: refresh action counts, visit_count, session_drop_only, and mean_reward
+    # across all touched screens so active frontier membership is exact for Pass 2.
+    for sid in touched_screens:
+        n = graph.nodes.get(sid)
+        if n is None:
+            continue
+        prev = prev_records.get(sid)
+        ss = puct.stats_for(sid) if puct is not None else None
+        puct_state_visits = ss.visit_count if ss is not None else 0
+        puct_action_visits = (
+            sum(a.visit_count for a in ss.actions.values())
+            if ss is not None
+            else 0
+        )
+        visits = (
+            max(puct_state_visits, prev.visit_count, 1)
+            if prev is not None
+            else max(puct_state_visits, 1)
+        )
+
+        raw_total = len(n.interactive_elements)
+        unexplored_els = graph.get_unexplored_actions(sid)
+        unexplored = len(unexplored_els)
+        if raw_total == 0 and prev is not None and prev.total_actions > 0:
+            total = prev.total_actions
+            explored = prev.explored_actions
+            has_remaining = prev.unexplored_count > 0
+        else:
+            total = raw_total
+            explored = max(total - unexplored, 0)
+            has_remaining = unexplored > 0
+
+        computed_drop_only = bool(unexplored_els) and all(
+            _is_logout_or_session_drop(el, n.interactive_elements)
+            for el in unexplored_els
+        )
+        if not has_remaining:
+            drop_only = False
+        elif computed_drop_only:
+            drop_only = True
+        elif (
+            prev is not None
+            and prev.session_drop_only
+            and raw_total <= prev.total_actions
+        ):
+            # Subset monotonicity: removing explored actions without adding new
+            # controls preserves session_drop_only on any non-empty remainder.
+            drop_only = True
+        else:
+            drop_only = False
+
+        if (
+            puct is not None
+            and puct_action_visits > 0
+            and (prev is None or puct_state_visits >= prev.visit_count)
+        ):
+            mean_reward = puct.state_mean_value(sid)
+        elif prev is not None:
+            mean_reward = prev.mean_reward
+        else:
+            mean_reward = 0.0
+
+        archive.update(
+            state_id=sid,
+            total_actions=total,
+            explored_actions=explored,
+            visit_count=visits,
+            session_drop_only=drop_only,
+            exit_cost=prev.exit_cost if prev is not None else 0.0,
+            mean_reward=mean_reward,
+        )
+
+    # Pass 2: refresh exit_cost across touched and active frontier records now
+    # that frontier unexplored_count values reflect the newly synced graph.
+    active_frontiers = {
+        fid for fid, rec in archive._records.items() if rec.unexplored_count > 0
+    }
+    rel = _relaunch_cost_for_graph(graph, keypad_screens)
+    for sid in set(touched_screens) | set(archive._records.keys()):
+        n = graph.nodes.get(sid)
+        rec = archive.get(sid)
+        if n is None or rec is None:
+            continue
+        prev = prev_records.get(sid)
+        other_frontiers = active_frontiers - {sid}
+        has_escape_route = False
+        if other_frontiers:
+            reach = _live_reachable_from(graph, sid)
+            has_escape_route = any(fid in reach for fid in other_frontiers)
+
+        if has_escape_route:
+            exit_cost = 0.0
+        else:
+            if sid in graph.back_futile:
+                computed_exit = rel
+            elif _has_exit_affordance_for_node(n):
+                computed_exit = 0.5
+            elif sid in graph.launch_screens:
+                computed_exit = 0.0
+            else:
+                computed_exit = round(0.65 * rel, 2)
+            exit_cost = (
+                max(computed_exit, prev.exit_cost)
+                if prev is not None
+                else computed_exit
+            )
+
+        if rec.exit_cost != exit_cost:
+            archive.update(
+                state_id=sid,
+                total_actions=rec.total_actions,
+                explored_actions=rec.explored_actions,
+                visit_count=rec.visit_count,
+                session_drop_only=rec.session_drop_only,
+                exit_cost=exit_cost,
+                mean_reward=rec.mean_reward,
+            )
 
 
 class LocalSharedCoordinator:
@@ -234,6 +427,8 @@ class LocalSharedCoordinator:
         puct: PUCTSelector | None = None,
         archive: GoExploreArchive | None = None,
         register_node: Callable[[ScreenNode], None] | None = None,
+        *,
+        keypad_screens: Iterable[str] = (),
     ) -> int:
         async with self._lock:
             self._pull_journal_unlocked()
@@ -273,15 +468,13 @@ class LocalSharedCoordinator:
                         applied += 1
 
         if archive is not None:
-            for sid in touched_screens:
-                n = graph.nodes.get(sid)
-                if n is None:
-                    continue
-                ss = puct.stats_for(sid) if puct is not None else None
-                visits = ss.visit_count if ss is not None else 1
-                total = len(n.interactive_elements)
-                unexplored = len(graph.get_unexplored_actions(sid))
-                archive.update(sid, total, max(total - unexplored, 0), visits)
+            _sync_archive_for_graph(
+                graph,
+                puct,
+                archive,
+                touched_screens,
+                keypad_screens=keypad_screens,
+            )
         return applied
 
     async def claim_action(
@@ -488,6 +681,8 @@ class RedisSharedCoordinator:
         puct: PUCTSelector | None = None,
         archive: GoExploreArchive | None = None,
         register_node: Callable[[ScreenNode], None] | None = None,
+        *,
+        keypad_screens: Iterable[str] = (),
     ) -> int:
         await self._pull_stream()
         gid = id(graph)
@@ -514,15 +709,13 @@ class RedisSharedCoordinator:
                     touched.add(item.target_screen_id)
                     applied += 1
         if archive is not None:
-            for sid in touched:
-                n = graph.nodes.get(sid)
-                if n is None:
-                    continue
-                ss = puct.stats_for(sid) if puct is not None else None
-                visits = ss.visit_count if ss is not None else 1
-                total = len(n.interactive_elements)
-                unexplored = len(graph.get_unexplored_actions(sid))
-                archive.update(sid, total, max(total - unexplored, 0), visits)
+            _sync_archive_for_graph(
+                graph,
+                puct,
+                archive,
+                touched,
+                keypad_screens=keypad_screens,
+            )
         return applied
 
     async def claim_action(

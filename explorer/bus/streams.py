@@ -42,6 +42,19 @@ def run_reply_stream_for(msg_type: MsgType, run_id: str) -> str:
     return f"{STREAM_PREFIX}{msg_type.value}:run:{run_id}"
 
 
+def _redact_redis_url(url: str | None) -> str:
+    """Strip userinfo / password from a Redis URL before logging."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw and "@" in raw:
+        scheme, rest = raw.split("://", 1)
+        if "@" in rest:
+            _userinfo, hostpart = rest.rsplit("@", 1)
+            return f"{scheme}://***@{hostpart}"
+    return raw
+
+
 def _redis_url() -> str:
     # Worker is a host process; Redis is exposed by docker on localhost,
     # or "memory://" when TA_BUS_MODE=memory for Zero-Redis Mac execution.
@@ -106,7 +119,11 @@ class BusClient:
             # bytes; keeping raw avoids a decode pass on the payload.
             self._redis = aioredis.from_url(self._url)
             await self._redis.ping()
-            logger.info("BusClient connected to %s (consumer=%s)", self._url, self._consumer)
+            logger.info(
+                "BusClient connected to %s (consumer=%s)",
+                _redact_redis_url(self._url),
+                self._consumer,
+            )
 
     async def aclose(self) -> None:
         if self._redis is not None:

@@ -27,7 +27,7 @@ IOS_TYPE_MAP: dict[str, ElementKind] = {
     "Link": ElementKind.LINK,
     "Cell": ElementKind.BUTTON,  # table/collection cells are tappable
     "Tab": ElementKind.BUTTON,
-    # iOS 27 tab bar items (aweassist: «Главный / Платежи / Выгода /
+    # iOS 27 tab bar items (sample app: «Главный / Платежи / Выгода /
     # История / Чаты»). Unmapped, the whole bottom menu was invisible.
     "RadioButton": ElementKind.BUTTON,
     "GenericElement": ElementKind.BUTTON,  # RN TouchableOpacity without accessibilityRole
@@ -368,7 +368,7 @@ def is_variant(a: ScreenNode, b: ScreenNode) -> bool:
 def _name_from_content(snapshots: list[ElementSnapshot]) -> str | None:
     """A readable name for a screen with no Heading.
 
-    Without one, aweassist named 24 of 66 screens after the app («Деньги»).
+    Without one, sample app named 24 of 66 screens after the app («Деньги»).
     A pushed screen (it has a back button) is named by the first text below
     the navigation bar, skipping amounts, dates and button captions. A root
     screen is named by its selected tab, the topmost one when a segmented
@@ -465,15 +465,23 @@ def analyze_screen(
     for s, el in zip(all_snapshots, filtered):
         if s.kind not in INTERACTIVE_KINDS or not s.enabled or el.get("obscured"):
             continue
+        sfr = s.frame or {}
+        if (
+            isinstance(s.frame, dict)
+            and "width" in s.frame
+            and "height" in s.frame
+            and (float(sfr.get("width") or 0) <= 0 or float(sfr.get("height") or 0) <= 0)
+        ):
+            # Unmounted / mid-transition zero-area control ({x:0, y:0, width:0, height:0}):
+            # never expose as a tappable action at (0, 0).
+            continue
         if s.element_type == "GenericElement" and has_native_controls and not el.get("test_id"):
             slbl = (s.label or "").strip()
-            sfr = s.frame or {}
             sw = float(sfr.get("width", 0) or 0)
             sh = float(sfr.get("height", 0) or 0)
             # Filter passive single-line full-width SDUI captions and trailing card subtitle lines
             if (0 < sh <= 22 and sw >= 220) or slbl in composite_group_parts:
                 continue
-        sfr = s.frame or {}
         dedup_key = (
             s.kind,
             (s.label or "").strip(),

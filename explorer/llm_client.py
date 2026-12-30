@@ -75,6 +75,9 @@ class LLMClient:
         base_url: str,
         model_name: str = "embeddings",
         timeout: float | None = None,
+        *,
+        resolver: Any | None = None,
+        role: Any | None = None,
     ) -> None:
         # Default 180s gives headroom while llama-server warms up Metal
         # layers on cold start; ``TA_LLM_TIMEOUT`` env var overrides for
@@ -85,6 +88,11 @@ class LLMClient:
         self.base_url = base_url.rstrip("/")
         self.model_name = model_name
         self.timeout = timeout
+        self._resolver = resolver
+        self._role = role
+        self.last_usage: dict[str, int] = {}
+        self.last_retries: int = 0
+        self.last_latency_ms: float = 0.0
 
     async def chat(
         self,
@@ -149,6 +157,13 @@ class LLMClient:
                 response = await client.post(url, json=body)
             response.raise_for_status()
             data = response.json()
+            usage = data.get("usage") or {}
+            if isinstance(usage, dict):
+                self.last_usage = {
+                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                    "completion_tokens": int(usage.get("completion_tokens") or 0),
+                    "total_tokens": int(usage.get("total_tokens") or 0),
+                }
             choice = data["choices"][0]
             content = choice.get("message", {}).get("content")
             # PER-144 diagnostic: surface finish_reason, token usage, and
@@ -187,6 +202,35 @@ class LLMClient:
         if min_p is not None:
             base_payload["min_p"] = float(min_p)
 
+        import time as _t
+        from explorer.ai_telemetry import get_ai_telemetry
+        from explorer.role_resolver import ModuleRole, infer_provider_for_url
+
+        _telem = get_ai_telemetry()
+        _tariff: dict[str, Any] | None = None
+        _role_key: Any = self._role if self._role is not None else ModuleRole.PLANNER
+        if self._resolver is not None and hasattr(self._resolver, "resolve"):
+            try:
+                _ep = await self._resolver.resolve(_role_key, required=False)
+            except Exception:
+                _ep = None
+            if _ep is not None:
+                if _ep.endpoint_url:
+                    self.base_url = _ep.endpoint_url.rstrip("/")
+                if _ep.model_name:
+                    self.model_name = _ep.model_name
+                    base_payload["model"] = self.model_name
+                _provider = _ep.provider
+                _tariff = _ep.extras
+            else:
+                _provider = infer_provider_for_url(self.base_url)
+        else:
+            _provider = infer_provider_for_url(self.base_url)
+
+        self.last_usage = {}
+        self.last_retries = 0
+        _t0 = _t.monotonic()
+
         async def _dispatch_with_client(
             client: httpx.AsyncClient,
             *,
@@ -206,6 +250,7 @@ class LLMClient:
                     for tok in ("response_format", "json_schema", "grammar")
                 ):
                     raise
+                self.last_retries += 1
                 logger.warning(
                     "LLM rejected response_format (%s); retrying "
                     "without grammar — output will be plain text JSON.",
@@ -218,10 +263,45 @@ class LLMClient:
                 async with httpx.AsyncClient(
                     timeout=self.timeout, trust_env=False
                 ) as client:
-                    return await _dispatch_with_client(client, pass_timeout=False)
-            client = get_shared_async_client(trust_env=False)
-            return await _dispatch_with_client(client, pass_timeout=True)
+                    out = await _dispatch_with_client(client, pass_timeout=False)
+            else:
+                client = get_shared_async_client(trust_env=False)
+                out = await _dispatch_with_client(client, pass_timeout=True)
+            self.last_latency_ms = (_t.monotonic() - _t0) * 1000.0
+            _has_text = bool((out or "").strip())
+            _telem.record_call(
+                _role_key,
+                model_name=self.model_name,
+                provider=_provider,
+                endpoint_url=self.base_url,
+                latency_ms=self.last_latency_ms,
+                prompt_tokens=self.last_usage.get("prompt_tokens", 0),
+                completion_tokens=self.last_usage.get("completion_tokens", 0),
+                total_tokens=self.last_usage.get("total_tokens", 0),
+                http_ok=True,
+                useful=_has_text,
+                retries=self.last_retries,
+                fallback=not _has_text,
+                outcome="ok" if _has_text else "empty_content",
+                tariff=_tariff,
+            )
+            return out
         except (httpx.HTTPError, KeyError, ValueError) as exc:
+            self.last_latency_ms = (_t.monotonic() - _t0) * 1000.0
+            _telem.record_call(
+                _role_key,
+                model_name=self.model_name,
+                provider=_provider,
+                endpoint_url=self.base_url,
+                latency_ms=self.last_latency_ms,
+                retries=self.last_retries,
+                error=True,
+                http_ok=False,
+                useful=False,
+                fallback=True,
+                outcome="chat_error",
+                tariff=_tariff,
+            )
             logger.warning("LLM chat call failed: %s", exc)
             return None
 
@@ -324,7 +404,7 @@ class LLMPriorProvider:
         # one — passing None is cheaper than sending a placeholder.
         screenshot = node.screenshot_b64 if self.vision_enabled else None
         raw = await self.client.chat(SYSTEM_PROMPT, user_prompt, screenshot_b64=screenshot)
-        if raw is None:
+        if not (raw or "").strip():
             logger.info(
                 "LLM returned no priors for screen %r — uniform", node.name
             )
@@ -332,12 +412,20 @@ class LLMPriorProvider:
 
         scores = _parse_scores(raw, n_elements=len(elements))
         if scores is None:
+            from explorer.ai_telemetry import get_ai_telemetry
+            get_ai_telemetry().mark_response_discarded(
+                "PLANNER", self.client.model_name, "prior_parse_failed"
+            )
             logger.warning(
                 "Failed to parse LLM scores for screen %r; raw=%r",
                 node.name,
                 raw[:200],
             )
             return {}
+        from explorer.ai_telemetry import get_ai_telemetry
+        get_ai_telemetry().record_application(
+            "PLANNER", self.client.model_name, f"ranked_priors:{len(scores)}"
+        )
 
         priors: dict[str, float] = {}
         for idx, score in scores.items():

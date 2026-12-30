@@ -23,6 +23,7 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -51,6 +52,18 @@ _DOCKER_INTERNAL_HOST_MARKERS: tuple[str, ...] = (
 )
 
 
+_LOCAL_SERVICE_HOSTS: frozenset[str] = frozenset({
+    "127.0.0.1",
+    "localhost",
+    "::1",
+    "0.0.0.0",
+    "host.docker.internal",
+    "llm",
+    "llama-swap",
+    "perception",
+})
+
+
 def is_docker_internal_url(url: str | None) -> bool:
     """Return True if ``url`` points to an internal Docker container hostname."""
     if not url:
@@ -59,6 +72,30 @@ def is_docker_internal_url(url: str | None) -> bool:
     if low in ("http://llm", "https://llm", "http://llama-swap", "https://llama-swap"):
         return True
     return any(marker in low for marker in _DOCKER_INTERNAL_HOST_MARKERS)
+
+
+def is_local_service_url(url: str | None) -> bool:
+    """Return True only when ``url``'s parsed hostname is a confirmed local/internal host."""
+    if not url:
+        return False
+    try:
+        parts = urlsplit(str(url).strip())
+    except Exception:
+        return False
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parts.hostname or "").strip().lower()
+    return host in _LOCAL_SERVICE_HOSTS
+
+
+def infer_provider_for_url(
+    url: str | None,
+    *,
+    default_local: str = "llama_cpp",
+    default_remote: str = "openai_compatible",
+) -> str:
+    """Determine provider class from the endpoint URL's parsed host."""
+    return default_local if is_local_service_url(url) else default_remote
 
 
 class ModuleRole(str, Enum):
@@ -309,36 +346,65 @@ LOCAL_WESTERN_ROLE_DEFAULTS: dict[ModuleRole, dict[str, Any]] = {
 
 
 class RoleResolver:
-    """TTL-cached lookup of role → ModelEndpoint via the backend.
+    """TTL-cached lookup of role → ModelEndpoint via backend or standalone config.
 
-    Lifetime is per-run (constructed in the worker run setup). Cache
-    is in-memory only — operator changes propagate after at most
-    ``CACHE_TTL_SEC`` seconds, which is fine for the "all 11 hot"
-    baseline because changing assignments mid-run is a rare event
-    and the eventual-consistency wait is bounded.
+    Supports two explicit operating modes:
+      1. Backend-connected mode (``backend`` is a ``BackendClient``): queries
+         ``/api/internal/module-assignments/{role}`` with optional local Mac
+         override / fallback.
+      2. Standalone / backendless mode (``backend is None`` or ``standalone=True``):
+         never touches ``self._backend``; resolves OpenAI-compatible roles from
+         explicit ``role_endpoints`` -> ``llm_base_url`` -> env vars, and only
+         enables separate-wire-protocol ``PERCEPTION_ROLES`` when an explicit
+         perception URL (``perception_base_url``, ``role_endpoints``, or
+         ``TA_PERCEPTION_BASE_URL``) is configured.
     """
 
-    def __init__(self, backend: "BackendClient", ttl_sec: float = CACHE_TTL_SEC):
+    def __init__(
+        self,
+        backend: "BackendClient | None" = None,
+        ttl_sec: float = CACHE_TTL_SEC,
+        *,
+        standalone: bool | None = None,
+        llm_base_url: str | None = None,
+        model_name: str | None = None,
+        perception_base_url: str | None = None,
+        role_endpoints: dict[str, str] | None = None,
+        role_models: dict[str, str] | None = None,
+    ):
         self._backend = backend
+        self._standalone = (backend is None) if standalone is None else bool(standalone)
         self._ttl = ttl_sec
+        self._llm_base_url = llm_base_url.rstrip("/") if llm_base_url else None
+        self._model_name = (model_name or "").strip() or None
+        self._perception_base_url = (
+            perception_base_url.rstrip("/") if perception_base_url else None
+        )
+        self._role_endpoints: dict[str, str] = {
+            (k.value if isinstance(k, ModuleRole) else str(k).strip().upper()): str(v).rstrip("/")
+            for k, v in (role_endpoints or {}).items()
+            if k and v
+        }
+        self._role_models: dict[str, str] = {
+            (k.value if isinstance(k, ModuleRole) else str(k).strip().upper()): str(v).strip()
+            for k, v in (role_models or {}).items()
+            if k and v and str(v).strip()
+        }
         # role.value → (expires_at_unix, ModelEndpoint | None)
-        # None caches the "explicitly unassigned" answer too so we
-        # don't re-query a NULL row every step.
         self._cache: dict[str, tuple[float, ModelEndpoint | None]] = {}
-        self._local_models_cache: tuple[float, str, tuple[str, ...]] | None = None
+        # base_url → (expires_at_unix, tuple[model_ids, ...])
+        self._models_probe_cache: dict[str, tuple[float, tuple[str, ...]]] = {}
 
     async def _probe_local_models(self, base_url: str) -> tuple[str, ...]:
-        """Probe ``{base_url}/v1/models`` once per TTL window to detect single-model servers."""
+        """Probe ``{base_url}/v1/models`` once per URL per TTL window to detect available models."""
+        key = base_url.rstrip("/")
         now = time.time()
-        if (
-            self._local_models_cache is not None
-            and self._local_models_cache[0] > now
-            and self._local_models_cache[1] == base_url
-        ):
-            return self._local_models_cache[2]
+        cached = self._models_probe_cache.get(key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
 
         models: list[str] = []
-        url = f"{base_url.rstrip('/')}/v1/models"
+        url = f"{key}/v1/models"
         try:
             from explorer.agents.base import (
                 get_shared_async_client,
@@ -360,7 +426,7 @@ class RoleResolver:
             models = []
 
         result = tuple(models)
-        self._local_models_cache = (now + self._ttl, base_url, result)
+        self._models_probe_cache[key] = (now + self._ttl, result)
         return result
 
     async def _build_local_default_endpoint(
@@ -404,6 +470,105 @@ class RoleResolver:
 
         return ModelEndpoint.from_backend_payload(role, payload)
 
+    def _explicit_role_url(self, role: ModuleRole) -> str | None:
+        env_val = os.environ.get(f"TA_ROLE_{role.value}_URL", "").strip()
+        if env_val:
+            return env_val.rstrip("/")
+        return self._role_endpoints.get(role.value)
+
+    def _explicit_role_model(self, role: ModuleRole) -> str | None:
+        env_val = os.environ.get(f"TA_ROLE_{role.value}_MODEL", "").strip()
+        if env_val:
+            return env_val
+        return self._role_models.get(role.value)
+
+    async def _resolve_standalone(self, role: ModuleRole) -> ModelEndpoint | None:
+        """Resolve ``role`` in backendless mode with strict URL/model priority."""
+        base_spec = LOCAL_WESTERN_ROLE_DEFAULTS.get(role)
+        if base_spec is None:
+            return None
+
+        profile_mode = os.environ.get("TA_PROFILE_MODE", "").strip().lower()
+        local_defaults = os.environ.get("TA_LOCAL_ROLE_DEFAULTS", "").strip() == "1"
+        explicit_url = self._explicit_role_url(role)
+        explicit_model = self._explicit_role_model(role)
+
+        # Separate-protocol perception services (/classify, /compare, /parse)
+        # are ONLY enabled when explicitly configured, never silently guessed.
+        if role in PERCEPTION_ROLES:
+            if profile_mode == "compact_ai" and not explicit_url:
+                return None
+            perc_url = (
+                explicit_url
+                or self._perception_base_url
+                or os.environ.get("TA_PERCEPTION_BASE_URL", "").strip().rstrip("/")
+                or (DEFAULT_LOCAL_PERCEPTION_URL if profile_mode == "full_ai" else "")
+            )
+            if not perc_url:
+                return None
+            payload = dict(base_spec)
+            payload["endpoint_url"] = perc_url
+            payload["provider"] = infer_provider_for_url(
+                perc_url,
+                default_local="perception",
+                default_remote="external_perception",
+            )
+            if explicit_model:
+                payload["model_name"] = explicit_model
+            return ModelEndpoint.from_backend_payload(role, payload)
+
+        # OpenAI-compatible roles: explicit role URL > explicit constructor URL >
+        # env URL > DEFAULT_LOCAL_LLM_URL (only if local defaults/profile opted in).
+        env_llm_url = (
+            os.environ.get("TA_CLI_LLM_URL", "").strip()
+            or os.environ.get("TA_LLM_BASE_URL", "").strip()
+            or os.environ.get("TA_LLAMA_SWAP_URL", "").strip()
+        ).rstrip("/")
+        target_url = (
+            explicit_url
+            or self._llm_base_url
+            or env_llm_url
+            or (
+                DEFAULT_LOCAL_LLM_URL
+                if (local_defaults or profile_mode in ("full_ai", "compact_ai"))
+                else ""
+            )
+        )
+        if not target_url:
+            return None
+
+        payload = dict(base_spec)
+        payload["endpoint_url"] = target_url
+        payload["provider"] = infer_provider_for_url(
+            target_url,
+            default_local="llama_cpp",
+            default_remote="openai_compatible",
+        )
+        env_model = os.environ.get("TA_LLM_MODEL_NAME", "").strip() or None
+        if profile_mode == "compact_ai":
+            payload["family"] = "gemma4"
+            payload["supports_vision"] = True
+
+        loaded = await self._probe_local_models(target_url)
+        if explicit_model:
+            payload["model_name"] = explicit_model
+        elif self._model_name:
+            payload["model_name"] = self._model_name
+        elif env_model and profile_mode == "compact_ai":
+            if not loaded or env_model in loaded or payload["model_name"] not in loaded:
+                payload["model_name"] = env_model
+        elif len(loaded) == 1 and payload["model_name"] not in loaded:
+            payload["model_name"] = loaded[0]
+        elif len(loaded) > 1 and payload["model_name"] not in loaded:
+            if "gemma-4-e4b" in loaded:
+                payload["model_name"] = "gemma-4-e4b"
+            elif "chat" in loaded:
+                payload["model_name"] = "chat"
+            else:
+                payload["model_name"] = loaded[0]
+
+        return ModelEndpoint.from_backend_payload(role, payload)
+
     async def resolve(
         self, role: ModuleRole, *, required: bool = True
     ) -> ModelEndpoint | None:
@@ -419,6 +584,9 @@ class RoleResolver:
         cached = self._cache.get(role.value)
         if cached and cached[0] > now:
             endpoint = cached[1]
+        elif self._standalone or self._backend is None:
+            endpoint = await self._resolve_standalone(role)
+            self._cache[role.value] = (now + self._ttl, endpoint)
         else:
             profile_mode = os.environ.get("TA_PROFILE_MODE", "").strip().lower()
             local_override = os.environ.get("TA_LOCAL_LLM_OVERRIDE", "").strip() == "1"
@@ -428,11 +596,13 @@ class RoleResolver:
                 or local_override
                 or local_defaults
             )
-            local_base_url = os.environ.get(
-                "TA_LLM_BASE_URL", DEFAULT_LOCAL_LLM_URL
+            local_base_url = (
+                self._llm_base_url
+                or os.environ.get("TA_LLM_BASE_URL", DEFAULT_LOCAL_LLM_URL)
             ).rstrip("/")
-            local_perception_url = os.environ.get(
-                "TA_PERCEPTION_BASE_URL", DEFAULT_LOCAL_PERCEPTION_URL
+            local_perception_url = (
+                self._perception_base_url
+                or os.environ.get("TA_PERCEPTION_BASE_URL", DEFAULT_LOCAL_PERCEPTION_URL)
             ).rstrip("/")
 
             payload: dict | None = None
@@ -475,6 +645,14 @@ class RoleResolver:
                         local_base_url=local_base_url,
                         local_perception_url=local_perception_url,
                     )
+
+            explicit_url = self._explicit_role_url(role)
+            explicit_model = self._explicit_role_model(role)
+            if endpoint is not None:
+                if explicit_url:
+                    endpoint.endpoint_url = explicit_url
+                if explicit_model:
+                    endpoint.model_name = explicit_model
 
             self._cache[role.value] = (now + self._ttl, endpoint)
 

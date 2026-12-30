@@ -39,8 +39,25 @@ SYSTEM_PROMPT = """Ты — автоматизированный тестиро�
 """
 
 
+def _parse_index(value: Any) -> int:
+    """Preserve integer strings and reject fractions before conversion."""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError("Invalid action index")
+    return int(value)
+
+
+class _TrackedPlanList(list):
+    """``list[tuple[int, str]]`` tagged with ``model_name`` for engine-side application credit."""
+
+    model_name: str | None = None
+
+
 class PlannerAgent(RoleAgent):
     role = ModuleRole.PLANNER
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._last_choice_credit_model: str | None = None
 
     async def decide(
         self,
@@ -67,7 +84,13 @@ class PlannerAgent(RoleAgent):
         )
         if result is None:
             return None
-        return _safe_json_parse(result)
+        parsed = _safe_json_parse(result)
+        from explorer.ai_telemetry import get_ai_telemetry
+        if parsed is None:
+            get_ai_telemetry().mark_response_discarded(self.role, result.model_name, "parse_error")
+            return None
+        get_ai_telemetry().record_application(self.role, result.model_name)
+        return parsed
 
     async def choose_unexplored(
         self,
@@ -106,14 +129,25 @@ class PlannerAgent(RoleAgent):
         )
         if result is None:
             return None
+        from explorer.ai_telemetry import get_ai_telemetry
+        self._last_choice_credit_model = None
+        n_cands = len(candidates_lines[:30])
         parsed = _safe_json_parse(result)
         if not parsed:
+            get_ai_telemetry().mark_response_discarded(self.role, result.model_name, "parse_error")
             return None
         raw_idx = parsed.get("index", parsed.get("element_index"))
         try:
-            idx = int(raw_idx)
+            idx = _parse_index(raw_idx)
         except (TypeError, ValueError):
+            get_ai_telemetry().mark_response_discarded(self.role, result.model_name, "parse_error")
             return None
+        if idx < 0 or (n_cands > 0 and idx >= n_cands):
+            get_ai_telemetry().mark_response_discarded(
+                self.role, result.model_name, "invalid_action_index"
+            )
+            return None
+        self._last_choice_credit_model = result.model_name
         reason = str(parsed.get("reason") or parsed.get("reasoning") or "").strip()
         return idx, reason
 
@@ -155,18 +189,26 @@ class PlannerAgent(RoleAgent):
         )
         if result is None:
             return None
+        from explorer.ai_telemetry import get_ai_telemetry
+        n_cands = len(candidates_lines[:20])
         parsed = _safe_json_parse(result)
         if not parsed:
+            get_ai_telemetry().mark_response_discarded(self.role, result.model_name, "parse_error")
             return None
+        had_out_of_range = False
         order = parsed.get("order")
         if isinstance(order, list):
             goal = str(parsed.get("goal") or parsed.get("reason") or "").strip()
-            out_compact: list[tuple[int, str]] = []
+            out_compact = _TrackedPlanList()
+            out_compact.model_name = result.model_name
             seen_compact: set[int] = set()
             for raw in order:
                 try:
-                    idx = int(raw)
+                    idx = _parse_index(raw)
                 except (TypeError, ValueError):
+                    continue
+                if idx < 0 or (n_cands > 0 and idx >= n_cands):
+                    had_out_of_range = True
                     continue
                 if idx in seen_compact:
                     continue
@@ -176,21 +218,38 @@ class PlannerAgent(RoleAgent):
                 return out_compact
         items = parsed.get("plan")
         if not isinstance(items, list):
+            get_ai_telemetry().mark_response_discarded(
+                self.role,
+                result.model_name,
+                "invalid_action_index" if had_out_of_range else "parse_error",
+            )
             return None
-        out: list[tuple[int, str]] = []
+        out = _TrackedPlanList()
+        out.model_name = result.model_name
         seen: set[int] = set()
         for it in items:
             if not isinstance(it, dict):
                 continue
+            raw_it_idx = it.get("index")
             try:
-                idx = int(it.get("index"))
+                idx = _parse_index(raw_it_idx)
             except (TypeError, ValueError):
+                continue
+            if idx < 0 or (n_cands > 0 and idx >= n_cands):
+                had_out_of_range = True
                 continue
             if idx in seen:
                 continue
             seen.add(idx)
             out.append((idx, str(it.get("reason") or "").strip()))
-        return out or None
+        if not out:
+            get_ai_telemetry().mark_response_discarded(
+                self.role,
+                result.model_name,
+                "invalid_action_index" if had_out_of_range else "parse_error",
+            )
+            return None
+        return out
 
 
 def _safe_json_parse(result: RoleAgentResult) -> dict | None:

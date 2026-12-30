@@ -1428,6 +1428,9 @@ class RealExecutor:
                         event_callback=fast_event_sink,
                         test_data=config.get("test_data") or {},
                         forbidden=config.get("forbidden") or [],
+                        allowed_actions=config.get("allowed_actions") or [],
+                        allow_consequential=bool(config.get("allow_consequential", False)),
+                        safety_policy=str(config.get("safety_policy") or "strict"),
                         coordinator=shared_coord,
                         worker_id=wid,
                         shared_max_steps=effective_shared_max_steps,
@@ -1467,6 +1470,9 @@ class RealExecutor:
                         event_callback=fast_event_sink,
                         test_data=config.get("test_data") or {},
                         forbidden=config.get("forbidden") or [],
+                        allowed_actions=config.get("allowed_actions") or [],
+                        allow_consequential=bool(config.get("allow_consequential", False)),
+                        safety_policy=str(config.get("safety_policy") or "strict"),
                         coordinator=shared_coord,
                         worker_id=wid,
                         shared_max_steps=effective_shared_max_steps,
@@ -1940,6 +1946,7 @@ def _get_episodic_memory() -> Any | None:
 
     * ``TA_FALKORDB_HOST`` (default ``localhost``)
     * ``TA_FALKORDB_PORT`` (default ``6380``)
+    * ``TA_FALKORDB_PASSWORD`` (optional; empty/unset connects without auth)
     * ``TA_EPISODIC_EXTRACTION_URL`` (default ``http://localhost:8083/v1``)
     * ``TA_EPISODIC_EXTRACTION_MODEL`` (default ``rag-chat``)
     * ``TA_EPISODIC_EMBED_URL`` (default ``http://localhost:8082/v1``)
@@ -1960,6 +1967,7 @@ def _get_episodic_memory() -> Any | None:
     cfg = EpisodicMemoryConfig(
         falkordb_host=os.environ.get("TA_FALKORDB_HOST", "localhost"),
         falkordb_port=int(os.environ.get("TA_FALKORDB_PORT", "6380")),
+        falkordb_password=os.environ.get("TA_FALKORDB_PASSWORD") or None,
         extraction_endpoint=os.environ.get(
             "TA_EPISODIC_EXTRACTION_URL", "http://localhost:8083/v1"
         ),

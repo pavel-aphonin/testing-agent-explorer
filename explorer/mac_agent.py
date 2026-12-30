@@ -181,16 +181,41 @@ async def start_inprocess_bus_runners(
         )
         for role in ROLE_WIRING
     ]
-    # Register all 13 consumer groups before starting consume loops so no message races startup.
-    await asyncio.gather(*(r.setup() for r in runners))
-    tasks = [
-        asyncio.create_task(
-            r.run(stop_event=stop_event),
-            name=f"role-runner-{r.role.value.lower()}",
-        )
-        for r in runners
-    ]
-    logger.info("Started %d in-process RoleRunner tasks on %s", len(tasks), bus_url or "memory://")
+    tasks: list[asyncio.Task[None]] = []
+    try:
+        # Register all 13 consumer groups before starting consume loops so no message races startup.
+        await asyncio.gather(*(r.setup() for r in runners))
+        for r in runners:
+            tasks.append(
+                asyncio.create_task(
+                    r.run(stop_event=stop_event),
+                    name=f"role-runner-{r.role.value.lower()}",
+                )
+            )
+    except BaseException:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for r in runners:
+            bus_inst = getattr(r, "_bus", None) or getattr(r, "bus", None)
+            close_fn = getattr(bus_inst, "aclose", None) or getattr(bus_inst, "close", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+        raise
+    from explorer.bus.streams import _redact_redis_url
+
+    logger.info(
+        "Started %d in-process RoleRunner tasks on %s",
+        len(tasks),
+        _redact_redis_url(bus_url) or "memory://",
+    )
     return tasks
 
 
@@ -215,95 +240,115 @@ async def run_mac_agent(
     resolved_cache_dir = Path(cache_dir).expanduser()
     resolved_cache_dir.mkdir(parents=True, exist_ok=True)
 
-    os.environ["TA_BACKEND_URL"] = backend_url
-    os.environ["TA_WORKER_TOKEN"] = token
-    os.environ["TA_SIM_MIRROR_PORT"] = str(mirror_port)
-    os.environ["TA_CACHE_DIR"] = str(resolved_cache_dir)
+    _missing = object()
+    _owned_prev_env: dict[str, str | object] = {}
 
-    if os.environ.get("TA_LOCAL_DEMO_ONLY") == "1":
-        profile_arg = "core_only"
-    initial_telemetry = await _profiles.detect_host_telemetry_async(
-        profile_arg, llm_url=llm_url
-    )
-    active_profile: HardwareProfile = get_profile(initial_telemetry["profile_mode"])
-    apply_profile_env(active_profile, llm_url=llm_url)
+    def _set_owned_env(key: str, val: str) -> None:
+        if key not in _owned_prev_env:
+            _owned_prev_env[key] = os.environ.get(key, _missing)
+        os.environ[key] = val
 
-    # Refresh telemetry capabilities.bus_mode after apply_profile_env finalized TA_BUS_MODE
-    initial_telemetry["capabilities"]["bus_mode"] = (
-        os.environ.get("TA_BUS_MODE", "none")
-        if active_profile.start_bus_runners
-        else "none"
-    )
-    latest_telemetry: dict[str, Any] = initial_telemetry
-
-    own_stop_event = stop_event is None
-    if stop_event is None:
-        stop_event = asyncio.Event()
-    if own_stop_event:
-        _install_signal_handlers(stop_event)
+    def _restore_owned_env() -> None:
+        for k, prev_val in _owned_prev_env.items():
+            if prev_val is _missing:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = str(prev_val)
 
     runner_tasks: list[asyncio.Task[None]] = []
-    if active_profile.mode is ProfileMode.FULL_AI and active_profile.start_bus_runners:
-        bus_url = (
-            os.environ.get("TA_REDIS_URL")
-            if os.environ.get("TA_BUS_MODE") == "1"
-            else "memory://"
-        )
-        runner_tasks = await start_inprocess_bus_runners(
-            backend_url=backend_url,
-            worker_token=token,
-            stop_event=stop_event,
-            bus_url=bus_url,
-        )
-
-    emitter.emit(
-        "agent_ready",
-        {
-            "profile_mode": active_profile.mode.value,
-            "profile_label": active_profile.label_ru,
-            "supported_modes": list(active_profile.supported_modes),
-            "backend_url": backend_url,
-            "llm_url": llm_url,
-            "mirror_port": int(mirror_port),
-            "cache_dir": str(resolved_cache_dir),
-            "bus_mode": initial_telemetry["capabilities"]["bus_mode"],
-            "bus_runners": len(runner_tasks),
-            "hostname": initial_telemetry["hostname"],
-            "os_info": initial_telemetry["os_info"],
-            "chip_name": initial_telemetry["chip_name"],
-            "ram_gb": initial_telemetry["ram_gb"],
-            "capabilities": initial_telemetry["capabilities"],
-        },
-    )
-
-    async def _refresh_telemetry() -> dict[str, Any]:
-        nonlocal latest_telemetry
-        # Keep the locked profile chosen at startup while refreshing live LLM & Simulator state
-        latest_telemetry = await _profiles.detect_host_telemetry_async(
-            active_profile.mode, llm_url=llm_url
-        )
-        return latest_telemetry
-
-    def _handle_lifecycle_event(kind: str, payload: dict[str, Any]) -> None:
-        if kind == "heartbeat_ok":
-            caps = payload.get("capabilities") or {}
-            emitter.emit(
-                "heartbeat_ok",
-                {
-                    "profile_mode": payload.get("profile_mode", active_profile.mode.value),
-                    "supported_modes": payload.get(
-                        "supported_modes", list(active_profile.supported_modes)
-                    ),
-                    "ram_gb": payload.get("ram_gb", latest_telemetry["ram_gb"]),
-                    "llm_reachable": bool(caps.get("llm_reachable", False)),
-                    "ios_simulator_count": int(caps.get("ios_simulator_count", 0)),
-                    "android_avd_count": int(caps.get("android_avd_count", 0)),
-                },
-            )
-        elif kind in VALID_JSON_EVENTS:
-            emitter.emit(kind, payload)
-
+    bus_memory_used = False
     try:
+        _set_owned_env("TA_BACKEND_URL", backend_url)
+        _set_owned_env("TA_WORKER_TOKEN", token)
+        _set_owned_env("TA_SIM_MIRROR_PORT", str(mirror_port))
+        _set_owned_env("TA_CACHE_DIR", str(resolved_cache_dir))
+
+        if os.environ.get("TA_LOCAL_DEMO_ONLY") == "1":
+            profile_arg = "core_only"
+        initial_telemetry = await _profiles.detect_host_telemetry_async(
+            profile_arg, llm_url=llm_url
+        )
+        active_profile: HardwareProfile = get_profile(initial_telemetry["profile_mode"])
+        staged_env = dict(os.environ)
+        applied_env = apply_profile_env(active_profile, llm_url=llm_url, environ=staged_env)
+        for env_k, env_v in applied_env.items():
+            _set_owned_env(env_k, env_v)
+
+        # Refresh telemetry capabilities.bus_mode after apply_profile_env finalized TA_BUS_MODE
+        initial_telemetry["capabilities"]["bus_mode"] = (
+            os.environ.get("TA_BUS_MODE", "none")
+            if active_profile.start_bus_runners
+            else "none"
+        )
+        latest_telemetry: dict[str, Any] = initial_telemetry
+
+        own_stop_event = stop_event is None
+        if stop_event is None:
+            stop_event = asyncio.Event()
+        if own_stop_event:
+            _install_signal_handlers(stop_event)
+
+        if active_profile.mode is ProfileMode.FULL_AI and active_profile.start_bus_runners:
+            bus_url = (
+                os.environ.get("TA_REDIS_URL")
+                if os.environ.get("TA_BUS_MODE") == "1"
+                else "memory://"
+            )
+            bus_memory_used = bus_url == "memory://"
+            runner_tasks = await start_inprocess_bus_runners(
+                backend_url=backend_url,
+                worker_token=token,
+                stop_event=stop_event,
+                bus_url=bus_url,
+            )
+
+        emitter.emit(
+            "agent_ready",
+            {
+                "profile_mode": active_profile.mode.value,
+                "profile_label": active_profile.label_ru,
+                "supported_modes": list(active_profile.supported_modes),
+                "backend_url": backend_url,
+                "llm_url": llm_url,
+                "mirror_port": int(mirror_port),
+                "cache_dir": str(resolved_cache_dir),
+                "bus_mode": initial_telemetry["capabilities"]["bus_mode"],
+                "bus_runners": len(runner_tasks),
+                "hostname": initial_telemetry["hostname"],
+                "os_info": initial_telemetry["os_info"],
+                "chip_name": initial_telemetry["chip_name"],
+                "ram_gb": initial_telemetry["ram_gb"],
+                "capabilities": initial_telemetry["capabilities"],
+            },
+        )
+
+        async def _refresh_telemetry() -> dict[str, Any]:
+            nonlocal latest_telemetry
+            # Keep the locked profile chosen at startup while refreshing live LLM & Simulator state
+            latest_telemetry = await _profiles.detect_host_telemetry_async(
+                active_profile.mode, llm_url=llm_url
+            )
+            return latest_telemetry
+
+        def _handle_lifecycle_event(kind: str, payload: dict[str, Any]) -> None:
+            if kind == "heartbeat_ok":
+                caps = payload.get("capabilities") or {}
+                emitter.emit(
+                    "heartbeat_ok",
+                    {
+                        "profile_mode": payload.get("profile_mode", active_profile.mode.value),
+                        "supported_modes": payload.get(
+                            "supported_modes", list(active_profile.supported_modes)
+                        ),
+                        "ram_gb": payload.get("ram_gb", latest_telemetry["ram_gb"]),
+                        "llm_reachable": bool(caps.get("llm_reachable", False)),
+                        "ios_simulator_count": int(caps.get("ios_simulator_count", 0)),
+                        "android_avd_count": int(caps.get("android_avd_count", 0)),
+                    },
+                )
+            elif kind in VALID_JSON_EVENTS:
+                emitter.emit(kind, payload)
+
         await worker_loop(
             backend_url=backend_url,
             worker_token=token,
@@ -321,12 +366,22 @@ async def run_mac_agent(
             enable_local_demo=True,
         )
     finally:
-        stop_event.set()
-        for task in runner_tasks:
-            if not task.done():
-                task.cancel()
-        if runner_tasks:
-            await asyncio.gather(*runner_tasks, return_exceptions=True)
+        try:
+            if stop_event is not None:
+                stop_event.set()
+            for task in runner_tasks:
+                if not task.done():
+                    task.cancel()
+            if runner_tasks:
+                await asyncio.gather(*runner_tasks, return_exceptions=True)
+            if bus_memory_used:
+                try:
+                    from explorer.bus.memory_bus import reset_memory_bus
+                    reset_memory_bus()
+                except Exception:
+                    pass
+        finally:
+            _restore_owned_env()
 
 
 def main(argv: list[str] | None = None) -> None:

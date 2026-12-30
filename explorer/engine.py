@@ -70,6 +70,7 @@ from explorer.models import (
     WRITTEN_OFF_NOTE,
 )
 from explorer.modes import ExplorationMode, ModeConfig, get_mode_config
+from explorer.agents.safety import classify_consequential_action
 from explorer.navigator import (
     SETTLE_DELAY,
     find_nearest_unexplored,
@@ -128,8 +129,9 @@ OUTCOME_FAST_IDLE_MAX_S = 0.20
 OUTCOME_POLL_GROWTH = 1.35
 OUTCOME_POLL_MAX_S = 0.50
 ROLE_CALL_TIMEOUT_S = 3.5
-# A tap that changed nothing may still open another app this long after it.
-LATE_APP_SWITCH_S = 12.0
+# A tap that changed nothing may still open another app this long after it
+# (including two 4 s axe-serve restarts during a cold external app launch).
+LATE_APP_SWITCH_S = 25.0
 # The first screen is read until it offers actions (see _capture_initial_screen).
 INITIAL_SCREEN_MAX_S = 90.0
 INITIAL_SCREEN_POLL_S = 1.0
@@ -408,6 +410,9 @@ class ExplorationEngine:
         event_callback: EventCallback | None = None,
         test_data: dict[str, str] | None = None,
         forbidden: list[str] | None = None,
+        allowed_actions: list[str] | None = None,
+        allow_consequential: bool = False,
+        safety_policy: str = "strict",
         system_ui_guard: bool = True,
         coordinator=None,
         worker_id: str | None = None,
@@ -428,6 +433,8 @@ class ExplorationEngine:
         self.defect_callback = defect_callback
         self.pbt_enabled = pbt_enabled
         self._safety_verdicts: dict[tuple[str, str], tuple[bool, list[str]]] = {}
+        self._safety_reasons: dict[tuple[str, str], str] = {}
+        self._prechecked_safety_screens: set[str] = set()
         self._semantic_safety_cache: dict[tuple[object, str, str], tuple[bool, list[str]]] = {}
         self._critic_scores: dict[tuple[str, str], float] = {}
         self._screen_contexts: dict[str, str] = {}
@@ -438,9 +445,16 @@ class ExplorationEngine:
         self._bg_role_tasks: set[asyncio.Task] = set()
         self._last_ai_reasoning: str | None = None
         self._last_input_value: str | None = None
+        self._last_safety_block_note: str | None = None
+        self._last_form_submit_blocked: bool = False
+        self._last_form_submit_block_note: str | None = None
+        self._llm_prior_screens: set[str] = set()
+        self._screen_parsed_screens: set[str] = set()
+        self._step_decision_roles: set[str] = set()
         self._ai_step_prefetch: tuple[str, tuple[str, ...], asyncio.Task] | None = None
         self._ai_screen_plans: dict[str, list[tuple[str, str]]] = {}
         self._ai_plan_tasks: dict[str, asyncio.Task] = {}
+        self._uncredited_plan_models: dict[str, str] = {}
         self._popup_checked_at: float = 0.0
         self._popup_checked_last_read: object = None
         self._defect_queue: list[dict] = []
@@ -469,6 +483,19 @@ class ExplorationEngine:
         self.forbidden_parts: tuple[str, ...] = tuple(
             f[1:].casefold() for f in forbidden or () if f.startswith("~") and len(f) > 1
         )
+        norm_policy = (safety_policy or "strict").strip().lower()
+        if norm_policy not in ("strict", "model_gated"):
+            raise ValueError(
+                f"Unsupported safety_policy {safety_policy!r}; expected 'strict' or 'model_gated'"
+            )
+        self.safety_policy: str = norm_policy
+        self.allow_consequential: bool = bool(allow_consequential)
+        (
+            self._allowed_exact,
+            self._allowed_parts,
+            self._allowed_scoped,
+            self._allowed_categories,
+        ) = self._parse_allowed_actions(allowed_actions)
         self.current_screen_id: str | None = None
         self._stuck_count = 0
         self.step_idx = 0
@@ -515,12 +542,23 @@ class ExplorationEngine:
         self._tap_failures: dict[tuple, int] = {}
         # Failed «bring on screen» attempts per element; see MAX_UNREACHABLE_ATTEMPTS.
         self._unreachable_attempts: dict[tuple, int] = {}
+        # Retry budget per screen for multi-field form submissions that failed
+        # to advance on the first HID pass (prevents premature 0-transition runs).
+        self._form_submit_retries: dict[str, int] = {}
+        # Auth screens where required sensitive credential fields were skipped
+        # because test_data did not supply them (never fabricated).
+        self._auth_blocked_screens: set[str] = set()
+        # App restarts performed during navigation; tracked for observability.
+        self._relaunch_count: int = 0
+        self._explore_budget_start: int = 0
         # Consecutive redundant outcomes per (screen_id, collection_group);
         # see _note_collection_sample.
         self._collection_streaks: dict[tuple[str, tuple], tuple[str, int]] = {}
         # Late app switches (see _explore_tap): returns from another app so
         # far, the last tap that changed nothing, retries granted.
         self._left_app_count = 0
+        self._system_alert_count = 0
+        self._system_alert_retries: dict[tuple[str, str], int] = {}
         # (screen, action id, time, edge) of recent taps here that changed
         # nothing; see _lost_to_late_switch.
         self._recent_idle: list[tuple[str, str, float, GraphEdge]] = []
@@ -555,11 +593,26 @@ class ExplorationEngine:
             - the current screen has no unexplored actions AND
               the Go-Explore archive has no remaining frontier states.
         """
+        from explorer.ai_telemetry import get_ai_telemetry
+        _telem = get_ai_telemetry()
+        req_mode = str(
+            self.mode_config.mode.value
+            if hasattr(self.mode_config.mode, "value")
+            else self.mode_config.mode
+        )
+        available_roles = await self._probe_configured_roles(_telem)
+        has_ai_wiring = bool(self.prior_provider is not None or available_roles)
+        eff_mode = req_mode if (req_mode == "mc" or has_ai_wiring) else f"{req_mode}_structural_only"
+        _telem.set_run_mode(
+            requested_mode=req_mode,
+            effective_mode=eff_mode,
+            ai_endpoints_wired=has_ai_wiring,
+        )
         print(f"\n>>> Starting exploration of {self.app_bundle_id}")
         logger.info(
             f"Starting exploration of {self.app_bundle_id} "
-            f"(mode={self.mode_config.mode}, c_puct={self.mode_config.c_puct}, "
-            f"max_steps={self.max_steps})"
+            f"(mode={req_mode}, effective_mode={eff_mode}, "
+            f"c_puct={self.mode_config.c_puct}, max_steps={self.max_steps})"
         )
         await self._emit_status("running")
 
@@ -596,6 +649,7 @@ class ExplorationEngine:
         )
 
         explore_budget_start = self.step_idx
+        self._explore_budget_start = explore_budget_start
         try:
             while (self.step_idx - explore_budget_start) < self.max_steps:
                 if self.coordinator is not None:
@@ -603,6 +657,7 @@ class ExplorationEngine:
                     if self.shared_max_steps is not None:
                         global_step = await self.coordinator.claim_step(self.shared_max_steps)
                         if global_step is None:
+                            self.graph.stop_reason = "max_steps_reached"
                             logger.info("Shared max_steps (%d) reached; stopping worker %s", self.shared_max_steps, self.worker_id)
                             break
                 self.step_idx += 1
@@ -626,6 +681,7 @@ class ExplorationEngine:
                 else:
                     self._no_progress_steps += 1
                 if self._no_progress_steps >= MAX_NO_PROGRESS_STEPS:
+                    self.graph.stop_reason = "dead_end_no_progress"
                     logger.warning(
                         "[Step %d] Dead-end: no new screen in %d consecutive "
                         "steps (graph=%d nodes) — aborting exploration early.",
@@ -661,7 +717,7 @@ class ExplorationEngine:
                 forced_child_frontier = None
                 if not leaving and unexplored and all(_is_narrow_nav_back(el) for el in unexplored):
                     for out_e in self.graph.outgoing_edges(self.current_screen_id):
-                        if out_e.dead or out_e.stale or out_e.target_screen_id == self.current_screen_id:
+                        if not out_e.navigable or out_e.dead or out_e.stale:
                             continue
                         cid = out_e.target_screen_id
                         pair = frozenset({self.current_screen_id, cid})
@@ -678,13 +734,40 @@ class ExplorationEngine:
                             if forced_child_frontier is not None and forced_child_frontier.unexplored_count > 0:
                                 leaving = True
                             break
+                elif (
+                    not leaving
+                    and unexplored
+                    and self._budget_pressure() >= 0.4
+                ):
+                    # Before opening a brand-new branch on a hub screen, close any
+                    # already-opened 1-hop child screen that only has 1 cheap-return
+                    # back action left (e.g. a pushed list whose detail popped back
+                    # to the hub) so it is never stranded behind a later no-back trap.
+                    for out_e in self.graph.outgoing_edges(self.current_screen_id):
+                        if not out_e.navigable or out_e.dead or out_e.stale:
+                            continue
+                        cid = out_e.target_screen_id
+                        if cid not in self.graph.nodes:
+                            continue
+                        c_unexp = self.graph.get_unexplored_actions(cid)
+                        if (
+                            len(c_unexp) == 1
+                            and _is_narrow_nav_back(c_unexp[0])
+                        ):
+                            rec = self.archive._records.get(cid)
+                            if rec is not None and rec.unexplored_count > 0:
+                                forced_child_frontier = rec
+                                leaving = True
+                                break
 
                 frontier = None
                 if not unexplored or leaving:
                     # No local frontier (or this screen keeps going nowhere)
                     # — ask Go-Explore for the global best elsewhere, weighted
-                    # by hop distance from here and skipping peer-leased branches.
+                    # by hop distance + exit/relaunch cost and skipping peer-leased branches.
                     dists = self._distances_from(self.current_screen_id)
+                    rel_cost = self._relaunch_cost()
+                    bp = self._budget_pressure()
                     peer_frontiers = (
                         await self.coordinator.claimed_frontiers(self.worker_id)
                         if self.coordinator is not None else None
@@ -693,6 +776,8 @@ class ExplorationEngine:
                         exclude_current=self.current_screen_id,
                         distances=dists,
                         exclude_states=peer_frontiers,
+                        relaunch_cost=rel_cost,
+                        budget_pressure=bp,
                     )
                     cut_off: set[str] = set()
                     while frontier is not None and frontier.state_id not in cut_off:
@@ -715,6 +800,8 @@ class ExplorationEngine:
                             exclude_current=self.current_screen_id,
                             distances=dists,
                             exclude_states=excl,
+                            relaunch_cost=rel_cost,
+                            budget_pressure=bp,
                         )
                     if frontier is None and not unexplored:
                         # Fall back to peer-leased frontiers before giving up completely
@@ -722,6 +809,8 @@ class ExplorationEngine:
                             frontier = self.archive.best_frontier(
                                 exclude_current=self.current_screen_id,
                                 distances=dists,
+                                relaunch_cost=rel_cost,
+                                budget_pressure=bp,
                             )
                     if frontier is None and not unexplored:
                         if self._pin_failures >= MAX_PIN_FAILURES:
@@ -731,6 +820,17 @@ class ExplorationEngine:
                             self.graph.stop_reason = PIN_REJECTED_REASON
                             logger.warning("PIN not accepted; nothing past the keypad was explored")
                             break
+                        if (
+                            self.graph.entry_blockers
+                            and self._auth_blocked_screens
+                            and set(self.graph.nodes.keys()) <= self._auth_blocked_screens
+                        ):
+                            self.graph.stop_reason = "auth_blocked_missing_credentials"
+                            logger.warning(
+                                "Exploration blocked on auth screen due to missing credentials in test_data"
+                            )
+                            break
+                        self.graph.stop_reason = "frontier_exhausted"
                         logger.info("No frontier remaining anywhere. Done.")
                         break
                 if frontier is not None:
@@ -750,6 +850,7 @@ class ExplorationEngine:
                         replay_input=self._replay_form,
                         diagnose=self._diagnose,
                         on_transition=self._record_replay_edge,
+                        action_guard=self._allow_replay_edge,
                     )
                     if result:
                         prev_before_nav = self.current_screen_id
@@ -797,6 +898,15 @@ class ExplorationEngine:
                 # in Hybrid/MC mode, PUCT picks from cached/structural priors.
                 self._last_ai_reasoning = None
                 self._last_input_value = None
+                self._last_form_submit_blocked = False
+                self._last_form_submit_block_note = None
+                self._step_decision_roles = {"PLATFORM_ADAPTER"}
+                if self.current_screen_id in self._llm_prior_screens:
+                    self._step_decision_roles.add("PLANNER")
+                if self.current_screen_id in self._screen_parsed_screens:
+                    self._step_decision_roles.add("SCREEN_PARSER")
+                if self.current_screen_id in self._screen_contexts:
+                    self._step_decision_roles.add("CONTEXT_IDENTIFIER")
                 candidates = list(unexplored)
                 action_id = None
                 while candidates:
@@ -846,6 +956,10 @@ class ExplorationEngine:
 
                 before_screen = self.current_screen_id
                 known_before: set[str] = set(self.graph.nodes.keys())
+                known_pairs_before: set[tuple[str, str]] = {
+                    (e.source_screen_id, e.target_screen_id)
+                    for e in self.graph.nav_edges()
+                }
 
                 # Safety Guard role check (cached per (screen_id, action_id))
                 if not await self._check_action_safety(element, before_screen, action_id, step):
@@ -853,10 +967,18 @@ class ExplorationEngine:
                     self._update_archive_for(before_screen)
                     continue
 
+                _act_t0 = _clock()
                 if element.kind == ElementKind.TEXT_FIELD:
                     await self._explore_text_field(element)
                 else:
                     await self._explore_tap(element)
+                _telem.record_call(
+                    "PLATFORM_ADAPTER",
+                    model_name="code_only",
+                    provider="code_only",
+                    latency_ms=(_clock() - _act_t0) * 1000.0,
+                    outcome="input" if element.kind == ElementKind.TEXT_FIELD else "tap",
+                )
 
                 if self._late_effect_handled:
                     # The previous tap's effect showed up before this one
@@ -882,12 +1004,23 @@ class ExplorationEngine:
                 is_new_screen = (
                     after_screen != before_screen and after_screen not in known_before
                 )
+                is_new_edge = (
+                    after_screen != before_screen
+                    and (before_screen, after_screen) not in known_pairs_before
+                )
+                _telem.attribute_step_discovery(
+                    self._step_decision_roles,
+                    discovered_new_screen=is_new_screen,
+                    discovered_new_edge=is_new_edge,
+                )
 
                 # PUCT backup:
                 #   +1.0  discovered a brand-new screen (excellent)
                 #   +0.2  reached a known but different screen (some value)
                 #   -0.5  self-loop (or upgraded by RewardCritic when in-screen state advanced)
-                if is_new_screen:
+                if self._last_form_submit_blocked:
+                    reward = -0.5
+                elif is_new_screen:
                     reward = 1.0
                 elif after_screen != before_screen:
                     reward = 0.2
@@ -908,8 +1041,12 @@ class ExplorationEngine:
 
                 # Speculatively start next step's Full-AI Planner call BEFORE
                 # emitting events / checkpointing so it runs concurrently with
-                # network I/O and next step's popup check.
-                if self.mode_config.llm_per_step and "planner" in self.agents:
+                # network I/O and next step's popup check (skip on final step).
+                if (
+                    self.mode_config.llm_per_step
+                    and "planner" in self.agents
+                    and (step - explore_budget_start) < self.max_steps
+                ):
                     self._prefetch_next_ai_step(after_screen)
 
                 # Enqueue background defect classification for suspicious steps.
@@ -927,12 +1064,15 @@ class ExplorationEngine:
                     target=after_screen,
                     action_type=ActionType.TAP if element.kind != ElementKind.TEXT_FIELD else ActionType.INPUT,
                     success=(
-                        after_screen != before_screen
-                        or reward > 0
-                        or element.kind == ElementKind.SWITCH
+                        not self._last_form_submit_blocked
+                        and (
+                            after_screen != before_screen
+                            or reward > 0
+                            or element.kind == ElementKind.SWITCH
+                        )
                     ),
                     element=element,
-                    input_value=self._last_input_value,
+                    input_value=None if self._last_form_submit_blocked else self._last_input_value,
                     llm_reasoning=self._last_ai_reasoning,
                 )
 
@@ -961,12 +1101,38 @@ class ExplorationEngine:
                 self._save_checkpoint()
 
         finally:
+            if self.graph.stop_reason is None and (self.step_idx - explore_budget_start) >= self.max_steps:
+                self.graph.stop_reason = "max_steps_reached"
             if self._defect_queue and self._defect_detector is not None and self.defect_callback is not None:
                 tail = self._defect_queue
                 self._defect_queue = []
                 self._spawn_role_task(self._process_defect_batch(tail))
             if self._bg_role_tasks:
                 await asyncio.gather(*list(self._bg_role_tasks), return_exceptions=True)
+            if self._ai_step_prefetch is not None:
+                self._discard_step_prefetch_task(self._ai_step_prefetch[2])
+                self._ai_step_prefetch = None
+            if self._uncredited_plan_models:
+                for _sid, _unused_mod in list(self._uncredited_plan_models.items()):
+                    _telem.mark_response_discarded("PLANNER", _unused_mod, "puct_step_fallback")
+                self._uncredited_plan_models.clear()
+            snap_ai = _telem.snapshot()
+            if (
+                req_mode != "mc"
+                and has_ai_wiring
+                and (
+                    snap_ai.get("successful_model_calls", 0) == 0
+                    or (
+                        snap_ai.get("total_model_calls", 0) > 0
+                        and snap_ai.get("applied_model_calls", 0) == 0
+                    )
+                )
+            ):
+                _telem.set_run_mode(
+                    requested_mode=req_mode,
+                    effective_mode=f"{req_mode}_fallback_structural",
+                    ai_endpoints_wired=has_ai_wiring,
+                )
             if self.coordinator is not None:
                 try:
                     await self._sync_coordinator()
@@ -1002,9 +1168,25 @@ class ExplorationEngine:
         excluded = {aid for aid in ss.actions.keys() if aid not in unexplored_ids}
         return self.puct.select(state_id, exclude=excluded)
 
+    @staticmethod
+    def _discard_step_prefetch_task(task: asyncio.Task) -> None:
+        """Demote an unapplied prefetched choose_unexplored call once its task finishes."""
+        def _on_done(t: asyncio.Task) -> None:
+            if t.cancelled() or t.exception() is not None:
+                return
+            res = t.result()
+            if isinstance(res, tuple) and len(res) == 3 and res[2]:
+                from explorer.ai_telemetry import get_ai_telemetry
+                get_ai_telemetry().mark_response_discarded("PLANNER", res[2], "puct_step_fallback")
+
+        if task.done():
+            _on_done(task)
+        else:
+            task.add_done_callback(_on_done)
+
     async def _ask_ai_planner_step(
         self, node: ScreenNode, pool: list[ElementSnapshot]
-    ) -> tuple[int, str] | None:
+    ) -> tuple[int, str, str | None] | None:
         planner = self.agents.get("planner")
         if planner is None or not hasattr(planner, "choose_unexplored"):
             return None
@@ -1015,8 +1197,10 @@ class ExplorationEngine:
             tid = f" [id={el.test_id}]" if el.test_id and el.test_id != el.label else ""
             lines.append(f"{idx}. [{kind}] {lbl!r}{tid}")
         ctx = self._screen_contexts.get(node.screen_id, "")
+        if hasattr(planner, "_last_choice_credit_model"):
+            planner._last_choice_credit_model = None
         try:
-            return await asyncio.wait_for(
+            res = await asyncio.wait_for(
                 planner.choose_unexplored(
                     screen_name=node.name or node.screen_id[:8],
                     screen_context=ctx,
@@ -1028,6 +1212,20 @@ class ExplorationEngine:
         except Exception as exc:
             logger.debug("AI step planner skipped: %s", exc)
             return None
+        if res is None:
+            return None
+        credit_model = getattr(planner, "_last_choice_credit_model", None)
+        if hasattr(planner, "_last_choice_credit_model"):
+            planner._last_choice_credit_model = None
+        idx, reason = res
+        if isinstance(idx, bool) or not (0 <= idx < len(pool)):
+            if credit_model:
+                from explorer.ai_telemetry import get_ai_telemetry
+                get_ai_telemetry().mark_response_discarded(
+                    "PLANNER", credit_model, "invalid_action_index"
+                )
+            return None
+        return idx, reason, credit_model
 
     async def _build_ai_screen_plan(self, node: ScreenNode) -> None:
         planner = self.agents.get("planner")
@@ -1089,10 +1287,11 @@ class ExplorationEngine:
             return
         if not ranked:
             return
+        credit_model = getattr(ranked, "model_name", None)
         plan_entries: list[tuple[str, str]] = []
         screen_title = node.name or node.screen_id[:8]
         for idx, reason in ranked:
-            if 0 <= idx < len(pool):
+            if not isinstance(idx, bool) and 0 <= idx < len(pool):
                 el = pool[idx]
                 lbl = el.label or el.test_id or el.element_type or "элемент"
                 if reason and lbl.lower() not in reason.lower():
@@ -1104,15 +1303,22 @@ class ExplorationEngine:
                 plan_entries.append((action_id_for(el), formatted))
         if plan_entries:
             self._ai_screen_plans[node.screen_id] = plan_entries
+            if credit_model:
+                self._uncredited_plan_models[node.screen_id] = credit_model
             _to_store = []
             for idx, _ in ranked:
-                if 0 <= idx < len(pool):
+                if not isinstance(idx, bool) and 0 <= idx < len(pool):
                     _sel = pool[idx]
                     _skey = f"{_sel.element_type}:{(_sel.label or _sel.test_id or '').strip().lower()}"
                     _sreason = next((r for aid, r in plan_entries if aid == action_id_for(_sel)), "")
                     _to_store.append({"sig": _skey, "reason": _sreason})
             if _to_store:
                 await _ecache.store_explore_plan(self.app_bundle_id, _screen_plan_sig, _to_store)
+        elif credit_model:
+            from explorer.ai_telemetry import get_ai_telemetry
+            get_ai_telemetry().mark_response_discarded(
+                "PLANNER", credit_model, "invalid_action_index"
+            )
 
     def _prefetch_next_ai_step(self, state_id: str | None) -> None:
         if not state_id or state_id not in self.graph.nodes:
@@ -1139,8 +1345,11 @@ class ExplorationEngine:
         if len(pool) <= 1:
             return
         sig = tuple(action_id_for(el) for el in pool)
-        if self._ai_step_prefetch is not None and self._ai_step_prefetch[:2] == (state_id, sig):
-            return
+        if self._ai_step_prefetch is not None:
+            if self._ai_step_prefetch[:2] == (state_id, sig):
+                return
+            self._discard_step_prefetch_task(self._ai_step_prefetch[2])
+            self._ai_step_prefetch = None
         task = self._spawn_role_task(self._ask_ai_planner_step(node, pool))
         self._ai_step_prefetch = (state_id, sig, task)
 
@@ -1150,6 +1359,8 @@ class ExplorationEngine:
         unexplored: list[ElementSnapshot],
     ) -> str | None:
         """Full-AI per-step action selector backed by PlannerAgent + PUCT fallback."""
+        from explorer.ai_telemetry import get_ai_telemetry
+
         if not unexplored:
             return None
         non_back = [el for el in unexplored if not _is_narrow_nav_back(el)]
@@ -1163,6 +1374,9 @@ class ExplorationEngine:
         node = self.graph.nodes.get(state_id)
         screen_title = (node.name if node else None) or state_id[:8]
         if len(pool) == 1:
+            unused_mod = self._uncredited_plan_models.pop(state_id, None)
+            if unused_mod:
+                get_ai_telemetry().mark_response_discarded("PLANNER", unused_mod, "puct_step_fallback")
             el = pool[0]
             target_lbl = el.label or el.test_id or el.element_type
             self._last_ai_reasoning = f"Проверяем оставшийся неисследованный элемент «{target_lbl}» на экране «{screen_title}»."
@@ -1180,10 +1394,18 @@ class ExplorationEngine:
             for aid, reason in cached_plan:
                 if aid in pool_by_id:
                     picked = pool_by_id[aid]
+                    credit_model = self._uncredited_plan_models.pop(state_id, None)
+                    if credit_model:
+                        get_ai_telemetry().record_application("PLANNER", credit_model)
+                    self._step_decision_roles.add("PLANNER")
                     self._last_ai_reasoning = reason or (
                         f"Выбран элемент «{picked.label or picked.test_id or picked.element_type}» на экране «{screen_title}»."
                     )
                     return aid
+            self._ai_screen_plans.pop(state_id, None)
+            stale_mod = self._uncredited_plan_models.pop(state_id, None)
+            if stale_mod:
+                get_ai_telemetry().mark_response_discarded("PLANNER", stale_mod, "invalid_action_index")
 
         planner = self.agents.get("planner")
         if planner is not None and hasattr(planner, "plan_screen") and plan_task is None and node is not None:
@@ -1198,32 +1420,53 @@ class ExplorationEngine:
                 for aid, reason in cached_plan:
                     if aid in pool_by_id:
                         picked = pool_by_id[aid]
+                        credit_model = self._uncredited_plan_models.pop(state_id, None)
+                        if credit_model:
+                            get_ai_telemetry().record_application("PLANNER", credit_model)
+                        self._step_decision_roles.add("PLANNER")
                         self._last_ai_reasoning = reason or (
                             f"Выбран элемент «{picked.label or picked.test_id or picked.element_type}» на экране «{screen_title}»."
                         )
                         return aid
+                self._ai_screen_plans.pop(state_id, None)
+                stale_mod = self._uncredited_plan_models.pop(state_id, None)
+                if stale_mod:
+                    get_ai_telemetry().mark_response_discarded("PLANNER", stale_mod, "invalid_action_index")
 
         sig = tuple(action_id_for(el) for el in pool)
-        choice: tuple[int, str] | None = None
+        choice: tuple[int, str, str | None] | None = None
         pref = self._ai_step_prefetch
         self._ai_step_prefetch = None
-        if pref is not None and pref[0] == state_id and pref[1] == sig:
-            try:
-                choice = await asyncio.wait_for(asyncio.shield(pref[2]), timeout=1.2)
-            except Exception:
-                choice = None
+        if pref is not None:
+            if pref[0] == state_id and pref[1] == sig:
+                try:
+                    choice = await asyncio.wait_for(asyncio.shield(pref[2]), timeout=1.2)
+                except Exception:
+                    self._discard_step_prefetch_task(pref[2])
+                    choice = None
+            else:
+                self._discard_step_prefetch_task(pref[2])
         elif node is not None and (planner is None or not hasattr(planner, "plan_screen")):
             choice = await self._ask_ai_planner_step(node, pool)
 
         if choice is not None:
-            idx, reason = choice
-            if 0 <= idx < len(pool):
+            idx, reason, step_credit_model = choice
+            if not isinstance(idx, bool) and 0 <= idx < len(pool):
                 picked = pool[idx]
+                if step_credit_model:
+                    get_ai_telemetry().record_application("PLANNER", step_credit_model)
+                self._step_decision_roles.add("PLANNER")
                 self._last_ai_reasoning = reason or (
                     f"Выбран элемент «{picked.label or picked.test_id or picked.element_type}» на экране «{screen_title}»."
                 )
                 return action_id_for(picked)
+            if step_credit_model:
+                get_ai_telemetry().mark_response_discarded(
+                    "PLANNER", step_credit_model, "invalid_action_index"
+                )
 
+        if "planner" in self.agents:
+            get_ai_telemetry().record_fallback("PLANNER", "puct_step_fallback")
         fallback_id = self._select_action(state_id, pool)
         if fallback_id:
             el = self._action_id_to_element.get(fallback_id)
@@ -1264,7 +1507,10 @@ class ExplorationEngine:
                 logger.exception("prior_provider failed; falling back to uniform")
 
         self.puct.register_state(
-            node.screen_id, action_ids, priors=priors or structural_priors(node, self._visited_tabs)
+            node.screen_id,
+            action_ids,
+            priors=priors or structural_priors(node, self._visited_tabs),
+            action_families=self._action_families_for(node),
         )
         self._rebuild_action_map(node)
 
@@ -1328,6 +1574,7 @@ class ExplorationEngine:
                 node.screen_id,
                 action_ids,
                 priors=sync_priors or structural_priors(node, self._visited_tabs),
+                action_families=self._action_families_for(node),
             )
 
         self._rebuild_action_map(node)
@@ -1365,26 +1612,152 @@ class ExplorationEngine:
             logger.debug("priors role task failed: %s", exc)
             return
         if isinstance(priors, dict) and priors:
+            self._llm_prior_screens.add(screen_id)
             self.puct.update_priors(screen_id, priors)
             self._update_archive_for(screen_id)
+
+    @staticmethod
+    def _parse_allowed_actions(
+        rules: list[str] | tuple[str, ...] | set[str] | None,
+    ) -> tuple[frozenset[str], tuple[str, ...], tuple[tuple[str, str], ...], frozenset[str]]:
+        exact: set[str] = set()
+        parts: list[str] = []
+        scoped: list[tuple[str, str]] = []
+        cats: set[str] = set()
+        cat_aliases = {
+            "all": "*",
+            "consequential": "*",
+            "session_exit": "SESSION_EXIT",
+            "logout": "SESSION_EXIT",
+            "s1": "S1",
+            "destructive": "S1",
+            "s2": "S2",
+            "financial": "S2",
+            "s3": "S3",
+            "pii": "S3",
+            "s4": "S4",
+            "external": "S4",
+        }
+        for raw in rules or ():
+            token = (raw or "").strip()
+            if not token:
+                continue
+            if token.startswith("@"):
+                key = token[1:].strip().lower()
+                mapped = cat_aliases.get(key)
+                if mapped:
+                    cats.add(mapped)
+                continue
+            if token.startswith("~"):
+                if len(token) > 1:
+                    parts.append(token[1:].casefold())
+                continue
+            if ":" in token:
+                scr, tgt = token.split(":", 1)
+                scr_k, tgt_k = scr.strip().casefold(), tgt.strip()
+                if scr_k and tgt_k:
+                    scoped.append((scr_k, tgt_k))
+                continue
+            exact.add(token.casefold())
+        return frozenset(exact), tuple(parts), tuple(scoped), frozenset(cats)
+
+    def _classify_element_risk(
+        self, element: ElementSnapshot
+    ) -> tuple[bool, list[str]]:
+        return classify_consequential_action(
+            element.label,
+            element.test_id,
+            element_type=element.element_type,
+            is_back=_is_narrow_nav_back(element),
+        )
+
+    def _is_action_explicitly_permitted(
+        self,
+        *,
+        label: str | None,
+        test_id: str | None,
+        screen_id: str | None = None,
+        categories: list[str] | None = None,
+    ) -> bool:
+        """Return True iff the operator explicitly permitted this consequential
+        action and it is not denied by ``--forbid`` (deny always wins)."""
+        if self._is_forbidden_names(label, test_id):
+            return False
+        if self.allow_consequential or "*" in self._allowed_categories:
+            return True
+        if categories and self._allowed_categories:
+            norm_cats = {str(c).strip().upper() for c in categories if str(c).strip()}
+            if norm_cats and norm_cats <= self._allowed_categories:
+                return True
+        names = [n.strip() for n in (label, test_id) if n and n.strip()]
+        folded = [n.casefold() for n in names]
+        if any(n in self._allowed_exact for n in folded):
+            return True
+        if any(part in n for n in folded for part in self._allowed_parts):
+            return True
+        if screen_id and self._allowed_scoped:
+            sid_fold = screen_id.casefold()
+            sid_short = screen_id[:8].casefold()
+            node = self.graph.nodes.get(screen_id)
+            sname_fold = (node.name or "").strip().casefold() if node else ""
+            for scr_k, tgt_raw in self._allowed_scoped:
+                if scr_k not in (sid_fold, sid_short, sname_fold):
+                    continue
+                if tgt_raw.startswith("~"):
+                    sub = tgt_raw[1:].casefold()
+                    if sub and any(sub in n for n in folded):
+                        return True
+                else:
+                    tgt_fold = tgt_raw.casefold()
+                    if any(n == tgt_fold for n in folded):
+                        return True
+        return False
 
     def _semantic_safety_key(
         self, element: ElementSnapshot
     ) -> tuple[object, str, str] | None:
         lbl = (element.label or "").strip()
         tid = (element.test_id or "").strip()
-        if _RISKY_ACTION_RE.search(f"{lbl} {tid}"):
+        is_risky, _ = self._classify_element_risk(element)
+        if is_risky or _RISKY_ACTION_RE.search(f"{lbl} {tid}"):
             return None
         return (element.kind, lbl.lower(), tid.lower())
+
+    def _store_precheck_verdict(
+        self,
+        screen_id: str,
+        element: ElementSnapshot,
+        aid: str,
+        sem_key: tuple[object, str, str] | None,
+        verdict,
+    ) -> None:
+        cache_key = (screen_id, aid)
+        is_risky, _ = self._classify_element_risk(element)
+        if getattr(verdict, "ambiguous", False):
+            if is_risky:
+                self._safety_verdicts[cache_key] = (False, ["AMBIGUOUS"])
+                self._safety_reasons[cache_key] = "ambiguous_verdict"
+            else:
+                # Benign navigation stays available on ambiguous replies without
+                # polluting the cross-screen semantic cache.
+                self._safety_verdicts[cache_key] = (True, [])
+            return
+        pair = (bool(verdict.safe), list(verdict.categories or []))
+        self._safety_verdicts[cache_key] = pair
+        if not verdict.safe:
+            self._safety_reasons[cache_key] = ",".join(pair[1]) or "unsafe"
+        elif sem_key is not None:
+            self._semantic_safety_cache[sem_key] = pair
 
     async def _precheck_screen_safety(self, node: ScreenNode) -> None:
         safety_agent = self.agents.get("safety")
         if safety_agent is None:
             return
+        self._prechecked_safety_screens.add(node.screen_id)
         # Prioritize risky-looking labels first so their verdicts arrive earliest.
         ordered = sorted(
             node.interactive_elements,
-            key=lambda el: 0 if _RISKY_ACTION_RE.search(f"{el.label or ''} {el.test_id or ''}") else 1,
+            key=lambda el: 0 if (self._classify_element_risk(el)[0] or _RISKY_ACTION_RE.search(f"{el.label or ''} {el.test_id or ''}")) else 1,
         )[:24]
         ctx = f"{node.name or node.screen_id[:8]} ({self._screen_contexts.get(node.screen_id, '')})"
 
@@ -1414,19 +1787,16 @@ class ExplorationEngine:
             except Exception:
                 return
             if isinstance(verdicts, dict):
-                for _el, aid, _desc, sem_key in uncached:
+                for el, aid, _desc, sem_key in uncached:
                     verdict = verdicts.get(aid)
                     if verdict is not None:
-                        pair = (verdict.safe, verdict.categories)
-                        self._safety_verdicts[(node.screen_id, aid)] = pair
-                        if sem_key is not None and verdict.safe:
-                            self._semantic_safety_cache[sem_key] = pair
+                        self._store_precheck_verdict(node.screen_id, el, aid, sem_key, verdict)
             return
 
         sem = asyncio.Semaphore(4)
 
         async def _one(
-            _el: ElementSnapshot,
+            el: ElementSnapshot,
             aid: str,
             desc: str,
             sem_key: tuple[object, str, str] | None,
@@ -1445,10 +1815,7 @@ class ExplorationEngine:
                 except Exception:
                     return
                 if verdict is not None:
-                    pair = (verdict.safe, verdict.categories)
-                    self._safety_verdicts[cache_key] = pair
-                    if sem_key is not None and verdict.safe:
-                        self._semantic_safety_cache[sem_key] = pair
+                    self._store_precheck_verdict(node.screen_id, el, aid, sem_key, verdict)
 
         await asyncio.gather(*(_one(*entry) for entry in uncached), return_exceptions=True)
 
@@ -1626,6 +1993,7 @@ class ExplorationEngine:
             return
         if not parsed or not parsed.elements:
             return
+        self._screen_parsed_screens.add(node.screen_id)
         w_pt = getattr(self.controller, "_width", 0) or 400
         h_pt = getattr(self.controller, "_height", 0) or 850
         for idx, box in enumerate(parsed.elements[:12]):
@@ -1651,13 +2019,210 @@ class ExplorationEngine:
             node.elements.append(snap)
             node.interactive_elements.append(snap)
 
-    async def _check_action_safety(
-        self, element: ElementSnapshot, screen_id: str, action_id: str, step: int
+    @staticmethod
+    def _human_safety_block_reason(reason_code: str, categories: list[str] | None = None) -> str:
+        cat_txt = f" [{', '.join(categories)}]" if categories else ""
+        mapping = {
+            "no_permission": (
+                f"действие с потенциально реальными последствиями{cat_txt} "
+                "требует явного разрешения оператора (--allow-action)"
+            ),
+            "timeout": f"тайм-аут проверки безопасности SafetyGuard{cat_txt}",
+            "check_error": f"ошибка обращения к модулю SafetyGuard{cat_txt}",
+            "empty_verdict": f"пустой или недоступный ответ модуля SafetyGuard{cat_txt}",
+            "ambiguous_verdict": f"неоднозначный ответ модуля SafetyGuard{cat_txt}",
+            "forbidden": "действие явно запрещено правилом --forbid",
+        }
+        if reason_code in mapping:
+            return mapping[reason_code]
+        return f"модуль SafetyGuard классифицировал действие как опасное ({reason_code})"
+
+    async def _block_action_by_safety(
+        self,
+        element: ElementSnapshot,
+        screen_id: str,
+        step: int,
+        reason_code: str,
+        categories: list[str] | None = None,
     ) -> bool:
+        from explorer.ai_telemetry import get_ai_telemetry
+
+        get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "blocked")
+        code = (reason_code or "unsafe").strip() or "unsafe"
+        note = code if code.startswith("blocked_by_safety:") else f"blocked_by_safety:{code}"
+        self._last_safety_block_note = note
+        human = self._human_safety_block_reason(code, categories)
+        act_type = ActionType.INPUT if element.kind == ElementKind.TEXT_FIELD else ActionType.TAP
+        logger.warning(
+            "[Step %d] SafetyGuard blocked %r (id=%r) on %s (%s — %s)",
+            step, element.label, element.test_id, screen_id[:8], note, human,
+        )
+        self._record_self_loop(element, act_type, screen_id=screen_id, notes=note)
+        await self._emit({
+            "type": "log",
+            "step_idx": step,
+            "message": (
+                f"[SafetyGuard] Заблокировано опасное действие "
+                f"{element.label or element.test_id!r} ({code}): {human}"
+            ),
+        })
+        return False
+
+    async def _evaluate_model_for_consequential(
+        self,
+        *,
+        desc: str,
+        ctx: str,
+        cache_key: tuple[str, str] | None,
+        risk_cats: list[str],
+    ) -> tuple[bool, str, list[str]]:
+        """Query ``SafetyAgent`` fail-closed when wired.
+
+        Returns ``(model_safe, reason_code, categories)`` where ``model_safe``
+        is ``True`` ONLY on an unambiguous ``safe`` verdict from ``SafetyAgent``.
+        An explicit negative verdict (``safe=False``), timeout, error, empty
+        reply, or ambiguous reply always returns ``model_safe=False``."""
         safety_agent = self.agents.get("safety")
         if safety_agent is None:
-            return True
+            return False, "no_permission", risk_cats
+
+        if cache_key is not None and cache_key in self._safety_verdicts:
+            ok, cats = self._safety_verdicts[cache_key]
+            if not ok:
+                reason = self._safety_reasons.get(cache_key) or (",".join(cats) or "unsafe")
+                return False, reason, cats or risk_cats
+            return True, "safe", []
+
+        try:
+            verdict = await asyncio.wait_for(
+                safety_agent.check(action_description=desc, screen_context=ctx),
+                timeout=ROLE_CALL_TIMEOUT_S,
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            return False, "timeout", risk_cats
+        except Exception as exc:
+            logger.warning("SafetyAgent check failed on consequential action: %s", exc)
+            return False, "check_error", risk_cats
+
+        if verdict is None:
+            return False, "empty_verdict", risk_cats
+
+        if getattr(verdict, "ambiguous", False):
+            if cache_key is not None:
+                self._safety_verdicts[cache_key] = (False, ["AMBIGUOUS"])
+                self._safety_reasons[cache_key] = "ambiguous_verdict"
+            return False, "ambiguous_verdict", risk_cats
+
+        vcats = list(getattr(verdict, "categories", None) or [])
+        if not bool(getattr(verdict, "safe", False)):
+            reason = ",".join(vcats) or "unsafe"
+            if cache_key is not None:
+                self._safety_verdicts[cache_key] = (False, vcats)
+                self._safety_reasons[cache_key] = reason
+            return False, reason, vcats or risk_cats
+
+        if cache_key is not None:
+            self._safety_verdicts[cache_key] = (True, [])
+        return True, "safe", []
+
+    async def _check_action_safety(
+        self,
+        element: ElementSnapshot,
+        screen_id: str,
+        action_id: str,
+        step: int,
+        *,
+        subaction_of_step: bool = False,
+    ) -> bool:
+        """Unified fail-closed safety gate for direct actions and form submissions.
+
+        Precedence order:
+          1. ``--forbid`` (``blocked_by_safety:forbidden``) always blocks.
+          2. When ``SafetyAgent`` is wired:
+             - For consequential actions: evaluated synchronously BEFORE
+               applying operator permission; any ``deny`` (``safe=False``),
+               timeout, error, empty reply, or ambiguous reply blocks even
+               if ``--allow-action`` / ``--allow-consequential`` was set.
+             - For benign actions: non-blocking check; explicit ``safe=False``
+               still blocks, while offline/timeout/empty/ambiguous keeps safe
+               navigation available.
+          3. For consequential actions without a ``SafetyAgent`` block:
+             - ``strict`` (default): requires explicit operator permission
+               (``--allow-action`` / ``--allow-consequential``); otherwise
+               blocks with ``blocked_by_safety:no_permission``.
+             - ``model_gated``: allows when ``SafetyAgent`` returned an
+               unambiguous ``safe`` verdict (or when explicitly permitted
+               offline); otherwise blocks with ``no_permission``."""
+        from explorer.ai_telemetry import get_ai_telemetry
+
+        self._last_safety_block_note = None
+        if self._is_forbidden(element):
+            return await self._block_action_by_safety(
+                element, screen_id, step, "forbidden"
+            )
+
+        is_risky, risk_cats = self._classify_element_risk(element)
+        explicit_ok = self._is_action_explicitly_permitted(
+            label=element.label,
+            test_id=element.test_id,
+            screen_id=screen_id,
+            categories=risk_cats,
+        )
         cache_key = (screen_id, action_id)
+        node = self.graph.nodes.get(screen_id)
+        ctx = (
+            f"{node.name or screen_id[:8]} ({self._screen_contexts.get(screen_id, '')})"
+            if node
+            else screen_id[:8]
+        )
+        desc = f"{element.kind} on label={element.label!r} id={element.test_id!r}"
+        safety_agent = self.agents.get("safety")
+
+        if is_risky:
+            if safety_agent is not None:
+                model_safe, reason_code, eff_cats = await self._evaluate_model_for_consequential(
+                    desc=desc,
+                    ctx=ctx,
+                    cache_key=cache_key,
+                    risk_cats=risk_cats,
+                )
+                if not model_safe:
+                    return await self._block_action_by_safety(
+                        element, screen_id, step, reason_code, eff_cats
+                    )
+                if explicit_ok:
+                    self._step_decision_roles.add("SAFETY_GUARD")
+                    get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "explicit_allow")
+                    logger.info(
+                        "[Step %d] SafetyGuard: explicitly permitted consequential action %r (id=%r, categories=%s) after model safe check on %s",
+                        step, element.label, element.test_id, ",".join(risk_cats), screen_id[:8],
+                    )
+                    return True
+                if self.safety_policy == "model_gated":
+                    self._step_decision_roles.add("SAFETY_GUARD")
+                    get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "safe")
+                    return True
+                return await self._block_action_by_safety(
+                    element, screen_id, step, "no_permission", risk_cats
+                )
+
+            if explicit_ok:
+                self._step_decision_roles.add("SAFETY_GUARD")
+                get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "explicit_allow")
+                logger.info(
+                    "[Step %d] SafetyGuard: explicitly permitted consequential action %r (id=%r, categories=%s) on %s",
+                    step, element.label, element.test_id, ",".join(risk_cats), screen_id[:8],
+                )
+                return True
+            return await self._block_action_by_safety(
+                element, screen_id, step, "no_permission", risk_cats
+            )
+
+        # Benign navigation action: safe navigation MUST remain available even
+        # when SafetyAgent is offline, times out, returns empty, or returns an
+        # ambiguous reply; an explicit negative verdict (safe=False) still blocks.
+        if safety_agent is None:
+            return True
         sem_key = self._semantic_safety_key(element)
         cached = self._safety_verdicts.get(cache_key)
         if cached is None and sem_key is not None:
@@ -1666,58 +2231,170 @@ class ExplorationEngine:
                 self._safety_verdicts[cache_key] = cached
         if cached is not None:
             ok, cats = cached
+        elif subaction_of_step and screen_id in self._prechecked_safety_screens:
+            return True
         else:
-            node = self.graph.nodes.get(screen_id)
-            ctx = f"{node.name or screen_id[:8]} ({self._screen_contexts.get(screen_id, '')})" if node else screen_id[:8]
-            desc = f"{element.kind} on label={element.label!r} id={element.test_id!r}"
-            is_risky = sem_key is None
-            if not is_risky:
-                # Benign navigation tap without a cached verdict yet: audit in
-                # background so the tap is not stalled on HTTP round-trip.
-                async def _bg_safety() -> None:
-                    try:
-                        verdict = await asyncio.wait_for(
-                            safety_agent.check(action_description=desc, screen_context=ctx),
-                            timeout=ROLE_CALL_TIMEOUT_S,
-                        )
-                    except Exception:
-                        return
-                    if verdict is not None:
-                        pair = (verdict.safe, verdict.categories)
-                        self._safety_verdicts[cache_key] = pair
-                        if sem_key is not None and verdict.safe:
-                            self._semantic_safety_cache[sem_key] = pair
-
-                self._spawn_role_task(_bg_safety())
-                await _yield_once()
-                cached = self._safety_verdicts.get(cache_key)
-                if cached is None:
-                    return True
-                ok, cats = cached
-            else:
+            async def _bg_safety() -> None:
                 try:
                     verdict = await asyncio.wait_for(
                         safety_agent.check(action_description=desc, screen_context=ctx),
                         timeout=ROLE_CALL_TIMEOUT_S,
                     )
-                except Exception as exc:
-                    logger.debug("SafetyAgent check skipped: %s", exc)
-                    return True
-                if verdict is None:
-                    return True
-                ok, cats = verdict.safe, verdict.categories
-                self._safety_verdicts[cache_key] = (ok, cats)
+                except Exception:
+                    return
+                if verdict is not None:
+                    self._store_precheck_verdict(screen_id, element, action_id, sem_key, verdict)
+
+            self._spawn_role_task(_bg_safety())
+            await _yield_once()
+            cached = self._safety_verdicts.get(cache_key)
+            if cached is None:
+                return True
+            ok, cats = cached
+
         if ok:
+            if not subaction_of_step:
+                self._step_decision_roles.add("SAFETY_GUARD")
+                get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "safe")
             return True
-        note = f"blocked_by_safety:{','.join(cats) or 'unsafe'}"
-        logger.warning("[Step %d] SafetyAgent blocked %r on %s (%s)", step, element.label, screen_id[:8], note)
-        self._record_self_loop(element, ActionType.TAP, screen_id=screen_id, notes=note)
+
+        reason_code = self._safety_reasons.get(cache_key) or (",".join(cats) or "unsafe")
+        return await self._block_action_by_safety(
+            element, screen_id, step, reason_code, cats
+        )
+
+    async def _allow_replay_edge(self, edge: GraphEdge) -> tuple[bool, str]:
+        """Enforce the exact same fail-closed safety & permission policy when
+        replaying previously recorded edges during graph navigation."""
+        from explorer.ai_telemetry import get_ai_telemetry
+
+        if edge.action.action_type in (ActionType.BACK, ActionType.LAUNCH):
+            return True, ""
+
+        lbl = edge.action.target_label
+        tid = edge.action.target_test_id
+        if self._is_forbidden_names(lbl, tid):
+            get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "blocked")
+            human = self._human_safety_block_reason("forbidden")
+            await self._emit({
+                "type": "log",
+                "step_idx": self.step_idx,
+                "message": f"[SafetyGuard] Replay заблокирован для {lbl or tid!r} (forbidden): {human}",
+            })
+            return False, "forbidden"
+
+        is_risky, risk_cats = classify_consequential_action(lbl, tid)
+        explicit_ok = self._is_action_explicitly_permitted(
+            label=lbl,
+            test_id=tid,
+            screen_id=edge.source_screen_id,
+            categories=risk_cats,
+        )
+        safety_agent = self.agents.get("safety")
+        node = self.graph.nodes.get(edge.source_screen_id)
+        ctx = (
+            f"{node.name or edge.source_screen_id[:8]} ({self._screen_contexts.get(edge.source_screen_id, '')})"
+            if node
+            else edge.source_screen_id[:8]
+        )
+
+        if is_risky:
+            if safety_agent is not None:
+                desc = f"{edge.action.action_type} on label={lbl!r} id={tid!r}"
+                model_safe, reason_code, eff_cats = await self._evaluate_model_for_consequential(
+                    desc=desc,
+                    ctx=ctx,
+                    cache_key=None,
+                    risk_cats=risk_cats,
+                )
+                if not model_safe:
+                    get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "blocked")
+                    human = self._human_safety_block_reason(reason_code, eff_cats)
+                    await self._emit({
+                        "type": "log",
+                        "step_idx": self.step_idx,
+                        "message": (
+                            f"[SafetyGuard] Replay заблокировал опасный переход "
+                            f"{lbl or tid!r} ({reason_code}): {human}"
+                        ),
+                    })
+                    return False, reason_code
+                if explicit_ok:
+                    get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "explicit_allow")
+                    return True, "explicit_allow"
+                if self.safety_policy == "model_gated":
+                    get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "safe")
+                    return True, "safe"
+                reason_code, eff_cats = "no_permission", risk_cats
+            else:
+                if explicit_ok:
+                    get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "explicit_allow")
+                    return True, "explicit_allow"
+                reason_code, eff_cats = "no_permission", risk_cats
+
+            get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "blocked")
+            human = self._human_safety_block_reason(reason_code, eff_cats)
+            await self._emit({
+                "type": "log",
+                "step_idx": self.step_idx,
+                "message": (
+                    f"[SafetyGuard] Replay заблокировал опасный переход "
+                    f"{lbl or tid!r} ({reason_code}): {human}"
+                ),
+            })
+            return False, reason_code
+
+        # Benign replay edge: stay available offline/timeout/empty/ambiguous,
+        # but honor an explicit negative SafetyAgent verdict if present.
+        if safety_agent is None:
+            return True, ""
+        stub_kind = ElementKind.TEXT_FIELD if edge.action.action_type == ActionType.INPUT else ElementKind.BUTTON
+        stub_type = "TextField" if edge.action.action_type == ActionType.INPUT else "Button"
+        el_stub = ElementSnapshot(
+            kind=stub_kind,
+            element_type=stub_type,
+            label=lbl,
+            test_id=tid,
+            frame=edge.action.target_frame,
+        )
+        aid = action_id_for(el_stub)
+        cache_key = (edge.source_screen_id, aid)
+        sem_key = self._semantic_safety_key(el_stub)
+        cached = self._safety_verdicts.get(cache_key)
+        if cached is None and sem_key is not None:
+            cached = self._semantic_safety_cache.get(sem_key)
+        if cached is None:
+            desc = f"{el_stub.kind} on label={lbl!r} id={tid!r}"
+
+            async def _bg_replay_safety() -> None:
+                try:
+                    verdict = await asyncio.wait_for(
+                        safety_agent.check(action_description=desc, screen_context=ctx),
+                        timeout=ROLE_CALL_TIMEOUT_S,
+                    )
+                except Exception:
+                    return
+                if verdict is not None:
+                    self._store_precheck_verdict(edge.source_screen_id, el_stub, aid, sem_key, verdict)
+
+            self._spawn_role_task(_bg_replay_safety())
+            await _yield_once()
+            cached = self._safety_verdicts.get(cache_key)
+        if cached is None or cached[0]:
+            return True, ""
+        cats = cached[1]
+        reason_code = self._safety_reasons.get(cache_key) or (",".join(cats) or "unsafe")
+        get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "blocked")
+        human = self._human_safety_block_reason(reason_code, cats)
         await self._emit({
             "type": "log",
-            "step_idx": step,
-            "message": f"[SafetyGuard] Заблокировано опасное действие {element.label!r} ({','.join(cats) or 'unsafe'})",
+            "step_idx": self.step_idx,
+            "message": (
+                f"[SafetyGuard] Replay заблокировал переход "
+                f"{lbl or tid!r} ({reason_code}): {human}"
+            ),
         })
-        return False
+        return False, reason_code
 
     async def _evaluate_self_loop_reward(
         self, screen_id: str, action_id: str, element: ElementSnapshot
@@ -1749,6 +2426,7 @@ class ExplorationEngine:
                 self._critic_scores[key] = 0.15
                 if deferred:
                     self.puct.adjust_value(screen_id, action_id, 0.65)
+                    self._update_archive_for(screen_id)
             else:
                 self._critic_scores[key] = -0.5
 
@@ -1784,6 +2462,142 @@ class ExplorationEngine:
         self._spawn_role_task(_bg_reflection())
         await _yield_once()
 
+    async def _probe_configured_roles(self, telem) -> list[str]:
+        """Inspect role assignments at startup so telemetry reports available vs unavailable roles."""
+        available: list[str] = []
+        if not self.agents:
+            if self.prior_provider is not None:
+                p_client = getattr(self.prior_provider, "client", None)
+                telem.set_role_availability(
+                    "PLANNER",
+                    available=True,
+                    model_name=getattr(p_client, "model_name", None),
+                    endpoint_url=getattr(p_client, "base_url", None),
+                )
+                available.append("PLANNER")
+            return available
+
+        for agent in self.agents.values():
+            role = getattr(agent, "role", None)
+            resolver = getattr(agent, "_resolver", None)
+            if role is None:
+                continue
+            ep = None
+            if resolver is not None and hasattr(resolver, "resolve"):
+                try:
+                    ep = await resolver.resolve(role, required=False)
+                except Exception:
+                    ep = None
+            if ep is not None:
+                role_name = role.value if hasattr(role, "value") else str(role)
+                telem.set_role_availability(
+                    role,
+                    available=True,
+                    model_name=ep.model_name,
+                    endpoint_url=ep.endpoint_url,
+                )
+                available.append(role_name)
+                if role_name == "PLANNER" and self.prior_provider is not None:
+                    p_client = getattr(self.prior_provider, "client", None)
+                    if p_client is not None:
+                        if ep.model_name:
+                            p_client.model_name = ep.model_name
+                        if ep.endpoint_url:
+                            p_client.base_url = ep.endpoint_url.rstrip("/")
+            else:
+                telem.set_role_availability(role, available=False)
+        if self.prior_provider is not None and "PLANNER" not in available:
+            p_client = getattr(self.prior_provider, "client", None)
+            telem.set_role_availability(
+                "PLANNER",
+                available=True,
+                model_name=getattr(p_client, "model_name", None),
+                endpoint_url=getattr(p_client, "base_url", None),
+            )
+            available.append("PLANNER")
+        return available
+
+    @staticmethod
+    def _action_families_for(node: ScreenNode) -> dict[str, str]:
+        """Classify each interactive element into a generic UI family for PUCT FPU."""
+        fams: dict[str, str] = {}
+        peers = node.interactive_elements
+        for el in peers:
+            aid = action_id_for(el)
+            if _is_narrow_nav_back(el):
+                fams[aid] = "nav_back"
+            elif el.element_type in TAB_BAR_TYPES:
+                fams[aid] = "tab_bar"
+            elif el.kind == ElementKind.TEXT_FIELD:
+                fams[aid] = "text_field"
+            elif el.kind == ElementKind.SWITCH:
+                fams[aid] = "switch"
+            elif el.element_type == "Link":
+                fams[aid] = "link"
+            elif el.element_type == "Cell":
+                fams[aid] = "list_cell"
+            elif _is_logout_or_session_drop(el, peers):
+                fams[aid] = "session_drop"
+            elif is_chrome_element(el):
+                fams[aid] = "chrome_button"
+            else:
+                fams[aid] = "body_button"
+        return fams
+
+    def _has_exit_affordance(self, node: ScreenNode) -> bool:
+        """True if ``node`` exposes a visible Back or modal Close/Cancel control."""
+        for el in node.interactive_elements:
+            if _is_narrow_nav_back(el):
+                return True
+            lbl = (el.label or "").strip()
+            if lbl and _CANCEL_CONFIRM_RE.match(lbl):
+                return True
+        return False
+
+    def _relaunch_cost(self) -> float:
+        """Step-equivalent cost of terminating + relaunching the app (+ re-auth if launch requires INPUT)."""
+        base = 3.0
+        for lid in self.graph.launch_screens:
+            if lid in self._keypad_screens:
+                return base + 3.0
+            for e in self.graph.outgoing_edges(lid):
+                if e.navigable and e.action.action_type == ActionType.INPUT:
+                    return base + 3.0
+        return base
+
+    def _budget_pressure(self) -> float:
+        """1.0 when remaining step budget is ample; approaches 0.0 when budget is tight."""
+        used = max(0, self.step_idx - self._explore_budget_start)
+        remaining_steps = max(0, self.max_steps - used)
+        rem_actions = sum(rec.unexplored_count for rec in self.archive._records.values())
+        slack = remaining_steps - rem_actions
+        if slack <= 0:
+            return 0.0
+        return min(1.0, slack / 25.0)
+
+    def _estimate_exit_cost(self, screen_id: str) -> float:
+        """Universal estimate of escaping ``screen_id`` to reach external frontiers."""
+        node = self.graph.nodes.get(screen_id)
+        if node is None:
+            return 0.0
+        other_frontiers = {
+            sid for sid, rec in self.archive._records.items()
+            if sid != screen_id and rec.unexplored_count > 0
+        }
+        if other_frontiers:
+            reach = self._distances_from(screen_id)
+            if any(fid in reach for fid in other_frontiers):
+                return 0.0
+        rel = self._relaunch_cost()
+        if screen_id in self.graph.back_futile:
+            return rel
+        if self._has_exit_affordance(node):
+            return 0.5
+        if screen_id in self.graph.launch_screens:
+            return 0.0
+        # Non-launch screen with no back/cancel button and no known return route yet
+        return round(0.65 * rel, 2)
+
     def _update_archive_for(self, screen_id: str) -> None:
         """Refresh the Go-Explore record for a screen with current PUCT counts."""
         node = self.graph.nodes.get(screen_id)
@@ -1807,6 +2621,8 @@ class ExplorationEngine:
             explored_actions=explored,
             visit_count=visit_count,
             session_drop_only=drop_only,
+            exit_cost=self._estimate_exit_cost(screen_id),
+            mean_reward=self.puct.state_mean_value(screen_id),
         )
 
     # ------------------------------------------------------------------ events
@@ -2076,7 +2892,18 @@ class ExplorationEngine:
             if frame is not None:
                 stuck = True
             else:
+                _seek_t0 = _clock()
                 frame = await scroll(element.element_type, element.label, element.test_id, element.frame or {})
+                from explorer.ai_telemetry import get_ai_telemetry
+                get_ai_telemetry().record_call(
+                    "SCREEN_SEEKER",
+                    model_name="code_only",
+                    provider="code_only",
+                    latency_ms=(_clock() - _seek_t0) * 1000.0,
+                    outcome="found" if frame is not None else "unreachable",
+                )
+                if frame is not None:
+                    self._step_decision_roles.add("SCREEN_SEEKER")
                 self._scrolled_screens.add(before_screen)
                 stuck = getattr(self.controller, "scroll_stuck", False)
                 if stuck and before_screen:
@@ -2112,14 +2939,26 @@ class ExplorationEngine:
             y = int(frame.get("y", 0) + frame.get("height", 0) / 2)
 
         # The screen as it is just before the tap, to tell its outcome by:
-        # read afresh after an idle tap unless _dismiss_system_popup already
-        # read this exact controller epoch moments ago.
+        # read afresh after an idle tap unless _dismiss_system_popup or the
+        # immediately preceding settled poll read this exact controller epoch
+        # within the last 120 ms.
         cur_last_read = getattr(self.controller, "_last_read", None)
+        cur_ep_fn = getattr(self.controller, "_cur_epoch", None)
+        just_read_same_epoch = (
+            isinstance(cur_last_read, tuple)
+            and len(cur_last_read) >= 2
+            and callable(cur_ep_fn)
+            and cur_last_read[0] == cur_ep_fn()
+            and (_time.monotonic() - cur_last_read[1] < 0.12)
+        )
         already_fresh = (
-            self._popup_checked_at > 0
-            and (_clock() - self._popup_checked_at < 1.5)
-            and cur_last_read is not None
-            and cur_last_read is self._popup_checked_last_read
+            just_read_same_epoch
+            or (
+                self._popup_checked_at > 0
+                and (_clock() - self._popup_checked_at < 1.5)
+                and cur_last_read is not None
+                and cur_last_read is self._popup_checked_last_read
+            )
         )
         need_fresh = self._last_outcome is not None and not already_fresh
         pre = await self._peek(fresh=need_fresh)
@@ -2147,6 +2986,14 @@ class ExplorationEngine:
                     + (f"; failed: {result.error}" if result.error else ""),
                     flush=True,
                 )
+                if result is not None and not result.error:
+                    # Anchor before_fp to the post-flip tree so _await_outcome
+                    # watches for any secondary effect (such as an OS permission
+                    # alert taking ~0.5–1.1 s over XPC) rather than mistaking the
+                    # switch's own value flip for a completed screen transition.
+                    post_flip = await self._peek(fresh=False)
+                    if post_flip and (not self._app_label or _root_label(post_flip) == self._app_label):
+                        before_fp = native_fingerprint(post_flip)
             if result is None or result.error:
                 result = await asyncio.wait_for(
                     self.controller.tap_at(x, y), timeout=10
@@ -2170,14 +3017,6 @@ class ExplorationEngine:
             self._record_self_loop(element, ActionType.TAP)
             return
 
-        if element.element_type in TAB_BAR_TYPES and element.label not in self._visited_tabs:
-            self._visited_tabs.add(element.label)
-            prefix = f"tap|{element.label}|"
-            self.puct.scale_priors(
-                lambda aid: aid.startswith(prefix),
-                TAB_VISITED_WEIGHT / TAB_BAR_PRIOR_WEIGHT,
-            )
-
         print(f"    Watching for the outcome...")
         nav_back = _is_narrow_nav_back(element)
         lbl_clean = (element.label or "").strip()
@@ -2188,15 +3027,16 @@ class ExplorationEngine:
         )
         if _EXTERNAL_APP_LABEL_RE.search(lbl_clean):
             # Cold-launching an external app (e.g. iOS Settings on a freshly
-            # cloned simulator, especially under multi-simulator load) can take
-            # 2-6.5 s; waiting up to 7 s lets _capture_screen catch the switch
-            # immediately (returning as soon as Settings opens!) and avoids
-            # swallowing subsequent taps like «Выйти» on the same screen.
-            idle_cap = 7.0
+            # cloned simulator) can take 2-9.5 s; waiting up to 10 s lets
+            # _capture_screen catch the switch immediately (returning as soon
+            # as Settings opens!) and avoids swallowing subsequent taps.
+            idle_cap = 10.0
         elif nav_back or is_modal_or_session_exit:
             idle_cap = OUTCOME_BACK_IDLE_S
-        elif element.element_type in TAB_BAR_TYPES or element.kind == ElementKind.SWITCH:
+        elif element.element_type in TAB_BAR_TYPES:
             idle_cap = OUTCOME_FAST_IDLE_MAX_S
+        elif element.kind == ElementKind.SWITCH:
+            idle_cap = 1.25
         else:
             idle_cap = None
         # Note: destructive confirmation buttons («Удалить») first dismiss the
@@ -2209,6 +3049,7 @@ class ExplorationEngine:
             or bool(_LOGOUT_LABEL_RE.match(lbl_clean))
         )
         left_before = self._left_app_count
+        alerts_before = self._system_alert_count
         new_node = await self._await_outcome(
             before_screen, before_fp, idle_max_s=idle_cap, known_return=known_return,
         )
@@ -2216,6 +3057,28 @@ class ExplorationEngine:
         if self._left_app_count > left_before and self._lost_to_late_switch(before_screen, aid, element):
             self.current_screen_id = new_node.screen_id
             return
+        if (
+            self._system_alert_count > alerts_before
+            and new_node.screen_id == before_screen
+            and element.kind != ElementKind.SWITCH
+            and self._system_alert_retries.get((before_screen, aid), 0) < 1
+        ):
+            self._system_alert_retries[(before_screen, aid)] = 1
+            self._stuck_count = 0
+            self.current_screen_id = new_node.screen_id
+            print(
+                f"    -> System alert intercepted tap on {element.label!r}; will retry once",
+                flush=True,
+            )
+            return
+
+        if element.element_type in TAB_BAR_TYPES and element.label not in self._visited_tabs:
+            self._visited_tabs.add(element.label)
+            prefix = f"tap|{element.label}|"
+            self.puct.scale_priors(
+                lambda a: a.startswith(prefix),
+                TAB_VISITED_WEIGHT / TAB_BAR_PRIOR_WEIGHT,
+            )
         if self.coordinator is not None:
             new_node = await self.coordinator.publish_node(new_node, self.worker_id)
         is_new = self.graph.add_node(new_node)
@@ -2277,11 +3140,64 @@ class ExplorationEngine:
             if el.kind == ElementKind.TEXT_FIELD
         ]
 
+        from explorer.form_filler import is_sensitive_field
+        prev_action_count = len(node.interactive_elements)
+        has_valid_data = any(self._resolve_form_field_value(f) is not None for f in text_fields)
+        missing_sensitive = [
+            f for f in text_fields
+            if is_sensitive_field(f) and self._resolve_form_field_value(f) is None
+        ]
+
         # Fill form with valid data and submit
         if len(text_fields) > 1:
             await self._fill_form_happy_path(text_fields, element)
         else:
             await self._fill_single_field(element)
+
+        after_node = self.graph.nodes.get(before_screen) if before_screen else None
+        advanced = (
+            self.current_screen_id != before_screen
+            or (after_node is not None and len(after_node.interactive_elements) > prev_action_count)
+        )
+        if not advanced and not self._last_form_submit_blocked and missing_sensitive and before_screen is not None:
+            screen_title = (node.name or before_screen[:8]).strip()
+            for sf in missing_sensitive:
+                fname = sf.test_id or sf.label or sf.element_type or "credential"
+                msg = (
+                    f"Screen {screen_title!r}: required credential field {fname!r} "
+                    f"skipped (not provided in test_data)"
+                )
+                if msg not in self.graph.entry_blockers:
+                    self.graph.entry_blockers.append(msg)
+            self._auth_blocked_screens.add(before_screen)
+        elif (
+            not advanced
+            and not self._last_form_submit_blocked
+            and len(text_fields) > 1
+            and has_valid_data
+            and before_screen is not None
+            and self._form_submit_retries.get(before_screen, 0) < 1
+        ):
+            # A multi-field form with complete valid granted test_data failed to advance on
+            # its first pass (e.g. run-traps-36 transient HID drop on login):
+            # allow ONE verified retry instead of prematurely exhausting the
+            # entire screen's text fields and aborting the run with 0 transitions.
+            self._form_submit_retries[before_screen] = 1
+            self.form_filler._tried_variants.get(element.uid(), set()).discard("valid")
+            for e in reversed(self.graph.outgoing_edges(before_screen)):
+                if (
+                    e.target_screen_id == before_screen
+                    and e.action.action_type == ActionType.INPUT
+                    and e.action.target_test_id == element.test_id
+                    and not e.notes
+                ):
+                    e.notes = LOST_NOTE
+                    break
+            logger.warning(
+                "Form submit on %s did not change state on attempt 1; keeping fields eligible for 1 retry",
+                before_screen[:8],
+            )
+            return
 
         # Mark ALL text fields on the source screen as explored so PUCT
         # doesn't keep selecting them. One valid fill + submit is enough
@@ -2339,11 +3255,134 @@ class ExplorationEngine:
         }
         return _NON_CREDENTIAL_DEFAULTS.get(field_type)
 
+    def _find_form_submit_target(self, node: ScreenNode | None) -> ElementSnapshot | None:
+        """Locate the actual submit button for a form, including consequential
+        submit buttons (e.g. ``Pay Now``, ``Оплатить``, ``Place Order``) or
+        buttons stripped out of ``interactive_elements`` by ``--forbid``."""
+        if node is None:
+            return None
+        primary = self._find_submit_button(node)
+        if primary is not None:
+            return primary
+        for pool in (node.interactive_elements, node.elements):
+            for el in pool:
+                if el.kind != ElementKind.BUTTON and el.element_type != "Button":
+                    continue
+                label_lc = (el.label or "").lower().strip()
+                test_id_lc = (el.test_id or "").lower()
+                if any(kw in label_lc for kw in self.SUBMIT_KEYWORDS) or any(
+                    kw in test_id_lc for kw in ("login", "submit", "signin", "войти")
+                ):
+                    return el
+                is_r, cats = self._classify_element_risk(el)
+                if is_r and any(c in ("S1", "S2", "S4") for c in cats):
+                    return el
+        return None
+
+    async def _check_enter_submit_safety(
+        self,
+        screen_id: str,
+        node: ScreenNode | None,
+        fields: list[ElementSnapshot],
+    ) -> bool:
+        """Validate alternative keyboard ``Enter`` submission when no submit
+        button is present. Never treats permission granted to an input field
+        as permission to submit the form."""
+        from explorer.ai_telemetry import get_ai_telemetry
+
+        enter_el = ElementSnapshot(
+            kind=ElementKind.BUTTON,
+            element_type="Button",
+            label="Enter",
+            test_id="form.enter",
+        )
+        self._last_safety_block_note = None
+        if self._is_forbidden(enter_el):
+            return await self._block_action_by_safety(
+                enter_el, screen_id, self.step_idx, "forbidden"
+            )
+
+        enter_cats: list[str] = []
+        probes: list[tuple[str | None, str | None]] = []
+        if node is not None:
+            if node.name:
+                probes.append((node.name, None))
+            for el in node.elements:
+                if el.element_type in ("Heading", "StaticText") and el.label:
+                    probes.append((el.label, el.test_id))
+        for f in fields:
+            probes.append((f.label, f.test_id))
+        for p_lbl, p_tid in probes:
+            is_r, cats = classify_consequential_action(p_lbl, p_tid)
+            if is_r:
+                for c in cats:
+                    if c in ("S1", "S2", "S4", "SESSION_EXIT") and c not in enter_cats:
+                        enter_cats.append(c)
+
+        if not enter_cats:
+            return await self._check_action_safety(
+                enter_el,
+                screen_id,
+                action_id_for(enter_el),
+                self.step_idx,
+                subaction_of_step=True,
+            )
+
+        # Consequential buttonless form submitted via Enter: require explicit
+        # permission on the Enter submit action itself (never field permission!).
+        explicit_ok = self._is_action_explicitly_permitted(
+            label=enter_el.label,
+            test_id=enter_el.test_id,
+            screen_id=screen_id,
+            categories=enter_cats,
+        )
+        safety_agent = self.agents.get("safety")
+        ctx = (
+            f"{node.name or screen_id[:8]} ({self._screen_contexts.get(screen_id, '')})"
+            if node
+            else screen_id[:8]
+        )
+        desc = f"press_enter submit on screen={node.name if node else screen_id!r} id='form.enter'"
+        if safety_agent is not None:
+            model_safe, reason_code, eff_cats = await self._evaluate_model_for_consequential(
+                desc=desc,
+                ctx=ctx,
+                cache_key=None,
+                risk_cats=enter_cats,
+            )
+            if not model_safe:
+                return await self._block_action_by_safety(
+                    enter_el, screen_id, self.step_idx, reason_code, eff_cats
+                )
+            if explicit_ok:
+                self._step_decision_roles.add("SAFETY_GUARD")
+                get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "explicit_allow")
+                return True
+            if self.safety_policy == "model_gated":
+                self._step_decision_roles.add("SAFETY_GUARD")
+                get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "safe")
+                return True
+            return await self._block_action_by_safety(
+                enter_el, screen_id, self.step_idx, "no_permission", enter_cats
+            )
+
+        if explicit_ok:
+            self._step_decision_roles.add("SAFETY_GUARD")
+            get_ai_telemetry().record_decision_outcome("SAFETY_GUARD", "explicit_allow")
+            return True
+        return await self._block_action_by_safety(
+            enter_el, screen_id, self.step_idx, "no_permission", enter_cats
+        )
+
     async def _fill_and_submit(self, fields: list[ElementSnapshot]) -> ElementSnapshot | None:
         """Fill fields that have matching ``test_data`` (or non-sensitive free-explore defaults), then submit."""
-        pre_node = self.graph.nodes.get(self.current_screen_id) if self.current_screen_id else None
-        pre_submit = self._find_submit_button(pre_node) if pre_node is not None else None
-        filled_any = False
+        self._last_form_submit_blocked = False
+        self._last_form_submit_block_note = None
+        screen_id = self.current_screen_id or ""
+        pre_node = self.graph.nodes.get(screen_id) if screen_id else None
+        pre_submit = self._find_form_submit_target(pre_node) if pre_node is not None else None
+
+        planned_fills: list[tuple[ElementSnapshot, str]] = []
         for field in fields:
             valid_value = self._resolve_form_field_value(field)
             if valid_value is None:
@@ -2352,29 +3391,148 @@ class ExplorationEngine:
                     field.label, field.test_id,
                 )
                 continue
-            await self._type_into_field(field, valid_value)
-            filled_any = True
+            planned_fills.append((field, valid_value))
 
-        if fields and not filled_any:
+        if fields and not planned_fills:
             return None
 
-        # If the submit button is already known from the form's screen and has an
-        # explicit accessibility id (or sits in the top bar above the keyboard),
-        # tap it directly without spending ~0.8 s dismissing the keyboard first.
-        direct_submit = pre_submit is not None and (
-            bool(pre_submit.test_id and pre_submit.test_id != pre_submit.label)
-            or (pre_submit.frame or {}).get("y", 999) < 500
-        )
-        if direct_submit:
-            submit_button = pre_submit
+        # Gate known submit button BEFORE typing or pressing Enter.
+        if pre_submit is not None:
+            if not await self._check_action_safety(
+                pre_submit,
+                screen_id,
+                action_id_for(pre_submit),
+                self.step_idx,
+                subaction_of_step=True,
+            ):
+                self._last_form_submit_blocked = True
+                self._last_form_submit_block_note = (
+                    self._last_safety_block_note or "blocked_by_safety:no_permission"
+                )
+                return None
+
+        for field, valid_value in planned_fills:
+            await self._type_into_field(field, valid_value)
+
+        has_live_ui = callable(getattr(self.controller, "get_ui_elements", None))
+        submit_button: ElementSnapshot | None = None
+
+        if pre_submit is not None:
+            # If the submit button has an explicit accessibility id or sits in
+            # the top bar above the keyboard, tap it directly without spending
+            # ~0.8 s dismissing the keyboard first.
+            direct_submit = (
+                bool(pre_submit.test_id and pre_submit.test_id != pre_submit.label)
+                or (pre_submit.frame or {}).get("y", 999) < 500
+                or not has_live_ui
+            )
+            if direct_submit:
+                submit_button = pre_submit
+            else:
+                try:
+                    await self.controller.press_enter()
+                    await self._await_stable(max_s=0.8)
+                except Exception:
+                    pass
+                post_fill_node = await self._capture_screen(reuse=True, already_settled=True)
+                cand = self._find_form_submit_target(post_fill_node)
+                if cand is not None and (cand.label, cand.test_id) != (pre_submit.label, pre_submit.test_id):
+                    if not await self._check_action_safety(
+                        cand,
+                        screen_id,
+                        action_id_for(cand),
+                        self.step_idx,
+                        subaction_of_step=True,
+                    ):
+                        self._last_form_submit_blocked = True
+                        self._last_form_submit_block_note = (
+                            self._last_safety_block_note or "blocked_by_safety:no_permission"
+                        )
+                        return None
+                submit_button = cand or pre_submit
         else:
-            try:
-                await self.controller.press_enter()
-                await self._await_stable(max_s=0.8)
-            except Exception:
-                pass
-            post_fill_node = await self._capture_screen(reuse=True, already_settled=True)
-            submit_button = self._find_submit_button(post_fill_node)
+            # No submit button was visible before filling: inspect post-fill UI
+            # BEFORE pressing Enter in case filling revealed a consequential
+            # submit button (e.g. «Подтвердить перевод» / «Send email»).
+            appeared_submit = None
+            if has_live_ui:
+                post_type_node = await self._capture_screen(reuse=False, already_settled=True)
+                appeared_submit = self._find_form_submit_target(post_type_node)
+
+            if appeared_submit is not None:
+                if not await self._check_action_safety(
+                    appeared_submit,
+                    screen_id,
+                    action_id_for(appeared_submit),
+                    self.step_idx,
+                    subaction_of_step=True,
+                ):
+                    self._last_form_submit_blocked = True
+                    self._last_form_submit_block_note = (
+                        self._last_safety_block_note or "blocked_by_safety:no_permission"
+                    )
+                    return None
+                direct_app = (
+                    bool(appeared_submit.test_id and appeared_submit.test_id != appeared_submit.label)
+                    or (appeared_submit.frame or {}).get("y", 999) < 500
+                )
+                if direct_app:
+                    submit_button = appeared_submit
+                else:
+                    try:
+                        await self.controller.press_enter()
+                        await self._await_stable(max_s=0.8)
+                    except Exception:
+                        pass
+                    post_enter_node = await self._capture_screen(reuse=True, already_settled=True)
+                    cand = self._find_form_submit_target(post_enter_node)
+                    if cand is not None and (cand.label, cand.test_id) != (
+                        appeared_submit.label,
+                        appeared_submit.test_id,
+                    ):
+                        if not await self._check_action_safety(
+                            cand,
+                            screen_id,
+                            action_id_for(cand),
+                            self.step_idx,
+                            subaction_of_step=True,
+                        ):
+                            self._last_form_submit_blocked = True
+                            self._last_form_submit_block_note = (
+                                self._last_safety_block_note or "blocked_by_safety:no_permission"
+                            )
+                            return None
+                    submit_button = cand or appeared_submit
+            else:
+                # Alternative Enter-only form submission: validate BEFORE press_enter().
+                if not await self._check_enter_submit_safety(screen_id, pre_node, fields):
+                    self._last_form_submit_blocked = True
+                    self._last_form_submit_block_note = (
+                        self._last_safety_block_note or "blocked_by_safety:no_permission"
+                    )
+                    return None
+                try:
+                    await self.controller.press_enter()
+                    await self._await_stable(max_s=0.8)
+                except Exception:
+                    pass
+                if has_live_ui:
+                    post_fill_node = await self._capture_screen(reuse=True, already_settled=True)
+                    submit_button = self._find_form_submit_target(post_fill_node)
+                    if submit_button is not None:
+                        if not await self._check_action_safety(
+                            submit_button,
+                            screen_id,
+                            action_id_for(submit_button),
+                            self.step_idx,
+                            subaction_of_step=True,
+                        ):
+                            self._last_form_submit_blocked = True
+                            self._last_form_submit_block_note = (
+                                self._last_safety_block_note or "blocked_by_safety:no_permission"
+                            )
+                            return None
+
         if submit_button:
             print(f"      Tapping submit button: {submit_button.label!r}", flush=True)
             before_fp = native_fingerprint(await self._peek(fresh=False))
@@ -2397,8 +3555,12 @@ class ExplorationEngine:
         ]
         if not fields:
             return False
+        if not any(self._resolve_form_field_value(f) is not None for f in fields):
+            return False
         print(f"      Replaying form ({len(fields)} fields) on {node.name!r}", flush=True)
         await self._fill_and_submit(fields)
+        if self._last_form_submit_blocked:
+            return False
         return True
 
     # ------------------------------------------------------------------ PIN
@@ -2493,6 +3655,30 @@ class ExplorationEngine:
         # controller clears each field before typing instead.
 
         tapped_submit = await self._fill_and_submit(all_fields)
+        if self._last_form_submit_blocked:
+            self._last_input_value = None
+            block_note = self._last_form_submit_block_note or "blocked_by_safety:no_permission"
+            if before_screen:
+                form_edge = GraphEdge(
+                    source_screen_id=before_screen,
+                    target_screen_id=before_screen,
+                    action=ActionDetail(
+                        action_type=ActionType.INPUT,
+                        target_label=trigger_field.label,
+                        target_test_id=trigger_field.test_id,
+                        target_frame=trigger_field.frame,
+                        input_text=None,
+                        input_category="valid",
+                    ),
+                    success=False,
+                    notes=block_note,
+                )
+                self.graph.add_edge(form_edge)
+                if self.coordinator is not None:
+                    await self.coordinator.publish_edge(form_edge, self.worker_id)
+            self.form_filler._tried_variants.setdefault(trigger_field.uid(), set())
+            self.form_filler._tried_variants[trigger_field.uid()].add("valid")
+            return
         if tapped_submit is None and all(
             self._resolve_form_field_value(f) is None for f in all_fields
         ):
@@ -2562,15 +3748,116 @@ class ExplorationEngine:
 
     async def _fill_single_field(self, element: ElementSnapshot) -> None:
         """Fill a single field with the next PBT variant."""
+        self._last_form_submit_blocked = False
+        self._last_form_submit_block_note = None
         variant = self.form_filler.get_next_variant(element)
         if not variant:
             logger.info(f"All variants exhausted for {element.label}")
             return
 
         value, category = variant
-        before_screen = self.current_screen_id
+        before_screen = self.current_screen_id or ""
+        pre_node = self.graph.nodes.get(before_screen) if before_screen else None
+        pre_submit = self._find_form_submit_target(pre_node) if pre_node is not None else None
+
+        # If this single-field form already has a consequential/forbidden submit
+        # button on screen, check safety BEFORE typing or pressing Enter (which
+        # on many single-field forms directly triggers submission).
+        if pre_submit is not None:
+            is_r, _ = self._classify_element_risk(pre_submit)
+            if is_r or self._is_forbidden(pre_submit):
+                if not await self._check_action_safety(
+                    pre_submit, before_screen, action_id_for(pre_submit), self.step_idx
+                ):
+                    self._last_form_submit_blocked = True
+                    self._last_form_submit_block_note = (
+                        self._last_safety_block_note or "blocked_by_safety:no_permission"
+                    )
+                    self._last_input_value = None
+                    if before_screen:
+                        blocked_edge = GraphEdge(
+                            source_screen_id=before_screen,
+                            target_screen_id=before_screen,
+                            action=ActionDetail(
+                                action_type=ActionType.INPUT,
+                                target_label=element.label,
+                                target_test_id=element.test_id,
+                                target_frame=element.frame,
+                                input_text=None,
+                                input_category=category,
+                            ),
+                            success=False,
+                            notes=self._last_form_submit_block_note,
+                        )
+                        self.graph.add_edge(blocked_edge)
+                        if self.coordinator is not None:
+                            await self.coordinator.publish_edge(blocked_edge, self.worker_id)
+                    return
 
         await self._type_into_field(element, value)
+
+        has_live_ui = callable(getattr(self.controller, "get_ui_elements", None))
+        appeared_submit = None
+        if pre_submit is None and has_live_ui:
+            post_type_node = await self._capture_screen(reuse=False, already_settled=True)
+            appeared_submit = self._find_form_submit_target(post_type_node)
+
+        if appeared_submit is not None:
+            is_r, _ = self._classify_element_risk(appeared_submit)
+            if is_r or self._is_forbidden(appeared_submit):
+                if not await self._check_action_safety(
+                    appeared_submit, before_screen, action_id_for(appeared_submit), self.step_idx
+                ):
+                    self._last_form_submit_blocked = True
+                    self._last_form_submit_block_note = (
+                        self._last_safety_block_note or "blocked_by_safety:no_permission"
+                    )
+                    self._last_input_value = None
+                    if before_screen:
+                        blocked_edge = GraphEdge(
+                            source_screen_id=before_screen,
+                            target_screen_id=before_screen,
+                            action=ActionDetail(
+                                action_type=ActionType.INPUT,
+                                target_label=element.label,
+                                target_test_id=element.test_id,
+                                target_frame=element.frame,
+                                input_text=None,
+                                input_category=category,
+                            ),
+                            success=False,
+                            notes=self._last_form_submit_block_note,
+                        )
+                        self.graph.add_edge(blocked_edge)
+                        if self.coordinator is not None:
+                            await self.coordinator.publish_edge(blocked_edge, self.worker_id)
+                    return
+        elif pre_submit is None:
+            if not await self._check_enter_submit_safety(before_screen, pre_node, [element]):
+                self._last_form_submit_blocked = True
+                self._last_form_submit_block_note = (
+                    self._last_safety_block_note or "blocked_by_safety:no_permission"
+                )
+                self._last_input_value = None
+                if before_screen:
+                    blocked_edge = GraphEdge(
+                        source_screen_id=before_screen,
+                        target_screen_id=before_screen,
+                        action=ActionDetail(
+                            action_type=ActionType.INPUT,
+                            target_label=element.label,
+                            target_test_id=element.test_id,
+                            target_frame=element.frame,
+                            input_text=None,
+                            input_category=category,
+                        ),
+                        success=False,
+                        notes=self._last_form_submit_block_note,
+                    )
+                    self.graph.add_edge(blocked_edge)
+                    if self.coordinator is not None:
+                        await self.coordinator.publish_edge(blocked_edge, self.worker_id)
+                return
 
         # Dismiss keyboard
         try:
@@ -3002,7 +4289,8 @@ class ExplorationEngine:
             await asyncio.sleep(STABLE_POLL_S)
             fp = native_fingerprint(await self._peek())
             reads_left -= 1
-            if fp == previous and (before_fp is None or fp != before_fp):
+            in_flight = bool(getattr(self.controller, "_transition_in_flight", False))
+            if not in_flight and fp == previous and (before_fp is None or fp != before_fp):
                 return
             if _clock() >= deadline or reads_left <= 0:
                 return
@@ -3154,6 +4442,19 @@ class ExplorationEngine:
     async def _sync_coordinator(self) -> None:
         if self.coordinator is None:
             return
+        from explorer.coordinator import LocalSharedCoordinator, RedisSharedCoordinator
+
+        if self._keypad_screens and isinstance(
+            self.coordinator, (LocalSharedCoordinator, RedisSharedCoordinator)
+        ):
+            await self.coordinator.sync_into(
+                self.graph,
+                puct=self.puct,
+                archive=self.archive,
+                register_node=self._register_screen_with_puct,
+                keypad_screens=self._keypad_screens,
+            )
+            return
         await self.coordinator.sync_into(
             self.graph,
             puct=self.puct,
@@ -3173,7 +4474,7 @@ class ExplorationEngine:
             cur = q.popleft()
             nxt_d = dist[cur] + 1
             for edge in self.graph.outgoing_edges(cur):
-                if edge.dead or edge.stale:
+                if not edge.navigable or edge.dead or edge.stale:
                     continue
                 tgt = edge.target_screen_id
                 if tgt not in dist and tgt in self.graph.nodes:
@@ -3240,24 +4541,30 @@ class ExplorationEngine:
         known_fps = settled_unique_fps if known_return else None
 
         idle_delay = OUTCOME_POLL_S
+        settled_two_polls = False
         await asyncio.sleep(OUTCOME_FIRST_POLL_S)
         tree = await self._peek()
         fp = native_fingerprint(tree)
         while True:
             reads_left -= 1
-            if fp != before_fp:
-                if known_fps is not None and fp in known_fps:
+            in_flight = bool(getattr(self.controller, "_transition_in_flight", False))
+            if fp != before_fp or in_flight:
+                if not in_flight and known_fps is not None and fp in known_fps:
+                    settled_two_polls = True
                     break
                 await asyncio.sleep(OUTCOME_POLL_S)
                 tree = await self._peek()
                 again = native_fingerprint(tree)
                 reads_left -= 1
-                if (
-                    again == fp
+                again_in_flight = bool(getattr(self.controller, "_transition_in_flight", False))
+                if not again_in_flight and (
+                    (again == fp and again != before_fp)
                     or (again != before_fp and again in settled_unique_fps)
-                    or _clock() >= change_deadline
-                    or reads_left <= 0
                 ):
+                    fp = again
+                    settled_two_polls = True
+                    break
+                if _clock() >= change_deadline or reads_left <= 0:
                     fp = again
                     break
                 fp = again
@@ -3266,14 +4573,15 @@ class ExplorationEngine:
                 # A spinner or «Loading…»: the app is still answering.
                 idle_deadline = change_deadline
             if _clock() >= idle_deadline or reads_left <= 0:
+                settled_two_polls = True
                 break
             idle_delay = min(idle_delay * OUTCOME_POLL_GROWTH, OUTCOME_POLL_MAX_S)
             await asyncio.sleep(idle_delay)
             tree = await self._peek()
             fp = native_fingerprint(tree)
         self._last_poll_fp = fp
-        # The last poll has just read the settled screen: no second read
-        # unless it left a web page out (or it is a brand-new screen).
+        # The last poll has just read the settled screen: reuse it for known
+        # screens; brand-new screens still get one fresh read in _capture_screen.
         node = await self._capture_screen(reuse=True)
         if (
             self._differs(node, before) and node.screen_id not in self.graph.nodes
@@ -3368,6 +4676,7 @@ class ExplorationEngine:
             if self._dismissing_popup:
                 return node
             print("    -> System alert on screen; dismissing before capture", flush=True)
+            self._system_alert_count += 1
             self._dismissing_popup = True
             try:
                 await self._dismiss_system_popup()
@@ -3720,11 +5029,14 @@ class ExplorationEngine:
         if self._tap_failures[key] >= MAX_TAP_FAILURES:
             self._record_self_loop(element, ActionType.TAP)
 
-    def _is_forbidden(self, element: ElementSnapshot) -> bool:
-        names = [n for n in (element.label, element.test_id) if n]
+    def _is_forbidden_names(self, label: str | None, test_id: str | None) -> bool:
+        names = [n for n in (label, test_id) if n]
         return any(n in self.forbidden for n in names) or any(
             part in n.casefold() for n in names for part in self.forbidden_parts
         )
+
+    def _is_forbidden(self, element: ElementSnapshot) -> bool:
+        return self._is_forbidden_names(element.label, element.test_id)
 
     async def _diagnose(self, kind: str, edge: GraphEdge) -> None:
         """Keep what was on screen when ``edge`` failed: the tree the
@@ -3881,6 +5193,7 @@ class ExplorationEngine:
             result = await replay_path(
                 self.controller, path, self._capture_screen_id, self._replay_form,
                 self.graph, self._diagnose, self._record_replay_edge,
+                action_guard=self._allow_replay_edge,
             )
             if result and (result == target or self._same_screen(result, target)):
                 self.current_screen_id = target

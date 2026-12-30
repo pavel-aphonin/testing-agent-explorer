@@ -53,7 +53,7 @@ from explorer.worker import (
 
 
 def test_version_bumped_to_current_release() -> None:
-    assert explorer.__version__ == "0.17.0"
+    assert explorer.__version__ == "0.17.1"
 
 
 # ---------------------------------------------------------------------------
@@ -457,7 +457,10 @@ async def test_mac_agent_full_ai_starts_13_runners_and_shuts_down_cleanly(
     )
 
     # Stub BackendClient HTTP calls so no network socket is opened
+    heartbeat_seen = asyncio.Event()
+
     async def _fake_send_heartbeat(self: Any, payload: dict[str, Any] | None = None) -> bool:
+        heartbeat_seen.set()
         return True
 
     async def _fake_claim_next(self: Any, payload: dict[str, Any] | None = None) -> None:
@@ -469,7 +472,8 @@ async def test_mac_agent_full_ai_starts_13_runners_and_shuts_down_cleanly(
     stop_event = asyncio.Event()
 
     async def _stop_soon() -> None:
-        await asyncio.sleep(0.15)
+        await asyncio.wait_for(heartbeat_seen.wait(), timeout=5.0)
+        await asyncio.sleep(0.02)
         stop_event.set()
 
     stopper = asyncio.create_task(_stop_soon())

@@ -125,6 +125,7 @@ EQUIVALENT_NOTE = "Covered by equivalence"
 LOST_NOTE = "Lost to an app switch"
 # Failed replays after which an edge is never used again (see GraphEdge.dead).
 MAX_EDGE_FAILURES = 2
+_NON_NAV_NOTES = frozenset({WRITTEN_OFF_NOTE, UNREACHABLE_NOTE, EQUIVALENT_NOTE, LOST_NOTE})
 
 
 class GraphEdge(BaseModel):
@@ -150,6 +151,17 @@ class GraphEdge(BaseModel):
     def dead(self) -> bool:
         return self.failures >= MAX_EDGE_FAILURES
 
+    @property
+    def navigable(self) -> bool:
+        """True iff this edge represents a confirmed cross-screen transition
+        eligible for graph routing (excludes failed or bookkeeping edges)."""
+        return (
+            bool(self.success)
+            and self.source_screen_id != self.target_screen_id
+            and self.notes not in _NON_NAV_NOTES
+            and not self.notes.startswith("blocked_by_safety:")
+        )
+
     def replay_failed(self) -> None:
         self.stale = True
         self.failures += 1
@@ -169,6 +181,9 @@ class AppGraph(BaseModel):
     total_actions: int = 0
     # Why exploration ended before the step budget, if it did.
     stop_reason: str | None = None
+    # Human-readable login / authentication obstacles (e.g. required password
+    # or OTP field skipped because no test_data credentials were provided).
+    entry_blockers: list[str] = Field(default_factory=list)
     # Screens the app opened on after a (re)launch, oldest first.
     launch_screens: list[str] = Field(default_factory=list)
     # Screens the Back button did not leave when tried (tab roots): not
@@ -205,8 +220,8 @@ class AppGraph(BaseModel):
         opened: set[tuple[str, str]] = set()
         for e in self.edges:
             out.setdefault(e.source_screen_id, []).append(e)
-            opened.add((e.source_screen_id, e.target_screen_id))
-            if e.source_screen_id != e.target_screen_id:
+            if e.navigable:
+                opened.add((e.source_screen_id, e.target_screen_id))
                 nav_out.setdefault(e.source_screen_id, []).append(e)
                 nav_edges.append(e)
         self._out_edges = out
@@ -215,6 +230,10 @@ class AppGraph(BaseModel):
         self._opened_pairs = opened
         self._indexed_list_id = id(self.edges)
         self._indexed_len = len(self.edges)
+
+    def invalidate_index(self) -> None:
+        """Force ``_ensure_index`` to rebuild cached edge sets after an in-place edge update."""
+        self._indexed_len = -1
 
     def outgoing_edges(self, screen_id: str) -> list[GraphEdge]:
         self._ensure_index()
@@ -251,8 +270,8 @@ class AppGraph(BaseModel):
         if self._indexed_list_id == id(self.edges) and self._indexed_len == len(self.edges):
             self.edges.append(edge)
             self._out_edges.setdefault(edge.source_screen_id, []).append(edge)
-            self._opened_pairs.add((edge.source_screen_id, edge.target_screen_id))
-            if edge.source_screen_id != edge.target_screen_id:
+            if edge.navigable:
+                self._opened_pairs.add((edge.source_screen_id, edge.target_screen_id))
                 self._nav_out.setdefault(edge.source_screen_id, []).append(edge)
                 self._nav_edges.append(edge)
             self._indexed_len += 1
@@ -277,9 +296,47 @@ class AppGraph(BaseModel):
         return sum(e.notes == LOST_NOTE for e in self.edges)
 
     @property
+    def safety_blocked_count(self) -> int:
+        return sum(e.notes.startswith("blocked_by_safety:") for e in self.edges)
+
+    @property
     def transition_count(self) -> int:
         """Edges that stand for an action actually performed."""
-        return len(self.edges) - self.written_off_count - self.equivalent_count - self.lost_count
+        return (
+            len(self.edges)
+            - self.written_off_count
+            - self.equivalent_count
+            - self.lost_count
+            - self.safety_blocked_count
+        )
+
+    @property
+    def replay_count(self) -> int:
+        """Navigation/backtracking edges recorded during path replay."""
+        return sum(e.notes == "replay" for e in self.edges)
+
+    @property
+    def direct_transition_count(self) -> int:
+        """Performed transitions excluding navigation replay edges."""
+        return max(0, self.transition_count - self.replay_count)
+
+    @property
+    def direct_screen_pairs_count(self) -> int:
+        """Unique confirmed (source, target) screen pairs discovered directly without replay."""
+        return len({
+            (e.source_screen_id, e.target_screen_id)
+            for e in self.edges
+            if e.navigable and not e.stale and e.notes != "replay"
+        })
+
+    @property
+    def total_screen_pairs_count(self) -> int:
+        """Unique confirmed (source, target) screen pairs including replay."""
+        return len({
+            (e.source_screen_id, e.target_screen_id)
+            for e in self.edges
+            if e.navigable and not e.stale
+        })
 
     def get_explored_action_signatures(self, screen_id: str) -> set[str]:
         """Return set of action signatures already explored from this screen."""
@@ -352,6 +409,8 @@ class AppGraph(BaseModel):
         queue = deque(starts)
         while queue:
             for e in nav_out.get(queue.popleft(), ()):
+                if not e.navigable:
+                    continue
                 if not include_dead and e.dead:
                     continue
                 target = e.target_screen_id
@@ -384,7 +443,7 @@ class AppGraph(BaseModel):
         while queue:
             current, path = queue.popleft()
             for edge in nav_out.get(current, ()):
-                if edge.dead:
+                if not edge.navigable or edge.dead:
                     continue
                 if avoid_stale and edge.stale:
                     skipped_stale = True

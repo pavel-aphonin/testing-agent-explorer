@@ -44,8 +44,14 @@ class _PerceptionAgent:
     async def _base_url(self) -> str | None:
         endpoint = await self._resolver.resolve(self.role, required=False)
         if endpoint is None or not endpoint.endpoint_url:
+            from explorer.ai_telemetry import get_ai_telemetry
+            get_ai_telemetry().record_fallback(self.role, "role_unassigned")
             return None
-        return endpoint.endpoint_url.rstrip("/")
+        self._last_model_name = endpoint.model_name
+        self._last_provider = endpoint.provider
+        self._last_tariff = endpoint.extras
+        self._last_endpoint_url = endpoint.endpoint_url.rstrip("/")
+        return self._last_endpoint_url
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -89,6 +95,10 @@ class ContextIdentifierAgent(_PerceptionAgent):
         body: dict = {"text": screen_text}
         if candidate_labels:
             body["candidate_labels"] = candidate_labels
+        import time as _t
+        from explorer.ai_telemetry import get_ai_telemetry
+        _telem = get_ai_telemetry()
+        _t0 = _t.monotonic()
         try:
             if is_async_client_monkeypatched(httpx.AsyncClient):
                 async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
@@ -100,8 +110,33 @@ class ContextIdentifierAgent(_PerceptionAgent):
             r.raise_for_status()
             data = r.json()
         except (httpx.HTTPError, KeyError, ValueError) as exc:
+            _telem.record_call(
+                self.role,
+                model_name=getattr(self, "_last_model_name", "context-identifier"),
+                provider=getattr(self, "_last_provider", "perception"),
+                endpoint_url=getattr(self, "_last_endpoint_url", base),
+                latency_ms=(_t.monotonic() - _t0) * 1000.0,
+                error=True,
+                http_ok=False,
+                useful=False,
+                fallback=True,
+                outcome="classify_error",
+                tariff=getattr(self, "_last_tariff", None),
+            )
             logger.warning("ContextIdentifier.classify failed: %s", exc)
             return None
+        _telem.record_call(
+            self.role,
+            model_name=getattr(self, "_last_model_name", "context-identifier"),
+            provider=getattr(self, "_last_provider", "perception"),
+            endpoint_url=getattr(self, "_last_endpoint_url", base),
+            latency_ms=(_t.monotonic() - _t0) * 1000.0,
+            http_ok=True,
+            useful=True,
+            applied=True,
+            outcome=f"classified:{data.get('label', 'unknown')}",
+            tariff=getattr(self, "_last_tariff", None),
+        )
         return ContextResult(
             label=data["label"],
             confidence=float(data["confidence"]),
@@ -179,6 +214,10 @@ class DynamicPerceiverAgent(_PerceptionAgent):
             "after_png_b64": base64.b64encode(after_png).decode(),
             "changed_threshold": changed_threshold,
         }
+        import time as _t
+        from explorer.ai_telemetry import get_ai_telemetry
+        _telem = get_ai_telemetry()
+        _t0 = _t.monotonic()
         try:
             if is_async_client_monkeypatched(httpx.AsyncClient):
                 async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
@@ -190,8 +229,33 @@ class DynamicPerceiverAgent(_PerceptionAgent):
             r.raise_for_status()
             data = r.json()
         except (httpx.HTTPError, KeyError, ValueError) as exc:
+            _telem.record_call(
+                self.role,
+                model_name=getattr(self, "_last_model_name", "dynamic-perceiver"),
+                provider=getattr(self, "_last_provider", "perception"),
+                endpoint_url=getattr(self, "_last_endpoint_url", base),
+                latency_ms=(_t.monotonic() - _t0) * 1000.0,
+                error=True,
+                http_ok=False,
+                useful=False,
+                fallback=True,
+                outcome="compare_error",
+                tariff=getattr(self, "_last_tariff", None),
+            )
             logger.warning("DynamicPerceiver.compare failed: %s", exc)
             return None
+        _telem.record_call(
+            self.role,
+            model_name=getattr(self, "_last_model_name", "dynamic-perceiver"),
+            provider=getattr(self, "_last_provider", "perception"),
+            endpoint_url=getattr(self, "_last_endpoint_url", base),
+            latency_ms=(_t.monotonic() - _t0) * 1000.0,
+            http_ok=True,
+            useful=True,
+            applied=True,
+            outcome=f"changed:{bool(data.get('changed'))}",
+            tariff=getattr(self, "_last_tariff", None),
+        )
         return SimilarityResult(
             similarity=float(data["similarity"]),
             changed=bool(data["changed"]),
@@ -218,6 +282,10 @@ class ScreenParserAgent(_PerceptionAgent):
         if base is None:
             return None
         body = {"png_b64": base64.b64encode(png).decode(), "box_threshold": box_threshold}
+        import time as _t
+        from explorer.ai_telemetry import get_ai_telemetry
+        _telem = get_ai_telemetry()
+        _t0 = _t.monotonic()
         try:
             if is_async_client_monkeypatched(httpx.AsyncClient):
                 async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
@@ -229,6 +297,31 @@ class ScreenParserAgent(_PerceptionAgent):
             r.raise_for_status()
             data = r.json()
         except (httpx.HTTPError, KeyError, ValueError) as exc:
+            _telem.record_call(
+                self.role,
+                model_name=getattr(self, "_last_model_name", "screen-parser"),
+                provider=getattr(self, "_last_provider", "perception"),
+                endpoint_url=getattr(self, "_last_endpoint_url", base),
+                latency_ms=(_t.monotonic() - _t0) * 1000.0,
+                error=True,
+                http_ok=False,
+                useful=False,
+                fallback=True,
+                outcome="parse_error",
+                tariff=getattr(self, "_last_tariff", None),
+            )
             logger.warning("ScreenParser.parse failed: %s", exc)
             return None
+        _telem.record_call(
+            self.role,
+            model_name=getattr(self, "_last_model_name", "screen-parser"),
+            provider=getattr(self, "_last_provider", "perception"),
+            endpoint_url=getattr(self, "_last_endpoint_url", base),
+            latency_ms=(_t.monotonic() - _t0) * 1000.0,
+            http_ok=True,
+            useful=True,
+            applied=True,
+            outcome=f"boxes:{int(data.get('count', 0))}",
+            tariff=getattr(self, "_last_tariff", None),
+        )
         return ParsedScreen(elements=data.get("elements", []), count=data.get("count", 0))

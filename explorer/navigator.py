@@ -32,7 +32,7 @@ BACK_DELAY = 0.9
 # Instead of BACK_DELAY and SETTLE_DELAY the screen is polled until it has
 # changed and holds (see _await_change). Fixed waits on replayed steps and
 # back presses cost 386 of 3298 s on Wikipedia run 2.
-CHANGE_POLL_S = 0.16
+CHANGE_POLL_S = 0.15
 BACK_MAX_S = 1.0
 STEP_MAX_S = 2.4
 # Polls start every CHANGE_POLL_S and slow down by POLL_GROWTH up to
@@ -60,6 +60,7 @@ async def go_back_to_screen(
     replay_input=None,
     diagnose=None,
     on_transition=None,
+    action_guard=None,
 ) -> str | None:
     """
     Navigate from current screen to target screen.
@@ -88,7 +89,8 @@ async def go_back_to_screen(
                 current_screen_id[:8], target_screen_id[:8], len(direct),
             )
             result = await replay_path(
-                controller, direct, capture_fn, replay_input, graph, diagnose, on_transition
+                controller, direct, capture_fn, replay_input, graph, diagnose, on_transition,
+                action_guard=action_guard,
             )
             if result == target_screen_id or (
                 result and _is_variant_of(graph, result, target_screen_id)
@@ -123,7 +125,7 @@ async def go_back_to_screen(
 
         new_screen_id, _ = await capture_fn()
         # Back that does not move us will not start working on the next
-        # try (aweassist run 1: five ~10 s attempts before every relaunch).
+        # try (sample app run 1: five ~10 s attempts before every relaunch).
         # An edge-swipe with no navbar Back button fails on the first stall.
         if new_screen_id == here:
             stalled += 1
@@ -150,7 +152,8 @@ async def go_back_to_screen(
                     f"({len(path)} steps)"
                 )
                 result = await replay_path(
-                    controller, path, capture_fn, replay_input, graph, diagnose, on_transition
+                    controller, path, capture_fn, replay_input, graph, diagnose, on_transition,
+                    action_guard=action_guard,
                 )
                 if result == target_screen_id or (
                     result and _is_variant_of(graph, result, target_screen_id)
@@ -167,7 +170,8 @@ async def go_back_to_screen(
     # Strategy 2: Relaunch app + replay
     logger.info("Back button failed, relaunching app")
     return await relaunch_and_navigate(
-        controller, graph, target_screen_id, capture_fn, replay_input, diagnose, on_transition
+        controller, graph, target_screen_id, capture_fn, replay_input, diagnose, on_transition,
+        action_guard=action_guard,
     )
 
 
@@ -179,6 +183,7 @@ async def relaunch_and_navigate(
     replay_input=None,
     diagnose=None,
     on_transition=None,
+    action_guard=None,
 ) -> str | None:
     """Kill app, relaunch, navigate to target via known path."""
     try:
@@ -216,6 +221,7 @@ async def relaunch_and_navigate(
     return await replay_path(
         controller, path, capture_fn, replay_input, graph, diagnose, on_transition,
         start_as=start_screen_id,
+        action_guard=action_guard,
     )
 
 
@@ -255,6 +261,7 @@ async def replay_path(
     diagnose=None,
     on_transition=None,
     start_as: str | None = None,
+    action_guard=None,
 ) -> str | None:
     """Replay a sequence of actions to navigate along a known path.
 
@@ -332,12 +339,83 @@ async def replay_path(
             landed_id = live
             previous = None
             continue
+        if action_guard is not None:
+            guard_res = action_guard(edge)
+            if inspect.isawaitable(guard_res):
+                guard_res = await guard_res
+            if isinstance(guard_res, tuple):
+                allowed = bool(guard_res[0])
+                block_reason = str(guard_res[1] or "no_permission")
+            else:
+                allowed = bool(guard_res)
+                block_reason = "no_permission"
+            if not allowed:
+                note = (
+                    block_reason
+                    if block_reason.startswith("blocked_by_safety:")
+                    else f"blocked_by_safety:{block_reason}"
+                )
+                logger.warning(
+                    "Replay blocked by safety guard on %s -> %s (%r): %s",
+                    edge.source_screen_id[:8],
+                    edge.target_screen_id[:8],
+                    edge.action.target_label or edge.action.target_test_id or edge.action.action_type,
+                    note,
+                )
+                if not edge.notes.startswith("blocked_by_safety:"):
+                    edge.notes = note
+                if graph is not None:
+                    graph.invalidate_index()
+                    graph.failed_edge = edge
+                detour = graph.find_path(live, target) if graph is not None and target else None
+                if reroutes <= 0 or not detour or any(e.stale for e in detour):
+                    return live
+                reroutes -= 1
+                logger.info(
+                    "Rerouting around safety-blocked edge from %s to %s (%d steps)",
+                    live[:8], target[:8], len(detour),
+                )
+                remaining = list(detour)
+                landed_id = live
+                previous = None
+                continue
         before = await _fingerprint(controller, fresh=False)
         if edge.action.action_type == "input" and replay_input is not None:
             success = await replay_input(edge.action)
         else:
             success = await replay_action(controller, edge.action)
         if not success:
+            replay_owner = getattr(replay_input, "__self__", None) if edge.action.action_type == "input" else None
+            if replay_owner is not None and getattr(replay_owner, "_last_form_submit_blocked", False):
+                block_note = (
+                    getattr(replay_owner, "_last_form_submit_block_note", None)
+                    or "blocked_by_safety:no_permission"
+                )
+                logger.warning(
+                    "Replay of form on %s -> %s blocked by safety guard: %s",
+                    edge.source_screen_id[:8],
+                    edge.target_screen_id[:8],
+                    block_note,
+                )
+                edge.action.input_text = None
+                edge.success = False
+                if not edge.notes.startswith("blocked_by_safety:"):
+                    edge.notes = block_note
+                if graph is not None:
+                    graph.invalidate_index()
+                    graph.failed_edge = edge
+                detour = graph.find_path(live, target) if graph is not None and target else None
+                if reroutes <= 0 or not detour or any(e.stale for e in detour):
+                    return live
+                reroutes -= 1
+                logger.info(
+                    "Rerouting around safety-blocked form edge from %s to %s (%d steps)",
+                    live[:8], target[:8], len(detour),
+                )
+                remaining = list(detour)
+                landed_id = live
+                previous = None
+                continue
             logger.warning(f"Failed to replay action: {edge.action}")
             if diagnose is not None:
                 # What was on screen instead (Wikipedia run 4: the «Places»
@@ -502,7 +580,8 @@ async def _await_change(
         await asyncio.sleep(delay)
         current = await _fingerprint(controller)
         reads_left -= 1
-        if current != before and (
+        in_flight = bool(getattr(controller, "_transition_in_flight", False))
+        if not in_flight and current != before and (
             current == previous
             or (known_settled_fps is not None and current in known_settled_fps)
         ):
@@ -630,16 +709,17 @@ def find_nearest_unexplored(
 
     while queue:
         sid = queue.popleft()
-        # Get all screens reachable from sid
-        for edge in graph.edges:
-            if edge.source_screen_id == sid:
-                target = edge.target_screen_id
-                if target in visited:
-                    continue
-                if target in unexplored_screens:
-                    return target
-                visited.add(target)
-                queue.append(target)
+        # Get all screens reachable from sid via confirmed navigable edges
+        for edge in graph.outgoing_edges(sid):
+            if not edge.navigable or edge.dead:
+                continue
+            target = edge.target_screen_id
+            if target in visited:
+                continue
+            if target in unexplored_screens:
+                return target
+            visited.add(target)
+            queue.append(target)
 
     # No reachable unexplored screen found — return any unexplored
     return next(iter(unexplored_screens), None)

@@ -822,7 +822,14 @@ DEFECTS to flag (the DefectDetector will pick these up):
             # Cycle detection — two-stage:
             #   warn  → prompt gets a toolbox of strategies for next turn
             #   force → we take over, pick an unused element ourselves
-            self._cycle_detector.record(before, new_screen.screen_id)
+            _is_form_action = str(action_type or "").lower() in ("input", "enter_text", "type", "keypad_input")
+            _act_sig = f"{action_type}|{element.test_id or element.label or ''}"
+            self._cycle_detector.record(
+                before,
+                new_screen.screen_id,
+                action_sig=_act_sig,
+                is_form_fill=_is_form_action,
+            )
             verdict = self._cycle_detector.check(step)
             if verdict.is_stuck:
                 from explorer.loop_breaker import render_toolbox_for_prompt

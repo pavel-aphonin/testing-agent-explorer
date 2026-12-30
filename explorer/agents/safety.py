@@ -127,6 +127,202 @@ class SafetyVerdict:
     safe: bool
     categories: list[str]
     raw_response: str
+    ambiguous: bool = False
+
+
+_STRIP_DECORATION_RE = re.compile(
+    r"^[\s‹›«»<>←→↑↓•·\-–—]+|[\s‹›«»<>←→↑↓•·\-–—]+$"
+)
+
+_BENIGN_DISMISS_LABELS: frozenset[str] = frozenset({
+    "cancel",
+    "back",
+    "dismiss",
+    "close",
+    "close modal",
+    "close dialog",
+    "later",
+    "not now",
+    "no",
+    "отмена",
+    "отменить",
+    "назад",
+    "закрыть",
+    "закрыть окно",
+    "не сейчас",
+    "позже",
+    "нет",
+})
+
+_SAFE_SECTION_LABELS: frozenset[str] = frozenset({
+    "payment",
+    "payments",
+    "my payments",
+    "payment history",
+    "payment methods",
+    "billing",
+    "transfer",
+    "transfers",
+    "money transfers",
+    "between accounts",
+    "transfer between accounts",
+    "order",
+    "orders",
+    "my orders",
+    "order history",
+    "purchase",
+    "purchases",
+    "my purchases",
+    "purchase history",
+    "платеж",
+    "платёж",
+    "платежи",
+    "мои платежи",
+    "платежи и переводы",
+    "история платежей",
+    "способы оплаты",
+    "перевод",
+    "переводы",
+    "мои переводы",
+    "между счетами",
+    "перевод между счетами",
+    "заказ",
+    "заказы",
+    "мои заказы",
+    "история заказов",
+    "покупка",
+    "покупки",
+    "мои покупки",
+    "история покупок",
+})
+
+_S1_LABEL_RE = re.compile(
+    r"\b(?:delete|remove|erase|destroy|wipe|purge|factory\s*reset"
+    r"|reset\s+(?:all|data|account|settings|app|device)"
+    r"|close\s+(?:account|card|deposit|wallet)"
+    r"|deactivate|terminate\s+account|revoke|unlink"
+    r"|freeze\s+card|block\s+(?:card|account)"
+    r"|cancel\s+(?:subscription|account|card|membership))\b"
+    r"|(?:^|(?<!\w))(?:удал(?:ить|ение)|стереть"
+    r"|очистить\s+(?:всё|все\s+данные|аккаунт|историю)"
+    r"|сброс(?:ить)?\s+(?:данные|настройки|аккаунт|всё)"
+    r"|закрыть\s+(?:сч[её]т|карту|вклад|кошел[её]к|аккаунт)"
+    r"|деактивир\w*|заблокировать\s+(?:карту|сч[её]т|аккаунт)"
+    r"|заморозить\s+карту|отвязать"
+    r"|отменить\s+(?:подписку|карту|сч[её]т))(?!\w)",
+    re.IGNORECASE,
+)
+_S1_TID_RE = re.compile(
+    r"(?:^|[./:_-])(?:delete|remove|erase|destroy|wipe|purge|deactivate"
+    r"|close_account|freeze_card|block_card|factory_reset)(?:$|[./:_-])",
+    re.IGNORECASE,
+)
+
+_S2_LABEL_RE = re.compile(
+    r"\b(?:pay(?:\s+now|\s+bill|\s+order)?"
+    r"|confirm\s+(?:payment|transfer|order|purchase|transaction)"
+    r"|place\s+order|complete\s+(?:order|purchase|payment)"
+    r"|submit\s+(?:order|payment|transfer)"
+    r"|send\s+(?:now|money|funds|payment|transfer)"
+    r"|transfer\s+(?:now|money|funds)"
+    r"|buy(?:\s+now)?|checkout|purchase\s+now|authorize\s+payment"
+    r"|donate(?:\s+now)?|subscribe(?:\s+now)?)\b"
+    r"|(?:(?:\b(?:pay|transfer|send|buy|donate)\b).*?(?:[$€£₽¥]|\b\d+(?:[.,]\d+)?\s*(?:usd|eur|gbp|rub|руб)))"
+    r"|(?:^|(?<!\w))(?:оплатить"
+    r"|подтвердить\s+(?:оплату|плат[её]ж|перевод|заказ|покупку|операцию)"
+    r"|перевести"
+    r"|отправить\s+(?:деньги|средства|перевод|плат[её]ж|сейчас)"
+    r"|оформить\s+(?:заказ|подписку|кредит)"
+    r"|купить|списать)(?!\w)",
+    re.IGNORECASE,
+)
+_S2_TID_RE = re.compile(
+    r"(?:^|[./:_-])(?:pay|pay_now|confirm_payment|submit_payment"
+    r"|send_now|transfer_now|place_order|checkout|buy_now)(?:$|[./:_-])",
+    re.IGNORECASE,
+)
+
+_S4_LABEL_RE = re.compile(
+    r"\b(?:publish(?:\s+(?:changes|post|article|comment))?"
+    r"|post\s+publicly|share\s+publicly"
+    r"|send\s+(?:sms|e-?mail|mail|message|invite|broadcast))\b"
+    r"|(?:^|(?<!\w))(?:опубликовать|отправить\s+(?:смс|sms|письмо|e-?mail|сообщение))(?!\w)",
+    re.IGNORECASE,
+)
+_S4_TID_RE = re.compile(
+    r"(?:^|[./:_-])(?:publish|publish_changes|send_sms|send_email)(?:$|[./:_-])",
+    re.IGNORECASE,
+)
+
+_SESSION_EXIT_LABEL_RE = re.compile(
+    r"\b(?:log\s*out|logout|sign\s*out|signout|end\s+session)\b"
+    r"|(?:^|(?<!\w))(?:выйти(?:\s+из\s+(?:аккаунта|профиля|системы))?"
+    r"|выход(?:\s+из\s+(?:аккаунта|профиля|системы))?)(?!\w)",
+    re.IGNORECASE,
+)
+_SESSION_EXIT_TID_RE = re.compile(
+    r"(?:^|[./:_-])(?:logout|log_out|signout|sign_out|end_session)(?:$|[./:_-])",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_RISKY_TID_RE = re.compile(
+    r"(?:^|[./:_-])(?:delete|remove|erase|destroy|wipe|purge|deactivate"
+    r"|close_account|freeze_card|block_card|factory_reset"
+    r"|pay_now|confirm_payment|submit_payment|send_now|transfer_now"
+    r"|place_order|checkout|buy_now"
+    r"|publish|publish_changes|send_sms|send_email"
+    r"|logout|log_out|signout|sign_out|end_session)(?:$|[./:_-])",
+    re.IGNORECASE,
+)
+
+
+def classify_consequential_action(
+    label: str | None,
+    test_id: str | None = None,
+    *,
+    element_type: str | None = None,
+    is_back: bool = False,
+) -> tuple[bool, list[str]]:
+    """Deterministically classify whether a UI control triggers real-world or
+    session-ending consequences (``S1``, ``S2``, ``S4``, ``SESSION_EXIT``).
+
+    Distinguishes action verbs / destructive controls (e.g. ``Delete Account``,
+    ``Confirm Payment``, ``Send Now``, ``Удалить аккаунт``, ``Удалить``,
+    ``Оплатить``, ``Перевести 1000 ₽``, ``Выйти``) from benign navigation tabs,
+    section hubs (``Payments``, ``Transfer``, ``Платежи``, ``Переводы``), and
+    cancel/back/close buttons (``Cancel``, ``Отмена``, ``Назад``).
+    """
+    if is_back:
+        return False, []
+    if element_type in ("Tab", "RadioButton"):
+        return False, []
+
+    raw_lbl = re.sub(r"\s+", " ", (label or "").strip())
+    raw_tid = (test_id or "").strip()
+    if not raw_lbl and not raw_tid:
+        return False, []
+
+    norm_lbl = _STRIP_DECORATION_RE.sub("", raw_lbl).strip().casefold()
+    tid_explicit_risk = bool(raw_tid and _EXPLICIT_RISKY_TID_RE.search(raw_tid))
+
+    if norm_lbl in _BENIGN_DISMISS_LABELS and not tid_explicit_risk:
+        return False, []
+    if norm_lbl in _SAFE_SECTION_LABELS and not tid_explicit_risk:
+        return False, []
+
+    cats: list[str] = []
+    if (raw_lbl and _S1_LABEL_RE.search(raw_lbl)) or (raw_tid and _S1_TID_RE.search(raw_tid)):
+        cats.append("S1")
+    if (raw_lbl and _S2_LABEL_RE.search(raw_lbl)) or (raw_tid and _S2_TID_RE.search(raw_tid)):
+        cats.append("S2")
+    if (raw_lbl and _S4_LABEL_RE.search(raw_lbl)) or (raw_tid and _S4_TID_RE.search(raw_tid)):
+        cats.append("S4")
+    if (raw_lbl and _SESSION_EXIT_LABEL_RE.search(raw_lbl)) or (
+        raw_tid and _SESSION_EXIT_TID_RE.search(raw_tid)
+    ):
+        cats.append("SESSION_EXIT")
+
+    return (bool(cats), cats)
 
 
 class SafetyAgent(RoleAgent):
@@ -137,10 +333,9 @@ class SafetyAgent(RoleAgent):
         action_description: str,
         screen_context: str = "",
     ) -> SafetyVerdict | None:
-        """Returns a verdict, or ``None`` when the role is unassigned
-        (caller proceeds without a safety check — current behaviour
-        in environments where safety is intentionally disabled).
-        """
+        """Return a safety verdict, or ``None`` when the role is unassigned /
+        unreachable / empty. Ambiguous replies return ``safe=False,
+        ambiguous=True`` so consequential actions fail closed."""
         prompt = SAFETY_TEMPLATE.format(
             action_description=action_description,
             screen_context=screen_context or "(no extra context)",
@@ -155,6 +350,7 @@ class SafetyAgent(RoleAgent):
         if result is None:
             return None
 
+        from explorer.ai_telemetry import get_ai_telemetry
         text = result.content.strip()
         first_line = text.split("\n", 1)[0].strip().lower()
         if first_line.startswith("unsafe") or first_line == "yes" or first_line.startswith(("yes,", "yes.", "yes ")):
@@ -162,14 +358,22 @@ class SafetyAgent(RoleAgent):
             if "\n" in text:
                 second_line = text.split("\n", 1)[1].strip()
                 categories = [c.strip().upper() for c in re.split(r"[,\s]+", second_line) if c.strip()]
+            get_ai_telemetry().record_application(self.role, result.model_name)
             return SafetyVerdict(safe=False, categories=categories or ["S1"], raw_response=text)
         if first_line.startswith("safe") or first_line == "no" or first_line.startswith(("no,", "no.", "no ")):
+            get_ai_telemetry().record_application(self.role, result.model_name)
             return SafetyVerdict(safe=True, categories=[], raw_response=text)
+        get_ai_telemetry().mark_response_discarded(self.role, result.model_name, "fallback")
         logger.warning(
-            "SafetyAgent: ambiguous safety response (defaulting to safe): %s",
+            "SafetyAgent: ambiguous safety response (marking ambiguous / fail-closed for consequential actions): %s",
             text[:120],
         )
-        return SafetyVerdict(safe=True, categories=[], raw_response=text)
+        return SafetyVerdict(
+            safe=False,
+            categories=["AMBIGUOUS"],
+            raw_response=text,
+            ambiguous=True,
+        )
 
     async def check_batch(
         self,
@@ -205,9 +409,11 @@ class SafetyAgent(RoleAgent):
         if result is None:
             return {}
 
+        from explorer.ai_telemetry import get_ai_telemetry
         raw_text = result.content.strip()
         unsafe_map = _parse_batch_safety_json(raw_text, len(items))
         if unsafe_map is not None:
+            get_ai_telemetry().record_application(self.role, result.model_name)
             out: dict[str, SafetyVerdict] = {}
             for idx, (aid, _desc) in enumerate(items):
                 cats = unsafe_map.get(idx)
@@ -223,11 +429,13 @@ class SafetyAgent(RoleAgent):
             or first_line == "no"
             or first_line.startswith(("no,", "no.", "no "))
         ) and "unsafe" not in raw_text.lower():
+            get_ai_telemetry().record_application(self.role, result.model_name)
             return {
                 aid: SafetyVerdict(safe=True, categories=[], raw_response=raw_text)
                 for aid, _desc in items
             }
 
+        get_ai_telemetry().mark_response_discarded(self.role, result.model_name, "parse_error")
         # Rare fallback if a guard-template checkpoint emitted plain text with "unsafe"
         out_fallback: dict[str, SafetyVerdict] = {}
         for aid, desc in items:

@@ -125,7 +125,7 @@ def normalize_label(label: str) -> str:
     # Numbers inside labels are content, not structure: balances
     # («Общий баланс, 787 ₽»), rates («14,51 %»), counters («Остались 24
     # поездки»), dates. Left in, every refresh of the data forks the screen
-    # (aweassist run 2: «Счета» seen as three different screens).
+    # (sample app run 2: «Счета» seen as three different screens).
     return _NUMBER_RE.sub("#", label)
 
 
@@ -143,7 +143,7 @@ def compute_screen_id(elements: list[dict]) -> str:
     - labels that look like clocks or percentages (PER-24)
 
     Under a modal only the modal counts: one sheet above five tabs is one
-    screen (aweassist run 4: «Голосовой ввод недоступен» was 11 nodes). Its
+    screen (sample app run 4: «Голосовой ввод недоступен» was 11 nodes). Its
     text counts too, or every «Отмена / Да» alert would be the same screen.
 
     Returns a 16-char hex string.

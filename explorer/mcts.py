@@ -37,6 +37,7 @@ class ActionStats:
     visit_count: int = 0
     total_value: float = 0.0
     prior: float = 1.0  # set when the action is first registered
+    family: str = ""  # optional UI family key for cross-screen First-Play Urgency
 
     @property
     def q_value(self) -> float:
@@ -66,9 +67,14 @@ class PUCTSelector:
             after each step, to update Q and N
     """
 
-    def __init__(self, c_puct: float = 2.0):
+    def __init__(self, c_puct: float = 2.0, fpu_family_weight: float = 0.20):
         self.c_puct = c_puct
+        self.fpu_family_weight = fpu_family_weight
         self._states: dict[str, StateStats] = {}
+        # Empirical (count, total_reward) across UI action families so untried
+        # actions benefit from accumulated Q via First-Play Urgency (FPU),
+        # preventing PUCT from degenerating into static prior sorting when N(s,a)=0.
+        self._family_stats: dict[str, list[float]] = {}
 
     # --- Registration --------------------------------------------------------
 
@@ -77,6 +83,7 @@ class PUCTSelector:
         state_id: str,
         action_ids: list[str],
         priors: dict[str, float] | None = None,
+        action_families: dict[str, str] | None = None,
     ) -> None:
         """Initialize the action table for a newly seen state.
 
@@ -95,7 +102,8 @@ class PUCTSelector:
             p = uniform
             if priors is not None and action_id in priors:
                 p = max(priors[action_id], 0.0)
-            ss.actions[action_id] = ActionStats(prior=p)
+            fam = (action_families or {}).get(action_id, "")
+            ss.actions[action_id] = ActionStats(prior=p, family=fam)
 
         # Normalize priors so they sum to 1 (PUCT assumes a probability dist).
         total = sum(a.prior for a in ss.actions.values())
@@ -191,8 +199,15 @@ class PUCTSelector:
         for action_id, stats in ss.actions.items():
             if action_id in excluded:
                 continue
+            if stats.visit_count > 0:
+                q_est = stats.q_value
+            elif stats.family and stats.family in self._family_stats:
+                f_cnt, f_tot = self._family_stats[stats.family]
+                q_est = (f_tot / f_cnt) * self.fpu_family_weight if f_cnt > 0 else 0.0
+            else:
+                q_est = 0.0
             u = self.c_puct * stats.prior * sqrt_n / (1 + stats.visit_count)
-            score = stats.q_value + u
+            score = q_est + u
 
             # Tie-breaker: prefer the less-visited action.
             if score > best_score or (
@@ -220,6 +235,36 @@ class PUCTSelector:
         action_stats = ss.actions[action_id]
         action_stats.visit_count += 1
         action_stats.total_value += value
+        if action_stats.family:
+            self.record_family_outcome(action_stats.family, value)
+
+    def record_family_outcome(self, family: str, value: float) -> None:
+        """Accumulate empirical discovery reward for a UI action family."""
+        if not family:
+            return
+        entry = self._family_stats.get(family)
+        if entry is None:
+            self._family_stats[family] = [1.0, float(value)]
+        else:
+            entry[0] += 1.0
+            entry[1] += float(value)
+
+    def family_mean_value(self, family: str) -> float:
+        entry = self._family_stats.get(family)
+        if not entry or entry[0] <= 0:
+            return 0.0
+        return entry[1] / entry[0]
+
+    def state_mean_value(self, state_id: str) -> float:
+        """Empirical mean reward across executed actions on ``state_id``."""
+        ss = self._states.get(state_id)
+        if ss is None or ss.visit_count <= 0:
+            return 0.0
+        tot_visits = sum(a.visit_count for a in ss.actions.values())
+        if tot_visits <= 0:
+            return 0.0
+        tot_val = sum(a.total_value for a in ss.actions.values())
+        return tot_val / tot_visits
 
     def adjust_value(self, state_id: str, action_id: str, delta: float) -> None:
         """Adjust total_value of an already-recorded visit (e.g. async RewardCritic upgrade)."""

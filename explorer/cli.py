@@ -34,25 +34,36 @@ def explore(
     resume: str | None = typer.Option(None, "--resume", "-r", help="Resume from checkpoint"),
     platform: str = typer.Option("ios", "--platform", "-p", help="Target platform: ios (default) or android"),
     mode: str = typer.Option("axe", "--mode", help="Client mode: axe (default iOS), android (UiAutomator2), native (iOS Appium), vision (LLM)"),
-    model: str = typer.Option("qwen3-vl-32b-instruct-mlx", "--model", "-m", help="Vision model (for --mode vision)"),
+    exploration_mode: str = typer.Option("hybrid", "--exploration-mode", help="Exploration strategy: hybrid (default), mc (algorithmic only), ai (13-role Full AI)"),
+    llm_url: str | None = typer.Option(None, "--llm-url", help="Optional OpenAI-compatible router URL (e.g. http://127.0.0.1:8080) to wire local 13-role AI modules in CLI runs"),
+    perception_url: str | None = typer.Option(None, "--perception-url", help="Optional perception microservice URL (e.g. http://127.0.0.1:8090) for CONTEXT_IDENTIFIER / DYNAMIC_PERCEIVER / SCREEN_PARSER"),
+    role_endpoint: list[str] = typer.Option([], "--role-endpoint", help="Explicit per-role endpoint override ROLE=URL (repeatable)"),
+    role_model: list[str] = typer.Option([], "--role-model", help="Explicit per-role model override ROLE=MODEL (repeatable)"),
+    model: str | None = typer.Option(None, "--model", "-m", help="Primary LLM/Vision model override (defaults to gemma-4-e4b)"),
     test_data: str | None = typer.Option(None, "--test-data", help="JSON file of form values, e.g. {\"email\": ..., \"password\": ...}"),
     max_steps: int = typer.Option(200, "--max-steps", "-n", help="Step budget for the exploration"),
     allow_system_ui: bool = typer.Option(False, "--allow-system-ui", help="Also tap actions that open system UI outside the app (photo picker, camera, share sheet)"),
     forbid: list[str] = typer.Option([], "--forbid", help="Label or accessibility id the agent must never act on (repeatable), e.g. an app's debug environment switcher; «~text» forbids every label or id containing «text», any case"),
+    allow_action: list[str] = typer.Option([], "--allow-action", help="Explicitly permit a consequential action in an isolated test environment (repeatable): exact label or test_id, «~part», «screen:target», or «@session_exit» / «@s1» / «@s2» / «@all»"),
+    allow_consequential: bool = typer.Option(False, "--allow-consequential", help="Permit consequential actions during isolated sandbox/testbed runs (never overrides --forbid)"),
+    safety_policy: str = typer.Option("strict", "--safety-policy", help="Safety policy for consequential actions: strict (default, requires explicit operator permission) or model_gated"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose logging"),
 ):
     """Explore an app and build its state machine graph."""
     _setup_logging(verbose)
     data = _load_test_data(test_data)
+    ep_map = _parse_kv_pairs(role_endpoint, "--role-endpoint")
+    mod_map = _parse_kv_pairs(role_model, "--role-model")
+    eff_model = model or "gemma-4-e4b"
 
     if platform.lower() == "android" or mode == "android":
-        asyncio.run(_explore_android(bundle_id, device_id, output, resume, data, forbid, max_steps, not allow_system_ui))
+        asyncio.run(_explore_android(bundle_id, device_id, output, resume, data, forbid, max_steps, not allow_system_ui, exploration_mode, llm_url, model, perception_url, ep_map, mod_map, allow_action, allow_consequential, safety_policy))
     elif mode == "axe":
-        asyncio.run(_explore_axe(bundle_id, device_id, output, resume, data, forbid, max_steps, not allow_system_ui))
+        asyncio.run(_explore_axe(bundle_id, device_id, output, resume, data, forbid, max_steps, not allow_system_ui, exploration_mode, llm_url, model, perception_url, ep_map, mod_map, allow_action, allow_consequential, safety_policy))
     elif mode == "native":
-        asyncio.run(_explore_native(bundle_id, device_id, output, resume, data, forbid, max_steps, not allow_system_ui))
+        asyncio.run(_explore_native(bundle_id, device_id, output, resume, data, forbid, max_steps, not allow_system_ui, exploration_mode, llm_url, model, perception_url, ep_map, mod_map, allow_action, allow_consequential, safety_policy))
     elif mode == "vision":
-        asyncio.run(_explore_vision(bundle_id, device_id, output, resume, model, data, forbid, max_steps, not allow_system_ui))
+        asyncio.run(_explore_vision(bundle_id, device_id, output, resume, eff_model, data, forbid, max_steps, not allow_system_ui, exploration_mode, llm_url, perception_url, ep_map, mod_map, allow_action, allow_consequential, safety_policy))
     else:
         print(f"Unknown mode: {mode}. Use: axe, android, native, vision")
         raise typer.Exit(1)
@@ -72,7 +83,130 @@ def _load_test_data(path: str | None) -> dict[str, str]:
     return {str(k): str(v) for k, v in data.items()}
 
 
-async def _explore_axe(bundle_id, device_id, output, resume, test_data, forbidden, max_steps, system_ui_guard):
+def _parse_kv_pairs(items: list[str] | None, flag_name: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in items or ():
+        if "=" not in raw:
+            print(f"{flag_name} expects ROLE=VALUE, got {raw!r}")
+            raise typer.Exit(1)
+        k, v = raw.split("=", 1)
+        k, v = k.strip().upper(), v.strip()
+        if k and v:
+            out[k] = v
+    return out
+
+
+def _build_cli_ai_wiring(
+    exploration_mode: str,
+    llm_url: str | None,
+    model_name: str | None = None,
+    *,
+    perception_url: str | None = None,
+    role_endpoints: dict[str, str] | None = None,
+    role_models: dict[str, str] | None = None,
+):
+    """Build optional (mode_enum, prior_provider, agents) for standalone CLI runs.
+
+    Uses ``RoleResolver(..., standalone=True)`` without mutating ``os.environ``
+    and without requiring a BackendClient. Priority order:
+      1. Explicit per-role ``--role-endpoint`` / ``--role-model`` (or ``TA_ROLE_<ROLE>_URL`` / ``TA_ROLE_<ROLE>_MODEL``)
+      2. Explicit ``--llm-url`` / ``--model`` (and ``--perception-url`` for perception roles)
+      3. Environment variables ``TA_CLI_LLM_URL`` (or ``TA_LLAMA_SWAP_URL`` / ``TA_LLM_BASE_URL``
+         when ``TA_CLI_ENABLE_AI=1``), plus ``/v1/models`` auto-discovery when ``--model`` is omitted.
+    Separate-wire-protocol perception roles resolve only when ``perception_url``,
+    ``role_endpoints``, or ``TA_PERCEPTION_BASE_URL`` is explicitly provided.
+    """
+    import os
+    from explorer.modes import ExplorationMode
+
+    norm = (exploration_mode or "hybrid").strip().lower()
+    try:
+        mode_enum = ExplorationMode(norm)
+    except ValueError:
+        mode_enum = ExplorationMode.HYBRID
+
+    if mode_enum is ExplorationMode.MC:
+        return mode_enum, None, {}
+
+    resolved_url = (
+        (llm_url or "").strip().rstrip("/")
+        or os.environ.get("TA_CLI_LLM_URL", "").strip().rstrip("/")
+        or (
+            (
+                os.environ.get("TA_LLAMA_SWAP_URL", "").strip()
+                or os.environ.get("TA_LLM_BASE_URL", "").strip()
+            ).rstrip("/")
+            if os.environ.get("TA_CLI_ENABLE_AI", "").strip().lower() in ("1", "true", "yes", "on")
+            else ""
+        )
+    ) or None
+    resolved_perc_url = (
+        (perception_url or "").strip().rstrip("/")
+        or os.environ.get("TA_PERCEPTION_BASE_URL", "").strip().rstrip("/")
+    ) or None
+    has_any_role_url = bool(role_endpoints) or any(
+        k.startswith("TA_ROLE_") and k.endswith("_URL") and os.environ.get(k, "").strip()
+        for k in os.environ
+    )
+
+    if not resolved_url and not resolved_perc_url and not has_any_role_url:
+        return mode_enum, None, {}
+
+    from explorer.agents import (
+        AmbiguityAgent, ContextIdentifierAgent, DynamicPerceiverAgent,
+        GrounderAgent, GroundingVerifierAgent, MemoryAgent, PlannerAgent,
+        ReflectionAgent, RewardCriticAgent, SafetyAgent, ScreenParserAgent,
+    )
+    from explorer.llm_client import LLMClient, LLMPriorProvider
+    from explorer.role_resolver import ModuleRole, RoleResolver
+
+    explicit_model = (model_name or "").strip() or None
+    resolver = RoleResolver(
+        None,
+        standalone=True,
+        llm_base_url=resolved_url,
+        model_name=explicit_model,
+        perception_base_url=resolved_perc_url,
+        role_endpoints=role_endpoints,
+        role_models=role_models,
+    )
+    agents = {
+        "planner": PlannerAgent(resolver, llama_swap_url=resolved_url),
+        "grounder": GrounderAgent(resolver, llama_swap_url=resolved_url),
+        "grounding_verifier": GroundingVerifierAgent(resolver, llama_swap_url=resolved_url),
+        "safety": SafetyAgent(resolver, llama_swap_url=resolved_url),
+        "ambiguity": AmbiguityAgent(resolver, llama_swap_url=resolved_url),
+        "memory": MemoryAgent(resolver, llama_swap_url=resolved_url),
+        "context": ContextIdentifierAgent(resolver),
+        "dynamic_perceiver": DynamicPerceiverAgent(resolver),
+        "screen_parser": ScreenParserAgent(resolver),
+        "reflection": ReflectionAgent(resolver, llama_swap_url=resolved_url),
+        "reward_critic": RewardCriticAgent(resolver, llama_swap_url=resolved_url),
+    }
+    planner_url = (role_endpoints or {}).get("PLANNER") or os.environ.get("TA_ROLE_PLANNER_URL", "").strip() or resolved_url
+    planner_model = (
+        (role_models or {}).get("PLANNER")
+        or os.environ.get("TA_ROLE_PLANNER_MODEL", "").strip()
+        or explicit_model
+        or "gemma-4-e4b"
+    )
+    prior_provider = (
+        LLMPriorProvider(
+            LLMClient(
+                base_url=planner_url,
+                model_name=planner_model,
+                resolver=resolver,
+                role=ModuleRole.PLANNER,
+            ),
+            vision_enabled=(mode_enum is ExplorationMode.AI),
+        )
+        if planner_url
+        else None
+    )
+    return mode_enum, prior_provider, agents
+
+
+async def _explore_axe(bundle_id, device_id, output, resume, test_data, forbidden, max_steps, system_ui_guard, exploration_mode="hybrid", llm_url=None, model=None, perception_url=None, role_endpoints=None, role_models=None, allowed_actions=None, allow_consequential=False, safety_policy="strict"):
     """Explore using AXe CLI + idb. Works with RN and native apps."""
     from explorer.axe_client import AXeExplorerClient
     from explorer.engine import ExplorationEngine
@@ -80,6 +214,10 @@ async def _explore_axe(bundle_id, device_id, output, resume, test_data, forbidde
 
     from explorer import resources, timing
 
+    mode_enum, prior_provider, agents = _build_cli_ai_wiring(
+        exploration_mode, llm_url, model,
+        perception_url=perception_url, role_endpoints=role_endpoints, role_models=role_models,
+    )
     client = AXeExplorerClient()
     timing.install()
     try:
@@ -90,8 +228,13 @@ async def _explore_axe(bundle_id, device_id, output, resume, test_data, forbidde
 
         engine = ExplorationEngine(
             controller=client, app_bundle_id=bundle_id,
-            output_dir=output, resume_from=resume, test_data=test_data,
-            forbidden=forbidden, max_steps=max_steps, system_ui_guard=system_ui_guard,
+            output_dir=output, resume_from=resume, mode=mode_enum,
+            prior_provider=prior_provider, agents=agents,
+            test_data=test_data, forbidden=forbidden,
+            allowed_actions=allowed_actions,
+            allow_consequential=allow_consequential,
+            safety_policy=safety_policy,
+            max_steps=max_steps, system_ui_guard=system_ui_guard,
         )
         graph = await engine.run()
 
@@ -105,7 +248,7 @@ async def _explore_axe(bundle_id, device_id, output, resume, test_data, forbidde
         await client.disconnect()
 
 
-async def _explore_android(bundle_id, device_id, output, resume, test_data, forbidden, max_steps, system_ui_guard):
+async def _explore_android(bundle_id, device_id, output, resume, test_data, forbidden, max_steps, system_ui_guard, exploration_mode="hybrid", llm_url=None, model=None, perception_url=None, role_endpoints=None, role_models=None, allowed_actions=None, allow_consequential=False, safety_policy="strict"):
     """Explore an Android app via Appium UiAutomator2."""
     import os
     from explorer import resources, timing
@@ -113,6 +256,10 @@ async def _explore_android(bundle_id, device_id, output, resume, test_data, forb
     from explorer.engine import ExplorationEngine
     from explorer.visualizer import export_all
 
+    mode_enum, prior_provider, agents = _build_cli_ai_wiring(
+        exploration_mode, llm_url, model,
+        perception_url=perception_url, role_endpoints=role_endpoints, role_models=role_models,
+    )
     appium_url = os.environ.get("TA_APPIUM_URL", "http://127.0.0.1:4723")
     client = AndroidAppiumClient(appium_url=appium_url, app_package=bundle_id)
     timing.install()
@@ -124,8 +271,13 @@ async def _explore_android(bundle_id, device_id, output, resume, test_data, forb
 
         engine = ExplorationEngine(
             controller=client, app_bundle_id=bundle_id,
-            output_dir=output, resume_from=resume, test_data=test_data,
-            forbidden=forbidden, max_steps=max_steps, system_ui_guard=system_ui_guard,
+            output_dir=output, resume_from=resume, mode=mode_enum,
+            prior_provider=prior_provider, agents=agents,
+            test_data=test_data, forbidden=forbidden,
+            allowed_actions=allowed_actions,
+            allow_consequential=allow_consequential,
+            safety_policy=safety_policy,
+            max_steps=max_steps, system_ui_guard=system_ui_guard,
         )
         graph = await engine.run()
 
@@ -139,12 +291,16 @@ async def _explore_android(bundle_id, device_id, output, resume, test_data, forb
         await client.disconnect()
 
 
-async def _explore_native(bundle_id, device_id, output, resume, test_data, forbidden, max_steps, system_ui_guard):
+async def _explore_native(bundle_id, device_id, output, resume, test_data, forbidden, max_steps, system_ui_guard, exploration_mode="hybrid", llm_url=None, model=None, perception_url=None, role_endpoints=None, role_models=None, allowed_actions=None, allow_consequential=False, safety_policy="strict"):
     """Explore using Appium + XCUITest. Native apps only."""
     from explorer.appium_client import AppiumExplorerClient
     from explorer.engine import ExplorationEngine
     from explorer.visualizer import export_all
 
+    mode_enum, prior_provider, agents = _build_cli_ai_wiring(
+        exploration_mode, llm_url, model,
+        perception_url=perception_url, role_endpoints=role_endpoints, role_models=role_models,
+    )
     client = AppiumExplorerClient()
     try:
         print(">>> Starting Appium session...", flush=True)
@@ -153,8 +309,13 @@ async def _explore_native(bundle_id, device_id, output, resume, test_data, forbi
 
         engine = ExplorationEngine(
             controller=client, app_bundle_id=bundle_id,
-            output_dir=output, resume_from=resume, test_data=test_data,
-            forbidden=forbidden, max_steps=max_steps, system_ui_guard=system_ui_guard,
+            output_dir=output, resume_from=resume, mode=mode_enum,
+            prior_provider=prior_provider, agents=agents,
+            test_data=test_data, forbidden=forbidden,
+            allowed_actions=allowed_actions,
+            allow_consequential=allow_consequential,
+            safety_policy=safety_policy,
+            max_steps=max_steps, system_ui_guard=system_ui_guard,
         )
         graph = await engine.run()
 
@@ -164,12 +325,16 @@ async def _explore_native(bundle_id, device_id, output, resume, test_data, forbi
         await client.stop_session()
 
 
-async def _explore_vision(bundle_id, device_id, output, resume, model, test_data, forbidden, max_steps, system_ui_guard):
+async def _explore_vision(bundle_id, device_id, output, resume, model, test_data, forbidden, max_steps, system_ui_guard, exploration_mode="hybrid", llm_url=None, perception_url=None, role_endpoints=None, role_models=None, allowed_actions=None, allow_consequential=False, safety_policy="strict"):
     """Explore using idb + vision LLM. Universal fallback."""
     from explorer.engine import ExplorationEngine
     from explorer.vision_client import VisionExplorerClient
     from explorer.visualizer import export_all
 
+    mode_enum, prior_provider, agents = _build_cli_ai_wiring(
+        exploration_mode, llm_url, model,
+        perception_url=perception_url, role_endpoints=role_endpoints, role_models=role_models,
+    )
     client = VisionExplorerClient(model=model)
     try:
         print(f">>> Connecting via idb + vision ({model})...", flush=True)
@@ -178,8 +343,13 @@ async def _explore_vision(bundle_id, device_id, output, resume, model, test_data
 
         engine = ExplorationEngine(
             controller=client, app_bundle_id=bundle_id,
-            output_dir=output, resume_from=resume, test_data=test_data,
-            forbidden=forbidden, max_steps=max_steps, system_ui_guard=system_ui_guard,
+            output_dir=output, resume_from=resume, mode=mode_enum,
+            prior_provider=prior_provider, agents=agents,
+            test_data=test_data, forbidden=forbidden,
+            allowed_actions=allowed_actions,
+            allow_consequential=allow_consequential,
+            safety_policy=safety_policy,
+            max_steps=max_steps, system_ui_guard=system_ui_guard,
         )
         graph = await engine.run()
 

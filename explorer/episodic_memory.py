@@ -60,6 +60,9 @@ class EpisodicMemoryConfig:
     # FalkorDB graph backend
     falkordb_host: str = "localhost"
     falkordb_port: int = 6380
+    # Optional FalkorDB password (TA_FALKORDB_PASSWORD). Excluded from repr()
+    # and logs; empty/None preserves passwordless local stand compatibility.
+    falkordb_password: str | None = field(default=None, repr=False)
     # Per-run database namespace so concurrent runs don't see each
     # other's episodes. ``None`` lets the worker pick (typically
     # ``run_{run_id}``).
@@ -108,6 +111,14 @@ class EpisodicMemory:
         # PER-206: latch so a dead extraction endpoint logs ONE warning
         # with a traceback instead of one per dispatched action.
         self._add_warn_logged = False
+
+    def _redact_exc(self, exc: BaseException) -> str:
+        """Scrub ``falkordb_password`` from exception messages before logging."""
+        msg = str(exc)
+        pw = self._config.falkordb_password
+        if pw and pw in msg:
+            msg = msg.replace(pw, "[REDACTED]")
+        return msg
 
     @staticmethod
     async def _probe_http(base_url: str, timeout: float = 3.0) -> bool:
@@ -188,6 +199,7 @@ class EpisodicMemory:
                     graph_driver=FalkorDriver(
                         host=cfg.falkordb_host,
                         port=cfg.falkordb_port,
+                        password=cfg.falkordb_password or None,
                         database=cfg.database or "default_db",
                     ),
                     llm_client=OpenAIGenericClient(config=llm_cfg),
@@ -198,7 +210,7 @@ class EpisodicMemory:
             except Exception as exc:
                 logger.warning(
                     "Episodic memory init failed (%s: %s) — agent runs without memory recall",
-                    type(exc).__name__, exc,
+                    type(exc).__name__, self._redact_exc(exc),
                 )
                 self._init_failed = True
                 return None
@@ -271,12 +283,12 @@ class EpisodicMemory:
                     logger.warning(
                         "Episodic memory add_episode failed (run=%s, goal=%s): "
                         "%s: %s — suppressing further tracebacks this process.",
-                        run_id, goal_id, type(exc).__name__, exc,
+                        run_id, goal_id, type(exc).__name__, self._redact_exc(exc),
                     )
                 else:
                     logger.debug(
                         "Episodic memory add_episode failed again (run=%s): %s",
-                        run_id, exc,
+                        run_id, self._redact_exc(exc),
                     )
         task = asyncio.create_task(_bg())
         self._inflight_tasks.add(task)
@@ -349,9 +361,10 @@ class EpisodicMemory:
                 self._config.recall_timeout_sec, run_id, goal_id,
             )
             return []
-        except Exception:
-            logger.exception(
-                "Episodic memory recall failed (run=%s, goal=%s)", run_id, goal_id,
+        except Exception as exc:
+            logger.warning(
+                "Episodic memory recall failed (run=%s, goal=%s): %s: %s",
+                run_id, goal_id, type(exc).__name__, self._redact_exc(exc),
             )
             return []
         # graphiti_core 0.29.1 retrieve_episodes already returns
@@ -422,7 +435,10 @@ class EpisodicMemory:
             return
         try:
             await g.close()
-        except Exception:
-            logger.exception("Episodic memory close failed")
+        except Exception as exc:
+            logger.warning(
+                "Episodic memory close failed: %s: %s",
+                type(exc).__name__, self._redact_exc(exc),
+            )
         finally:
             self._graphiti = None

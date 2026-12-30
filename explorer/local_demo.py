@@ -136,8 +136,17 @@ def choose_build():
     result = subprocess.run(["/usr/bin/osascript", "-e", prompt], capture_output=True,
                             text=True, timeout=90)
     if result.returncode:
-        return None
-    path = Path(result.stdout.strip()).resolve(strict=True)
+        # Only errAEUserCanceled is a normal dismissal. A broken picker must
+        # surface as a failed request, without disclosing local paths to the web.
+        code = re.search(r"\((-?\d+)\)\s*$", result.stderr)
+        if code and code[1] == "-128":
+            log.debug("Native file picker cancelled")
+            return None
+        log.warning("Native file picker failed (OS error %s)", code[1] if code else "unknown")
+        raise ValueError("Native file picker unavailable")
+    if not result.stdout.strip():
+        raise ValueError("Empty file picker result")
+    path = Path(result.stdout.rstrip("\n")).resolve(strict=True)
     return identify_build(path)
 
 
@@ -192,12 +201,25 @@ class LocalBridge:
                 or s["platform"] != config["platform"] or time.monotonic() > s["expires"]):
             raise ValueError("Please select this build again on the paired Mac")
         config["_local_path"] = s["path"]
-        if s.get("byok"):
-            config["_personal_priors"] = s["byok"]
+        if scorer := s.get("byok"):
+            if scorer.selection and scorer.selection == config.get("byok_selection"):
+                async def authorize():
+                    response = await self.client._client.post(
+                        self.client._base_url + "/api/internal/runs/" + str(uuid.UUID(str(config["run_id"]))) + "/byok",
+                        headers=self.client._headers)
+                    return response.status_code == 200 and response.json().get("selection") == scorer.selection
+                scorer.authorize = authorize
+                config["_personal_priors"] = scorer
+            else:
+                scorer.close()
+                if config.get("byok_selection"):
+                    raise ValueError("Personal model selection changed")
+        elif config.get("byok_selection"):
+            raise ValueError("Choose the build and confirm the personal model again")
         self.active = (s["key"], config)
         self.selection = None
 
-    async def dispatch(self, method, path, key):
+    async def dispatch(self, method, path, key, language=None):
         if method == "POST" and path == "/choose" and key == "choose":
             if self.choosing or self.active:
                 return 409, {}
@@ -214,15 +236,14 @@ class LocalBridge:
                 if not chosen:
                     return 204, {}
                 selected, bundle, platform = chosen
-                from explorer.demo_byok import PersonalPriors, confirm_byok, read_key
-                byok = None
-                if await asyncio.to_thread(confirm_byok):
-                    byok = PersonalPriors(await asyncio.to_thread(read_key))
+                from explorer.personal_keys import select_planner
+                byok = await select_planner(self.client, language=language)
                 ref = f"local:{identity['node_id']}:{uuid.uuid4().hex}"
                 key = secrets.token_urlsafe(32)
                 self.selection = dict(ref=ref, key=key, path=selected, bundle=bundle, byok=byok,
                                       platform=platform, expires=time.monotonic()+900)
                 return 200, dict(upload_id=ref, bundle_id=bundle, app_name=selected.stem, byok=bool(byok),
+                                 selection=byok.selection if byok else None,
                                  platform=platform, workspace=identity["workspace_id"], key=key)
             finally:
                 self.choosing = False
@@ -244,11 +265,22 @@ class LocalBridge:
             method, path, _ = first.split()
             headers = {k.lower(): v.strip() for k, v in (line.split(":", 1) for line in lines)}
             if (headers.get("host") != f"127.0.0.1:{PORT}" or headers.get("origin") != self.origin
-                    or headers.get("content-length","0") != "0" or "transfer-encoding" in headers):
+                    or "transfer-encoding" in headers):
                 return
             try:
-                status, value = (204, {}) if method == "OPTIONS" else await self.dispatch(
-                    method, path, headers.get("x-markov-local", ""))
+                length = int(headers.get("content-length", "0"))
+                if (method == "POST" and path == "/keys" and headers.get("x-markov-local") == "manage"
+                        and 0 < length <= 8192):
+                    from explorer.personal_keys import manage
+                    data = json.loads(await asyncio.wait_for(reader.readexactly(length), 3))
+                    status, value = await manage(self.client, data)
+                elif length:
+                    return
+                else:
+                    status, value = (204, {}) if method == "OPTIONS" else await self.dispatch(
+                        method, path, headers.get("x-markov-local", ""),
+                        language=headers.get("accept-language"),
+                    )
             except Exception:
                 status, value = 422, {}
             jpeg = isinstance(value, bytes)

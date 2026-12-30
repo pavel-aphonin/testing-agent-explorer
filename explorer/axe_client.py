@@ -835,9 +835,13 @@ class AXeExplorerClient:
         self.last_back_element: tuple[str | None, str | None, dict] | None = None
         # Probe empty scroll views for web content (see web_content).
         self.scan_web_content = True
-        # (epoch, time, elements) of the last tree read; see get_ui_elements.
+        # (epoch, time, elements, complete) of the last tree read; see get_ui_elements.
         self._last_read: tuple | None = None
         self._last_web_snap: tuple[int, float, tuple | None] | None = None
+        # True when the most recent raw AX tree contained mid-transition
+        # UINavigationController / NavigationStack pages displaced horizontally
+        # outside the screen bounds (e.g. x <= -20 push parallax or x >= width pop).
+        self._transition_in_flight: bool = False
 
     async def connect(self, udid: str) -> None:
         self._udid = udid
@@ -1500,6 +1504,7 @@ class AXeExplorerClient:
                 or not web_content.hollow_areas(roots, self._width, self._height)
             )
             elements = []
+            self._transition_in_flight = False
             self._flatten(roots, elements)
             _disambiguate_element_ids(elements)
             self._last_read = (epoch, time.monotonic(), elements, complete)
@@ -1557,21 +1562,73 @@ class AXeExplorerClient:
         in_row: bool = False,
         obscured: bool = False,
         in_alert: bool = False,
+        in_onscreen_scroll: bool = False,
     ) -> None:
+        sw = self._width
         for node in nodes:
             if not isinstance(node, dict):
                 continue
             if in_row and _is_accessory(node):
                 continue
+            node_type = node.get("type", "") or ""
             # iOS 27 nests an unlabeled CheckBox inside each toggle's
             # CheckBox; it is the same control, tapped twice otherwise.
-            if parent_type == "CheckBox" and node.get("type") == "CheckBox":
+            if parent_type == "CheckBox" and node_type == "CheckBox":
                 continue
             # Keyboard windows are direct children of the Application.
             node_in_keyboard = in_keyboard or (
                 parent_type == "Application"
                 and _contains_id(node, _KEYBOARD_WINDOW_IDS)
             ) or _is_keyboard_layout(node)
+            frame = node.get("frame", {}) or {}
+            # Detect UINavigationController / SwiftUI NavigationStack push/pop
+            # transition ghosts: during a horizontal transition UIKit translates
+            # the outgoing page container/header by ~-30% parallax (x <= -0.20 * sw,
+            # e.g. -105..-121 on a 402pt iPhone) or the popping page to x >= sw.
+            # Distinguish outgoing containers/off-screen elements from stable
+            # partially visible leaf controls (e.g. a button at x=-20, w=240 whose
+            # 220pt body and center cx=+100 sit inside the screen), while keeping
+            # horizontal carousels inside an on-screen ScrollArea (in_onscreen_scroll).
+            if (
+                sw > 0
+                and not node_in_keyboard
+                and not in_onscreen_scroll
+                and node_type not in ("Application", "Window")
+                and isinstance(frame, dict)
+            ):
+                try:
+                    fx_f = float(frame.get("x", 0) or 0)
+                    fw_f = float(frame.get("width", 0) or 0)
+                except (TypeError, ValueError):
+                    fx_f, fw_f = 0.0, 0.0
+                if fw_f > 0:
+                    parallax_x = -0.20 * float(sw)
+                    is_container_or_header = (
+                        node_type in ("ScrollArea", "ScrollView", "CollectionView", "Table", "Group", "Other", "Heading")
+                        or bool(node.get("children"))
+                    )
+                    completely_offscreen = (fx_f + fw_f) <= 0.0 or fx_f >= float(sw)
+                    outgoing_parallax_page = is_container_or_header and fx_f <= parallax_x
+                    offscreen_center_leaf = (not is_container_or_header) and (fx_f + fw_f / 2.0) < 0.0
+                    if completely_offscreen or outgoing_parallax_page or offscreen_center_leaf:
+                        self._transition_in_flight = True
+                        continue
+            node_in_scroll = in_onscreen_scroll
+            if (
+                not node_in_scroll
+                and node_type in ("ScrollArea", "ScrollView", "CollectionView")
+                and isinstance(frame, dict)
+            ):
+                try:
+                    sx = float(frame.get("x", 0) or 0)
+                    sw_el = float(frame.get("width", 0) or 0)
+                    sh_el = float(frame.get("height", 0) or 0)
+                except (TypeError, ValueError):
+                    sx, sw_el, sh_el = 0.0, 0.0, 0.0
+                if sw_el > 0 and sh_el > 0 and (
+                    sw <= 0 or (sx > -0.20 * float(sw) and sx < float(sw) and (sx + sw_el) > 0.0)
+                ):
+                    node_in_scroll = True
             row_label = None
             # An alert (``Sheet``) lays its title and message out in a
             # ScrollArea too; that text block is not a list row.
@@ -1583,7 +1640,6 @@ class AXeExplorerClient:
             ):
                 row_label = _row_label(node)
             test_id = node.get("AXUniqueId", "")
-            frame = node.get("frame", {}) or {}
             label = node.get("AXLabel", "") or ""
             if node_in_keyboard:
                 kind = _KEYBOARD_ELEMENT_TYPE
@@ -1638,10 +1694,11 @@ class AXeExplorerClient:
                 covered = _obscured_children(node)
             for i, child in enumerate(node.get("children", [])):
                 self._flatten(
-                    [child], result, node_in_keyboard, node.get("type", ""),
+                    [child], result, node_in_keyboard, node_type,
                     in_row or row_label is not None,
                     obscured or i in covered,
-                    in_alert or node.get("type") == "Sheet",
+                    in_alert or node_type == "Sheet",
+                    node_in_scroll,
                 )
 
     # ─────────────────────────────────── PER-111 v2 action dispatchers

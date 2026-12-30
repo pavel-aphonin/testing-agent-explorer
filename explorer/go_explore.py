@@ -40,6 +40,13 @@ class FrontierRecord:
     explored_actions: int
     visit_count: int
     session_drop_only: bool = False
+    # Universal exit-cost estimate (in step-equivalents) required to leave this
+    # state after visiting it: 0.0 when a known graph return route exists, 0.5
+    # when a live Back/Cancel button exists, higher when leaving requires app
+    # relaunch (+ re-authentication).
+    exit_cost: float = 0.0
+    # Empirical PUCT discovery yield on this state (mean Q in [-0.5, 1.0]).
+    mean_reward: float = 0.0
 
     @property
     def unexplored_count(self) -> int:
@@ -64,6 +71,8 @@ class GoExploreArchive:
         explored_actions: int,
         visit_count: int,
         session_drop_only: bool = False,
+        exit_cost: float = 0.0,
+        mean_reward: float = 0.0,
     ) -> None:
         """Replace the snapshot for one state.
 
@@ -76,11 +85,17 @@ class GoExploreArchive:
             explored_actions=explored_actions,
             visit_count=max(visit_count, 1),
             session_drop_only=session_drop_only,
+            exit_cost=max(0.0, float(exit_cost)),
+            mean_reward=float(mean_reward),
         )
 
     def remove(self, state_id: str) -> None:
         """Drop a state from the archive (e.g., when it has no untried actions left)."""
         self._records.pop(state_id, None)
+
+    def get(self, state_id: str) -> FrontierRecord | None:
+        """Return the current frontier record for ``state_id``, if present."""
+        return self._records.get(state_id)
 
     # --- Queries -------------------------------------------------------------
 
@@ -89,30 +104,56 @@ class GoExploreArchive:
         exclude_current: str | None = None,
         distances: dict[str, int] | None = None,
         exclude_states: set[str] | None = None,
+        relaunch_cost: float = 6.0,
+        budget_pressure: float = 1.0,
     ) -> FrontierRecord | None:
         """Return the highest-scoring frontier state (excluding `exclude_current`).
 
-        When ``distances`` (graph hops from ``exclude_current``) is supplied,
-        nearby screens are preferred over distant cross-app jumps that require
-        terminating and relaunching the app. ``exclude_states`` skips frontiers
-        currently leased by peer devices in multi-worker runs.
+        Accounts for:
+          - ``distances``: graph hops from ``exclude_current`` (unreached states
+            pay ``max(relaunch_cost, 12.0)`` when no direct path exists);
+          - ``exit_cost``: cost of escaping the candidate state *after* visiting
+            it when other frontiers will still remain (scaled by ``budget_pressure``
+            so short step budgets prioritize immediate coverage over deferral);
+          - ``session_drop_only``: defers logout / destructive session-ending
+            actions until cheap-return states are done, scaled by ``budget_pressure``;
+          - ``mean_reward``: boosts high-yield hubs discovered by PUCT over
+            screens whose prior taps mostly produced self-loops.
         """
+        candidates = [
+            rec for rec in self._records.values()
+            if rec.state_id != exclude_current
+            and (not exclude_states or rec.state_id not in exclude_states)
+            and rec.unexplored_count > 0
+        ]
+        if not candidates:
+            return None
+
+        bp = min(1.0, max(0.0, float(budget_pressure)))
+        multiple_frontiers = len(candidates) > 1
+        fallback_hops = max(float(relaunch_cost) * 4.5, 28.0)
+
         best: FrontierRecord | None = None
         best_score = -1.0
 
-        for record in self._records.values():
-            if record.state_id == exclude_current:
-                continue
-            if exclude_states and record.state_id in exclude_states:
-                continue
-            if record.unexplored_count == 0:
-                continue
+        for record in candidates:
             score = record.unexplored_count * (1.0 / (record.visit_count**self.alpha))
+            # Connect PUCT empirical Q to Go-Explore frontier ranking
+            q_mult = max(0.45, min(1.45, 1.0 + 0.30 * record.mean_reward))
+            score *= q_mult
             if record.session_drop_only:
-                score *= 0.15
+                # Smoothly relax deferral when remaining step budget is tight (bp -> 0)
+                drop_factor = 1.0 - 0.85 * bp
+                score *= drop_factor
+            effective_hops = 0.0
             if distances is not None:
-                hops = distances.get(record.state_id, 28)
-                score /= 1.0 + 0.35 * max(0, hops)
+                effective_hops += float(distances.get(record.state_id, fallback_hops))
+            if multiple_frontiers and record.exit_cost > 0.0 and bp > 0.0:
+                # Visiting a trap / no-return state while other frontiers remain
+                # forces paying record.exit_cost afterwards to escape it.
+                effective_hops += record.exit_cost * bp
+            if effective_hops > 0.0:
+                score /= 1.0 + 0.35 * effective_hops
             if score > best_score:
                 best_score = score
                 best = record

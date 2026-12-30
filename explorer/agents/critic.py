@@ -79,9 +79,12 @@ class RewardCriticAgent(RoleAgent):
         )
         if result is None:
             return None
+        from explorer.ai_telemetry import get_ai_telemetry
         parsed = _safe_json(result.content)
         if parsed is None:
+            get_ai_telemetry().mark_response_discarded(self.role, result.model_name, "parse_error")
             return None
+        get_ai_telemetry().record_application(self.role, result.model_name)
         return RewardScore(
             progress=float(parsed.get("progress", 0.0)),
             advanced=bool(parsed.get("advanced", False)),
@@ -131,9 +134,12 @@ class ReflectionAgent(RoleAgent):
         )
         if result is None:
             return None
+        from explorer.ai_telemetry import get_ai_telemetry
         parsed = _safe_json(result.content)
         if parsed is None:
+            get_ai_telemetry().mark_response_discarded(self.role, result.model_name, "parse_error")
             return None
+        get_ai_telemetry().record_application(self.role, result.model_name)
         return ReflectionNote(
             stuck=bool(parsed.get("stuck", False)),
             diagnosis=str(parsed.get("diagnosis", "")),

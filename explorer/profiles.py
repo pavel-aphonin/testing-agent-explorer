@@ -194,10 +194,12 @@ def apply_profile_env(
             applied["TA_LLM_MODEL_NAME"] = profile.default_model
         # Compact AI uses the direct loop by default, or lightweight memory bus if explicitly requested
         existing_bus = target_env.get("TA_BUS_MODE", "").strip().lower()
+        existing_redis = target_env.get("TA_REDIS_URL", "").strip()
         if existing_bus == "memory":
             applied["TA_USE_BUS"] = "1"
             applied["TA_BUS_MODE"] = "memory"
-            applied["TA_REDIS_URL"] = "memory://"
+            if not existing_redis:
+                applied["TA_REDIS_URL"] = "memory://"
         else:
             applied["TA_USE_BUS"] = "0"
             applied["TA_BUS_MODE"] = "0"
@@ -210,14 +212,14 @@ def apply_profile_env(
         applied["TA_USE_BUS"] = "1"
         existing_bus = target_env.get("TA_BUS_MODE", "").strip().lower()
         existing_redis = target_env.get("TA_REDIS_URL", "").strip()
-        if existing_bus == "redis" or (
-            existing_redis.startswith(("redis://", "rediss://"))
-            and existing_bus not in ("", "0", "memory")
-        ):
+        has_real_redis_url = existing_redis.startswith(("redis://", "rediss://", "unix://"))
+        if existing_bus in ("redis", "1") and (has_real_redis_url or not existing_redis):
+            applied["TA_BUS_MODE"] = "1"
+        elif has_real_redis_url and existing_bus != "memory":
             applied["TA_BUS_MODE"] = "1"
         else:
             applied["TA_BUS_MODE"] = "memory"
-            if not existing_redis.startswith("memory://"):
+            if not existing_redis:
                 applied["TA_REDIS_URL"] = "memory://"
         if "TA_EPISODIC_MEMORY" not in target_env:
             applied["TA_EPISODIC_MEMORY"] = "0"

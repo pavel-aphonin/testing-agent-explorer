@@ -87,8 +87,9 @@ def _open_files() -> int:
         return -1
 
 
-async def _sample(device: str | None) -> None:
+async def _sample(device: str | None, target_samples: list[dict] | None = None) -> None:
     me = os.getpid()
+    sink = target_samples if target_samples is not None else _samples
     while True:
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -98,7 +99,7 @@ async def _sample(device: str | None) -> None:
             out, _ = await proc.communicate()
             sample = summarize_sample(parse_ps(out.decode(errors="replace")), me, device)
             sample["open_files"] = _open_files()
-            _samples.append(sample)
+            sink.append(sample)
         except Exception:  # measuring must never break a run
             pass
         await timing._real_sleep(SAMPLE_S)  # not counted as the run's own sleep
@@ -108,6 +109,15 @@ def start(device_id: str | None) -> None:
     """Start sampling; ``device_id`` is the simulator UDID (its directory
     name appears in every process of that simulator)."""
     global _task
+    sess = timing.current_session()
+    if sess is not None:
+        if sess.resource_task is not None:
+            sess.resource_task.cancel()
+        sess.resource_samples.clear()
+        sess.resource_task = asyncio.get_running_loop().create_task(
+            _sample(device_id, sess.resource_samples)
+        )
+        return
     _samples.clear()
     stop()
     _task = asyncio.get_running_loop().create_task(_sample(device_id))
@@ -115,17 +125,28 @@ def start(device_id: str | None) -> None:
 
 def stop() -> None:
     global _task
+    sess = timing.current_session()
+    if sess is not None and sess.resource_task is not None:
+        sess.resource_task.cancel()
+        sess.resource_task = None
+        return
     if _task is not None:
         _task.cancel()
         _task = None
 
 
-def summary() -> dict | None:
-    if not _samples:
+def summary(samples_override: list[dict] | None = None) -> dict | None:
+    sess = timing.current_session()
+    active_samples = (
+        samples_override
+        if samples_override is not None
+        else (sess.resource_samples if (sess is not None and sess.resource_samples) else _samples)
+    )
+    if not active_samples:
         return None
-    out: dict = {"samples": len(_samples), "sample_s": SAMPLE_S}
-    for key in _samples[0]:
-        values = [s[key] for s in _samples if key in s]
+    out: dict = {"samples": len(active_samples), "sample_s": SAMPLE_S}
+    for key in active_samples[0]:
+        values = [s[key] for s in active_samples if key in s]
         out[f"{key}_peak"] = max(values)
         out[f"{key}_mean"] = round(sum(values) / len(values), 1)
     # The OS's own count of the agent's peak memory (bytes on macOS, KB on Linux).
